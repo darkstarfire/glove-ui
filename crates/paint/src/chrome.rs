@@ -136,9 +136,30 @@ pub fn title_buttons(c: &mut Canvas, theme: &Theme, x0: f32, cy: f32, st: &Title
     }
 }
 
+thread_local! {
+    /// The pieces of the compositor recorded for the GPU (`set_chrome_gpu`).
+    static CHROME_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The compositor draws its pieces (menus, menu bar, Quick Search, title bars) with its GPU:
+/// their canvases come back in GPU mode (`Canvas::take_gpu` gives the list) instead of painted
+/// (PLANO, Fase 27.7).
+pub fn set_chrome_gpu(on: bool) {
+    CHROME_GPU.with(|c| c.set(on));
+}
+
+/// The canvas of a piece of the compositor: in GPU mode when the compositor asked.
+fn chrome_canvas(w: f32, h: f32, scale: f32) -> Option<Canvas> {
+    let mut c = Canvas::new(w, h, scale)?;
+    if CHROME_GPU.with(|g| g.get()) {
+        c.start_gpu_clean();
+    }
+    Some(c)
+}
+
 pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBarState, doc_icon: Option<Icon>, scale: f32) -> Option<Canvas> {
     let h = TITLE_H as f32;
-    let mut c = Canvas::new(w, h, scale)?;
+    let mut c = chrome_canvas(w, h, scale)?;
 
     match theme.variant {
         _ if theme.modern => {
@@ -293,7 +314,7 @@ pub const MENUBAR_PX: f32 = 14.0;
 #[allow(clippy::too_many_arguments)]
 pub fn menubar(fonts: &Fonts, theme: &Theme, w: f32, titles: &[String], extras: &[Extra], clock: &str, open: Option<usize>, open_extra: Option<usize>, search_open: bool, scale: f32) -> Option<(Canvas, MenuBarLayout)> {
     let h = MENUBAR_H as f32;
-    let mut c = Canvas::new(w, h, scale)?;
+    let mut c = chrome_canvas(w, h, scale)?;
     let claro = theme.variant == Variant::Claro;
     let modern = theme.modern;
     if modern {
@@ -512,7 +533,9 @@ fn menu_shadow(w: f32, h: f32, m: f32, s: &ShadowSpec, scale: f32) -> Option<std
     if let Some(c) = MENU_SHADOWS.with(|v| v.borrow().iter().find(|(k, _)| *k == key).map(|(_, c)| c.clone())) {
         return Some(c);
     }
-    let c = std::rc::Rc::new(Canvas::shadow(-m, 0.0, w + 2.0 * m, h + m, w, h, s, scale)?);
+    let mut c = Canvas::shadow(-m, 0.0, w + 2.0 * m, h + m, w, h, s, scale)?;
+    c.freeze();
+    let c = std::rc::Rc::new(c);
     MENU_SHADOWS.with(|v| {
         let mut v = v.borrow_mut();
         if v.len() >= 12 {
@@ -528,7 +551,7 @@ fn menu_min_w(fonts: &Fonts, theme: &Theme, items: &[MenuItem], hover: Option<us
     let (w, h) = menu_content_size(fonts, items);
     let w = w.max(min_w);
     let m = MENU_SHADOW as f32;
-    let mut c = Canvas::new(w + 2.0 * m, h + m, scale)?;
+    let mut c = chrome_canvas(w + 2.0 * m, h + m, scale)?;
 
     // Sombra forte para baixo e cantos retos, como nos menus da era (no moderno, macia e
     // com os cantos arredondados).
@@ -2595,7 +2618,7 @@ fn quick_search_modern(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, r
     let none = rows.is_empty();
     let (w, h) = (QSM_W, quick_search_height(rows.len(), query.is_empty(), none).ceil());
     let m = QSM_SHADOW;
-    let mut c = Canvas::new(w + 2.0 * m, h + 2.0 * m, scale)?;
+    let mut c = chrome_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
     let _style = PanelStyle::begin(&mut c);
     let s = ShadowSpec { blur: 22.0, offset_y: 8.0, radius: QSM_R, alpha: 0.30 };
     if let Some(sh) = Canvas::shadow(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &s, scale) {
@@ -2662,7 +2685,7 @@ pub fn quick_search(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, rows
     let none = rows.is_empty();
     let (w, h) = (QS_W, quick_search_height(rows.len(), query.is_empty(), none).ceil());
     let m = MENU_SHADOW as f32;
-    let mut c = Canvas::new(w + 2.0 * m, h + m, scale)?;
+    let mut c = chrome_canvas(w + 2.0 * m, h + m, scale)?;
     let _style = PanelStyle::begin(&mut c);
     let s = ShadowSpec { blur: 8.0, offset_y: 4.0, radius: 0.0, alpha: 0.45 };
     if let Some(sh) = menu_shadow(w, h, m, &s, scale) {

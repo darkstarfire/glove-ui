@@ -27,6 +27,9 @@ pub enum GCmd {
     Glyph { x: i32, y: i32, key: GlyphKey, bits: Rc<GlyphBits>, clip: [i32; 4], color: [f32; 4] },
     /// A picture (premultiplied RGBA, `w`×`h`) painted on the CPU, at (x, y).
     Image { x: i32, y: i32, w: u32, h: u32, data: Vec<u8> },
+    /// A picture that does not change (a menu shadow), kept by the GPU by `id`: sent once.
+    /// At (x, y), cropped to `clip`.
+    Cached { x: i32, y: i32, w: u32, h: u32, id: u64, data: Rc<Vec<u8>>, clip: [i32; 4] },
     /// Makes a rectangle transparent (what is under the window shows there).
     Clear { r: [i32; 4] },
     /// Multiplies what is there by `cov` (0 to 255, one byte per pixel, `w`×`h` at (x, y)):
@@ -147,6 +150,31 @@ pub fn replay(cmds: &[GCmd], pm: &mut tiny_skia::Pixmap) {
                     }
                 }
             }
+            GCmd::Cached { x, y, w, h, data: img, clip, .. } => {
+                let [cx0, cy0, cx1, cy1] = [clip[0].max(0), clip[1].max(0), clip[2].min(pw), clip[3].min(ph)];
+                for row in 0..*h as i32 {
+                    let yy = y + row;
+                    if yy < cy0 || yy >= cy1 {
+                        continue;
+                    }
+                    for col in 0..*w as i32 {
+                        let xx = x + col;
+                        if xx < cx0 || xx >= cx1 {
+                            continue;
+                        }
+                        let s = ((row * *w as i32 + col) * 4) as usize;
+                        let a = img[s + 3] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        let i = ((yy * pw + xx) * 4) as usize;
+                        let inv = 255 - a;
+                        for j in 0..4 {
+                            data[i + j] = (img[s + j] as u32 + (data[i + j] as u32 * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+            }
             GCmd::Clear { r } => {
                 for y in r[1].max(0)..r[3].min(ph) {
                     let a = ((y * pw + r[0].max(0)) * 4) as usize;
@@ -219,6 +247,10 @@ mod tests {
         c.fill_rect(120.4, 52.0, 70.7, 30.3, &solid(rgba(255, 255, 255, 255)));
         c.fill_rect(130.25, 60.6, 0.5, 9.0, &solid(rgba(0, 90, 200, 255)));
         f.draw(c, "Por cima", 8.0, 78.0, 11.0, false, rgba(0, 0, 0, 220));
+        let mut frozen = Canvas::new(30.0, 12.0, c.scale).unwrap();
+        frozen.fill(rrect(1.0, 1.0, 28.0, 10.0, 4.0), &solid(rgba(10, 120, 60, 160)));
+        frozen.freeze();
+        c.draw_canvas(&frozen, 160.0, 60.0);
         c.clear_rect(150.0, 5.0, 30.0, 20.0);
         c.clip_top_corners(6.0);
         c.clip_bottom_corners(6.0);
@@ -246,6 +278,64 @@ mod tests {
             let worst = fast.data().iter().zip(slow.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
             assert!(worst <= 2, "scale {scale}: differs by {worst}");
         }
+    }
+
+    /// The pieces of the compositor recorded for the GPU give the same pixels as painted.
+    #[test]
+    fn chrome_pieces_match_cpu() {
+        use crate::chrome::{menu, menu_with_pointer, quick_search, set_chrome_gpu, MenuItem};
+        let Some(f) = crate::Fonts::load_system() else { return };
+        for variant in ["", "modern"] {
+            let theme = crate::Theme::new(crate::Variant::from_config(variant));
+            let items: Vec<MenuItem> = ["Novo", "Abrir…", "Fechar", "Salvar"].iter().map(|s| MenuItem::item(*s)).collect();
+            for scale in [1.0f32, 1.25] {
+                let st = crate::chrome::TitleBarState { active: true, hover: false, pressed: None, zoom_enabled: true, edited: true, pill: true };
+                let titles = vec!["Arquivo".to_string(), "Editar".to_string()];
+                let pieces: [&dyn Fn() -> Option<Canvas>; 5] = [
+                    &|| crate::chrome::titlebar(&f, &theme, 300.0, "Documento", &st, None, scale),
+                    &|| crate::chrome::menubar(&f, &theme, 400.0, &titles, &[], "", Some(1), None, false, scale).map(|m| m.0),
+                    &|| menu(&f, &theme, &items, Some(1), scale),
+                    &|| menu_with_pointer(&f, &theme, &items, Some(2), 40.0, scale),
+                    &|| quick_search(&f, &theme, "glo", true, &[], None, false, scale),
+                ];
+                for (k, piece) in pieces.iter().enumerate() {
+                    set_chrome_gpu(false);
+                    let cpu = piece().unwrap();
+                    set_chrome_gpu(true);
+                    let mut g = piece().unwrap();
+                    set_chrome_gpu(false);
+                    assert!(g.gpu_on(), "piece {k} in GPU mode");
+                    let cmds = g.take_gpu();
+                    let mut out = tiny_skia::Pixmap::new(cpu.px_width(), cpu.px_height()).unwrap();
+                    replay(&cmds, &mut out);
+                    let worst = cpu.data().iter().zip(out.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+                    // Up to 4: a smoothed edge painted on its own and then composed rounds twice.
+                    if worst > 4 {
+                        let w = cpu.px_width() as usize;
+                        for (i, (a, b)) in cpu.data().chunks(4).zip(out.data().chunks(4)).enumerate().filter(|(_, (a, b))| a.iter().zip(b.iter()).any(|(x, y)| (*x as i32 - *y as i32).abs() > 4)).take(8) {
+                            eprintln!("px ({}, {}) cpu {:?} gpu {:?}", i % w, i / w, a, b);
+                        }
+                    }
+                    assert!(worst <= 4, "{variant} piece {k} scale {scale}: differs by {worst}");
+                }
+            }
+        }
+    }
+
+    /// A piece recorded for the GPU drawn inside another canvas (the title of Force Quit)
+    /// still shows.
+    #[test]
+    fn gpu_piece_inside_canvas() {
+        use crate::chrome::{force_quit_panel, set_chrome_gpu};
+        let Some(f) = crate::Fonts::load_system() else { return };
+        let theme = crate::Theme::new(crate::Variant::from_config(""));
+        set_chrome_gpu(false);
+        let cpu = force_quit_panel(&f, &theme, &[], None, None, None, false, 1.0).unwrap();
+        set_chrome_gpu(true);
+        let g = force_quit_panel(&f, &theme, &[], None, None, None, false, 1.0).unwrap();
+        set_chrome_gpu(false);
+        let worst = cpu.data().iter().zip(g.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        assert!(worst <= 4, "differs by {worst}");
     }
 
     /// The GPU list, played back, gives the same pixels as painting on the CPU.
@@ -387,6 +477,35 @@ mod bench_parts {
                 c.take_gpu();
             }
             eprintln!("{name}: cpu {cpu:?} gpu-record {:?}", t.elapsed() / n);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench_menu {
+    #[test]
+    #[ignore]
+    fn bench_menu() {
+        use crate::chrome::{menu, MenuItem};
+        let Some(f) = crate::Fonts::load_system() else { return };
+        let theme = crate::Theme::new(crate::Variant::from_config(""));
+        let items: Vec<MenuItem> = ["Novo", "Abrir…", "Abrir Recente", "Fechar", "Salvar", "Salvar Como…", "Exportar como PDF…", "Imprimir…", "Configurar Página…", "Propriedades"].iter().map(|s| MenuItem::item(*s)).collect();
+        for scale in [1.0f32, 1.25] {
+            let _ = menu(&f, &theme, &items, Some(2), scale);
+            let n = 50;
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let _ = menu(&f, &theme, &items, Some(i as usize % 10), scale);
+            }
+            let cpu = t.elapsed() / n;
+            crate::chrome::set_chrome_gpu(true);
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let mut c = menu(&f, &theme, &items, Some(i as usize % 10), scale).unwrap();
+                let _ = c.take_gpu();
+            }
+            crate::chrome::set_chrome_gpu(false);
+            eprintln!("menu ×{scale}: CPU paint {cpu:?}, GPU record {:?}", t.elapsed() / n);
         }
     }
 }

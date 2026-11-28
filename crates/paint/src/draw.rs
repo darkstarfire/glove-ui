@@ -518,6 +518,9 @@ pub struct Canvas {
     rec: Option<Rec>,
     /// GPU mode (PLANO, Fase 27.5): rectangles and letters listed for the GPU.
     gpu: Option<Box<crate::gpu::GpuRec>>,
+    /// A picture that will not change any more (`freeze`): its number and pixels, for the
+    /// GPU to keep it.
+    stable: Option<(u64, std::rc::Rc<Vec<u8>>)>,
     /// Aparência escura numa janela de app: o texto quase preto vira claro e os
     /// fundos cinza-claros opacos (escritos fixos nos apps) viram escuros. Os ícones
     /// e as imagens ficam como são.
@@ -591,7 +594,7 @@ impl Canvas {
     pub fn new(w: f32, h: f32, scale: f32) -> Option<Self> {
         let pw = (w * scale).ceil().max(1.0) as u32;
         let ph = (h * scale).ceil().max(1.0) as u32;
-        Some(Self { pm: Pixmap::new(pw, ph)?, scale, w, h, saved: Vec::new(), off: (0, 0), region_on: false, clip_on: false, empty_region: false, user_clip: None, region: None, inner: [0, 0, pw as i32, ph as i32], empty: false, rec: None, gpu: None, dark_remap: false })
+        Some(Self { pm: Pixmap::new(pw, ph)?, scale, w, h, saved: Vec::new(), off: (0, 0), region_on: false, clip_on: false, empty_region: false, user_clip: None, region: None, inner: [0, 0, pw as i32, ph as i32], empty: false, rec: None, gpu: None, stable: None, dark_remap: false })
     }
 
     /// Cor de texto no modo escuro: o preto e os cinzas escuros clareiam (as cores vivas
@@ -796,6 +799,28 @@ impl Canvas {
         self.rec = None;
         self.apply_clip();
         g.map(|g| g.cmds).unwrap_or_default()
+    }
+
+    /// The pixels of a canvas in GPU mode (its list played on the CPU, then what is still
+    /// painted in it on top), as a canvas of its own.
+    fn flattened(&self) -> Option<Canvas> {
+        let mut c = Canvas::new(self.w, self.h, self.scale)?;
+        if let Some(g) = &self.gpu {
+            crate::gpu::replay(&g.cmds, &mut c.pm);
+        }
+        let base = self.base();
+        if base.width() == c.pm.width() && base.height() == c.pm.height() {
+            blend_row(c.pm.data_mut(), base.data());
+        }
+        Some(c)
+    }
+
+    /// This picture will not change any more: in GPU mode, drawing it (`draw_canvas`) lets
+    /// the GPU keep it and send it only once.
+    pub fn freeze(&mut self) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stable = Some((id, std::rc::Rc::new(self.data().to_vec())));
     }
 
     /// In GPU mode?
@@ -1679,7 +1704,7 @@ impl Canvas {
                     let d = ((r - px).powi(2) + (r - py).powi(2)).sqrt();
                     let c = (r - d + 0.5).clamp(0.0, 1.0);
                     if c < 1.0 {
-                        cov[(row * ri + col) as usize] = (c * 255.0) as u8;
+                        cov[(row * ri + col) as usize] = (c * 255.0 + 0.5) as u8;
                         any = true;
                     }
                 }
@@ -1777,9 +1802,41 @@ impl Canvas {
     }
 
     pub fn draw_canvas(&mut self, other: &Canvas, x: f32, y: f32) {
+        // A canvas recorded for the GPU (a piece of the compositor inside another one): its
+        // list played on the CPU first.
+        let flat;
+        let other = if other.gpu.is_some() {
+            match other.flattened() {
+                Some(c) => {
+                    flat = c;
+                    &flat
+                }
+                None => return,
+            }
+        } else {
+            other
+        };
         let s = self.scale;
         let (ox, oy) = ((x * s).round() as i32, (y * s).round() as i32);
         let (sw, sh) = (other.px_width() as i32, other.px_height() as i32);
+        if self.gpu.is_some() {
+            if let Some((id, data)) = &other.stable {
+                // A picture that does not change: the GPU keeps it (sent once).
+                if let Some(clip) = self.gpu_begin() {
+                    let (id, data) = (*id, data.clone());
+                    if let Some(g) = &mut self.gpu {
+                        g.cmds.push(crate::gpu::GCmd::Cached { x: ox, y: oy, w: sw as u32, h: sh as u32, id, data, clip });
+                    }
+                }
+                return;
+            }
+            // Painted on the CPU here (no fingerprint needed in GPU mode).
+            if self.note([ox, oy, ox + sw, oy + sh], 0) {
+                return;
+            }
+            self.blit_canvas(other, ox, oy);
+            return;
+        }
         if self.rec.is_some() {
             let mut k = Fp::new(15);
             k.rect([ox, oy, sw, sh]);

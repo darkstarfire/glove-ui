@@ -12,3 +12,5 @@ libc = "0.2"
 resvg = { version = "0.45", default-features = false }
 zune-jpeg = "0.5.15"
 image-webp = "0.2.4"
+# OpenGL ES loaded when first needed (the GPU painter, PLANO Fase 27).
+libloading = "0.8"

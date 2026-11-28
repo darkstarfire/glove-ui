@@ -7,6 +7,7 @@
 pub mod chrome;
 pub mod draw;
 pub mod font;
+pub mod gl;
 pub mod gpu;
 pub mod sysicons;
 pub mod icons;

@@ -1,0 +1,669 @@
+//! Drawing a list of commands (`crate::gpu::GCmd`) with OpenGL ES 2 into the framebuffer that
+//! is bound (PLANO, Fase 27): solid rectangles and letters (from an atlas of letter bitmaps)
+//! and pictures (the parts painted on the CPU), in order, in one draw call when it can. The
+//! apps use it on their EGL surfaces (glove-ui) and the compositor on its textures. GLES is
+//! loaded when it is first needed (no build dependency).
+
+use crate::gpu::{GCmd, GlyphKey};
+use libloading::Library;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_ZERO: u32 = 0;
+const GL_SRC_ALPHA: u32 = 0x0302;
+const GL_ONE: u32 = 1;
+const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+const GL_TRIANGLES: u32 = 4;
+const GL_FLOAT: u32 = 0x1406;
+const GL_ARRAY_BUFFER: u32 = 0x8892;
+const GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+const GL_STATIC_DRAW: u32 = 0x88E4;
+const GL_UNSIGNED_SHORT: u32 = 0x1403;
+const GL_MAX_TEXTURE_SIZE: u32 = 0x0D33;
+const GL_STREAM_DRAW: u32 = 0x88E0;
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE0: u32 = 0x84C0;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_NEAREST: i32 = 0x2600;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+const GL_ALPHA: u32 = 0x1906;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+const GL_VERTEX_SHADER: u32 = 0x8B31;
+const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+const GL_COMPILE_STATUS: u32 = 0x8B81;
+const GL_LINK_STATUS: u32 = 0x8B82;
+
+macro_rules! api {
+    ($name:ident { $($f:ident : fn($($a:ty),*) $(-> $r:ty)?;)* }) => {
+        #[allow(non_snake_case)]
+        struct $name { $($f: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
+        impl $name {
+            /// # Safety
+            /// The library has to be the one with these functions.
+            unsafe fn load(lib: &Library, extra: impl Fn(&str) -> *const c_void) -> Option<Self> {
+                Some(Self { $($f: {
+                    let name = concat!(stringify!($f), "\0");
+                    let p = unsafe { lib.get::<*const c_void>(name.as_bytes()).map(|s| *s).unwrap_or(std::ptr::null()) };
+                    let p = if p.is_null() { extra(stringify!($f)) } else { p };
+                    if p.is_null() { return None; }
+                    unsafe { std::mem::transmute::<*const c_void, unsafe extern "C" fn($($a),*) $(-> $r)?>(p) }
+                },)* })
+            }
+        }
+    };
+}
+
+api!(Gles {
+    glViewport: fn(i32, i32, i32, i32);
+    glClearColor: fn(f32, f32, f32, f32);
+    glClear: fn(u32);
+    glEnable: fn(u32);
+    glBlendFunc: fn(u32, u32);
+    glDisable: fn(u32);
+    glScissor: fn(i32, i32, i32, i32);
+    glCreateShader: fn(u32) -> u32;
+    glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
+    glCompileShader: fn(u32);
+    glGetShaderiv: fn(u32, u32, *mut i32);
+    glCreateProgram: fn() -> u32;
+    glAttachShader: fn(u32, u32);
+    glBindAttribLocation: fn(u32, u32, *const c_char);
+    glLinkProgram: fn(u32);
+    glGetProgramiv: fn(u32, u32, *mut i32);
+    glUseProgram: fn(u32);
+    glGetUniformLocation: fn(u32, *const c_char) -> i32;
+    glUniform1i: fn(i32, i32);
+    glUniform1f: fn(i32, f32);
+    glUniform2f: fn(i32, f32, f32);
+    glGenTextures: fn(i32, *mut u32);
+    glBindTexture: fn(u32, u32);
+    glTexParameteri: fn(u32, u32, i32);
+    glTexImage2D: fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+    glTexSubImage2D: fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+    glPixelStorei: fn(u32, i32);
+    glActiveTexture: fn(u32);
+    glGenBuffers: fn(i32, *mut u32);
+    glBindBuffer: fn(u32, u32);
+    glBufferData: fn(u32, isize, *const c_void, u32);
+    glEnableVertexAttribArray: fn(u32);
+    glVertexAttribPointer: fn(u32, i32, u32, u8, i32, *const c_void);
+    glDrawElements: fn(u32, i32, u32, *const c_void);
+    glGetIntegerv: fn(u32, *mut i32);
+    glFinish: fn();
+    glGetString: fn(u32) -> *const c_char;
+    glReadPixels: fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+    glDisableVertexAttribArray: fn(u32);
+    glDeleteTextures: fn(i32, *const u32);
+    glGetError: fn() -> u32;
+});
+
+// One program for everything: letters and rectangles take the coverage of the atlas (one
+// byte per pixel) times their color; pictures (mode 1) take their own pixels. The
+// coordinates of the textures go in pixels and are divided here.
+const VS: &str = "attribute vec2 a_pos; attribute vec2 a_uv; attribute vec4 a_color; attribute float a_mode;
+uniform vec2 u_size; uniform vec2 u_atlas; uniform vec2 u_isize; uniform float u_flip;
+varying highp vec2 v_uv; varying vec4 v_color; varying float v_mode;
+void main() { v_mode = a_mode; v_color = a_color;
+  v_uv = a_mode > 0.5 ? a_uv / u_isize : a_uv / u_atlas;
+  gl_Position = vec4(a_pos.x / u_size.x * 2.0 - 1.0, (1.0 - a_pos.y / u_size.y * 2.0) * u_flip, 0.0, 1.0); }\0";
+const FS: &str = "#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+varying highp vec2 v_uv; varying vec4 v_color; varying float v_mode;
+uniform sampler2D u_tex; uniform sampler2D u_img;
+void main() { gl_FragColor = v_mode > 0.5 ? texture2D(u_img, v_uv) : v_color * texture2D(u_tex, v_uv).a; }\0";
+
+/// One corner of a quad: position and texture (pixels), color (premultiplied) and mode.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Vert {
+    x: f32,
+    y: f32,
+    u: f32,
+    v: f32,
+    color: [u8; 4],
+    mode: [u8; 4],
+}
+
+/// Quads per draw call (indices are 16 bits).
+const QUADS: usize = 16384;
+
+/// Size of the atlas of letters (one byte per pixel).
+const ATLAS: i32 = 1024;
+
+/// The atlas of letters: shelves filled left to right; full, it starts over.
+struct Atlas {
+    tex: u32,
+    slots: HashMap<GlyphKey, (i32, i32), crate::gpu::FxBuild>,
+    x: i32,
+    y: i32,
+    row_h: i32,
+}
+
+/// The painter: the GL functions and what it keeps on the GPU (program, atlas of letters,
+/// page of pictures). Its GL objects belong to the context that was current at the first
+/// `draw`.
+pub struct Painter {
+    _lib: Library,
+    gl: Gles,
+    /// Program, its uniforms (size, size of the picture page) and the buffers (vertices,
+    /// indices), made with the first draw.
+    prog: Option<(u32, i32, i32, u32, u32)>,
+    u_flip: i32,
+    atlas: Option<Atlas>,
+    image_tex: u32,
+    max_tex: i32,
+    verts: Vec<Vert>,
+    /// The pictures of the list being drawn, side by side in one texture (shelves).
+    page: Vec<u8>,
+    page_w: i32,
+    page_h: i32,
+    shelf: (i32, i32, i32),
+    /// Refuse a GPU emulated on the CPU (the apps: painting on the CPU costs less then).
+    pub reject_software: bool,
+    /// `glBindSampler` (GLES 3): a sampler left on a unit would change how the textures are
+    /// read.
+    bind_sampler: Option<unsafe extern "C" fn(u32, u32)>,
+    /// `glVertexAttribDivisor` (GLES 3): the compositor (smithay) draws instanced and leaves
+    /// a divisor on an attribute; with it every corner would read the same coordinates.
+    divisor: Option<unsafe extern "C" fn(u32, u32)>,
+    /// The pictures that do not change (`GCmd::Cached`), kept as textures: id → (texture,
+    /// last use).
+    cached: HashMap<u64, (u32, u64)>,
+    tick: u64,
+}
+
+impl Painter {
+    /// Loads GLES (`None`: not installed). `extra`: where to look for a function the library
+    /// does not export (`eglGetProcAddress`).
+    pub fn load(extra: impl Fn(&str) -> *const c_void) -> Option<Self> {
+        unsafe {
+            let lib = Library::new("libGLESv2.so.2").ok()?;
+            let bind_sampler = lib.get::<*const c_void>(b"glBindSampler\0").ok().map(|s| *s).filter(|p| !p.is_null()).map(|p| std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, u32)>(p));
+            let divisor = [&b"glVertexAttribDivisor\0"[..], b"glVertexAttribDivisorEXT\0", b"glVertexAttribDivisorANGLE\0"]
+                .iter()
+                .find_map(|n| lib.get::<*const c_void>(n).ok().map(|s| *s).filter(|p| !p.is_null()))
+                .map(|p| std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, u32)>(p));
+            let gl = Gles::load(&lib, extra)?;
+            Some(Self { _lib: lib, gl, bind_sampler, divisor, prog: None, u_flip: -1, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), reject_software: false, cached: HashMap::new(), tick: 0 })
+        }
+    }
+
+    /// Makes the program and the textures (with a context current). `false`: it cannot draw.
+    ///
+    /// # Safety
+    /// A GL context has to be current, the same one each time.
+    pub unsafe fn setup(&mut self) -> bool {
+        if self.prog.is_some() {
+            return true;
+        }
+        unsafe {
+            let gl = &self.gl;
+            let shader = |kind: u32, src: &str| {
+                let s = (gl.glCreateShader)(kind);
+                let p = src.as_ptr() as *const c_char;
+                (gl.glShaderSource)(s, 1, &p, std::ptr::null());
+                (gl.glCompileShader)(s);
+                let mut ok = 0;
+                (gl.glGetShaderiv)(s, GL_COMPILE_STATUS, &mut ok);
+                (ok != 0).then_some(s)
+            };
+            let (Some(vs), Some(fs)) = (shader(GL_VERTEX_SHADER, VS), shader(GL_FRAGMENT_SHADER, FS)) else { return false };
+            let prog = (gl.glCreateProgram)();
+            (gl.glAttachShader)(prog, vs);
+            (gl.glAttachShader)(prog, fs);
+            (gl.glBindAttribLocation)(prog, 0, c"a_pos".as_ptr());
+            (gl.glBindAttribLocation)(prog, 1, c"a_uv".as_ptr());
+            (gl.glBindAttribLocation)(prog, 2, c"a_color".as_ptr());
+            (gl.glBindAttribLocation)(prog, 3, c"a_mode".as_ptr());
+            (gl.glLinkProgram)(prog);
+            let mut ok = 0;
+            (gl.glGetProgramiv)(prog, GL_LINK_STATUS, &mut ok);
+            if ok == 0 {
+                return false;
+            }
+            // A GPU emulated on the CPU (llvmpipe, in a virtual machine or without a driver)
+            // costs more than painting on the CPU: then the tiles go back to the CPU.
+            // GLOVE_GPU_PAINT_SOFTWARE=1 keeps it (to test the path without a GPU).
+            let name = (gl.glGetString)(0x1F01);
+            let name = if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name).to_string_lossy().to_lowercase() };
+            if self.reject_software && ["llvmpipe", "softpipe", "swiftshader", "software"].iter().any(|s| name.contains(s)) && std::env::var_os("GLOVE_GPU_PAINT_SOFTWARE").is_none() {
+                eprintln!("glove: the GPU is emulated ({name}); painting on the CPU");
+                return false;
+            }
+            let u_size = (gl.glGetUniformLocation)(prog, c"u_size".as_ptr());
+            let u_isize = (gl.glGetUniformLocation)(prog, c"u_isize".as_ptr());
+            self.u_flip = (gl.glGetUniformLocation)(prog, c"u_flip".as_ptr());
+            (gl.glUseProgram)(prog);
+            (gl.glUniform1i)((gl.glGetUniformLocation)(prog, c"u_tex".as_ptr()), 0);
+            (gl.glUniform1i)((gl.glGetUniformLocation)(prog, c"u_img".as_ptr()), 1);
+            (gl.glUniform2f)((gl.glGetUniformLocation)(prog, c"u_atlas".as_ptr()), ATLAS as f32, ATLAS as f32);
+            let mut bufs = [0u32; 2];
+            (gl.glGenBuffers)(2, bufs.as_mut_ptr());
+            // The indices of every quad (two triangles over four corners), once.
+            let idx: Vec<u16> = (0..QUADS as u16).flat_map(|q| {
+                let b = q * 4;
+                [b, b + 1, b + 2, b + 1, b + 3, b + 2]
+            }).collect();
+            (gl.glBindBuffer)(GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
+            (gl.glBufferData)(GL_ELEMENT_ARRAY_BUFFER, (idx.len() * 2) as isize, idx.as_ptr() as *const c_void, GL_STATIC_DRAW);
+            let mut tex = [0u32; 2];
+            (gl.glGenTextures)(2, tex.as_mut_ptr());
+            (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+            for (i, t) in tex.into_iter().enumerate() {
+                (gl.glActiveTexture)(GL_TEXTURE0 + i as u32);
+                (gl.glBindTexture)(GL_TEXTURE_2D, t);
+                (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            let mut max = 0;
+            (gl.glGetIntegerv)(GL_MAX_TEXTURE_SIZE, &mut max);
+            self.max_tex = max.max(2048);
+            self.image_tex = tex[1];
+            self.prog = Some((prog, u_size, u_isize, bufs[0], bufs[1]));
+            self.atlas = Some(Atlas { tex: tex[0], slots: HashMap::default(), x: 0, y: 0, row_h: 0 });
+            self.reset_atlas();
+            true
+        }
+    }
+
+    /// Clears the atlas; its first pixels are full (the rectangles use them).
+    fn reset_atlas(&mut self) {
+        let Some(a) = &mut self.atlas else { return };
+        unsafe {
+            let gl = &self.gl;
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            (gl.glBindTexture)(GL_TEXTURE_2D, a.tex);
+            let mut zero = vec![0u8; (ATLAS * ATLAS) as usize];
+            zero[..4].fill(255);
+            zero[ATLAS as usize..ATLAS as usize + 4].fill(255);
+            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_ALPHA as i32, ATLAS, ATLAS, 0, GL_ALPHA, GL_UNSIGNED_BYTE, zero.as_ptr() as *const c_void);
+        }
+        a.slots.clear();
+        a.x = 4;
+        a.y = 0;
+        a.row_h = 4;
+    }
+
+    /// Where a letter is in the atlas (put in now if it is not); `None` = the atlas is full.
+    fn glyph_slot(&mut self, key: GlyphKey, bits: &crate::gpu::GlyphBits) -> Option<(i32, i32)> {
+        let a = self.atlas.as_mut()?;
+        if let Some(p) = a.slots.get(&key) {
+            return Some(*p);
+        }
+        let (w, h) = (bits.w as i32, bits.h as i32);
+        if w + 1 > ATLAS || h + 1 > ATLAS {
+            return None;
+        }
+        if a.x + w + 1 > ATLAS {
+            a.x = 0;
+            a.y += a.row_h;
+            a.row_h = 0;
+        }
+        if a.y + h + 1 > ATLAS {
+            return None;
+        }
+        let p = (a.x, a.y);
+        a.x += w + 1;
+        a.row_h = a.row_h.max(h + 1);
+        a.slots.insert(key, p);
+        unsafe {
+            (self.gl.glBindTexture)(GL_TEXTURE_2D, a.tex);
+            (self.gl.glTexSubImage2D)(GL_TEXTURE_2D, 0, p.0, p.1, w, h, GL_ALPHA, GL_UNSIGNED_BYTE, bits.cov.as_ptr() as *const c_void);
+        }
+        Some(p)
+    }
+
+    fn quad(v: &mut Vec<Vert>, r: [f32; 4], uv: [f32; 4], c: [f32; 4], mode: u8) {
+        let [x0, y0, x1, y1] = r;
+        let [u0, v0, u1, v1] = uv;
+        let color = c.map(|k| (k * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+        let mode = [mode, 0, 0, 0];
+        for (x, y, u, v_) in [(x0, y0, u0, v0), (x1, y0, u1, v0), (x0, y1, u0, v1), (x1, y1, u1, v1)] {
+            v.push(Vert { x, y, u, v: v_, color, mode });
+        }
+    }
+
+    /// Where a picture goes in the page of pictures (`None`: the page is full).
+    fn page_slot(&mut self, w: i32, h: i32) -> Option<(i32, i32)> {
+        let (x, y, row) = self.shelf;
+        let (x, y, row) = if x + w > self.page_w { (0, y + row, 0) } else { (x, y, row) };
+        if w > self.page_w || y + h > self.max_tex.min(4096) {
+            return None;
+        }
+        self.shelf = (x + w, y, row.max(h));
+        self.page_h = self.page_h.max(y + h);
+        Some((x, y))
+    }
+
+    /// Draws what is queued (letters, rectangles and pictures, in order), in one call.
+    /// Pixel-exact reading (no smoothing, no mipmaps) for the texture bound on the unit.
+    unsafe fn nearest(gl: &Gles) {
+        unsafe {
+            for (k, v) in [(GL_TEXTURE_MIN_FILTER, GL_NEAREST), (GL_TEXTURE_MAG_FILTER, GL_NEAREST), (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)] {
+                (gl.glTexParameteri)(GL_TEXTURE_2D, k, v);
+            }
+        }
+    }
+
+    /// The texture of a picture that does not change (sent the first time; the oldest ones
+    /// go when there are many).
+    unsafe fn cached_tex(&mut self, id: u64, w: i32, h: i32, data: &[u8]) -> u32 {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(e) = self.cached.get_mut(&id) {
+            e.1 = tick;
+            return e.0;
+        }
+        unsafe {
+            let gl = &self.gl;
+            if self.cached.len() >= 48 {
+                if let Some((&old, &(t, _))) = self.cached.iter().min_by_key(|(_, (_, used))| *used) {
+                    (gl.glDeleteTextures)(1, &t);
+                    self.cached.remove(&old);
+                }
+            }
+            let mut t = 0;
+            (gl.glGenTextures)(1, &mut t);
+            (gl.glActiveTexture)(GL_TEXTURE0 + 1);
+            (gl.glBindTexture)(GL_TEXTURE_2D, t);
+            for (k, v) in [(GL_TEXTURE_MIN_FILTER, GL_NEAREST), (GL_TEXTURE_MAG_FILTER, GL_NEAREST), (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)] {
+                (gl.glTexParameteri)(GL_TEXTURE_2D, k, v);
+            }
+            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA as i32, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data.as_ptr() as *const c_void);
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            self.cached.insert(id, (t, tick));
+            t
+        }
+    }
+
+    unsafe fn flush(&mut self) {
+        if self.verts.is_empty() {
+            return;
+        }
+        let Some((_, _, u_isize, vbo, _)) = self.prog else { return };
+        unsafe {
+            let gl = &self.gl;
+            if self.page_h > 0 {
+                (gl.glActiveTexture)(GL_TEXTURE0 + 1);
+                (gl.glBindTexture)(GL_TEXTURE_2D, self.image_tex);
+                Self::nearest(gl);
+                let n = (self.page_w * self.page_h * 4) as usize;
+                (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA as i32, self.page_w, self.page_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, self.page[..n].as_ptr() as *const c_void);
+                (gl.glActiveTexture)(GL_TEXTURE0);
+                (gl.glUniform2f)(u_isize, self.page_w as f32, self.page_h as f32);
+            }
+            (gl.glBindBuffer)(GL_ARRAY_BUFFER, vbo);
+            for chunk in self.verts.chunks(QUADS * 4) {
+                (gl.glBufferData)(GL_ARRAY_BUFFER, std::mem::size_of_val(chunk) as isize, chunk.as_ptr() as *const c_void, GL_STREAM_DRAW);
+                for (i, n, ty, norm, off) in [(0u32, 2, GL_FLOAT, 0u8, 0usize), (1, 2, GL_FLOAT, 0, 8), (2, 4, GL_UNSIGNED_BYTE, 1, 16), (3, 1, GL_UNSIGNED_BYTE, 0, 20)] {
+                    (gl.glEnableVertexAttribArray)(i);
+                    (gl.glVertexAttribPointer)(i, n, ty, norm, std::mem::size_of::<Vert>() as i32, off as *const c_void);
+                }
+                (gl.glDrawElements)(GL_TRIANGLES, (chunk.len() / 4 * 6) as i32, GL_UNSIGNED_SHORT, std::ptr::null());
+            }
+        }
+        self.verts.clear();
+        self.page_h = 0;
+        self.shelf = (0, 0, 0);
+    }
+
+    /// Draws `cmds` into the bound framebuffer (`w`×`h` pixels). `clear`: starts transparent
+    /// (else over what it has). `flip`: the first row of the picture at the bottom of the
+    /// framebuffer (a texture that the compositor shows with the first row on top).
+    ///
+    /// # Safety
+    /// A GL context has to be current, the same one each time.
+    pub unsafe fn draw(&mut self, w: i32, h: i32, cmds: &[GCmd], clear: bool, flip: bool) -> bool {
+        unsafe {
+            // Other users of the context (the compositor) leave their own state; first the way
+            // pixels are sent (an unpack buffer bound, rows of another length: GLES 3; on
+            // GLES 2 the unknown names are ignored), before anything is sent.
+            {
+                let gl = &self.gl;
+                (gl.glBindBuffer)(0x88EC, 0);
+                if let Some(d) = self.divisor {
+                    for i in 0..4 {
+                        d(i, 0);
+                    }
+                }
+                (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+                for p in [0x0CF2, 0x0CF3, 0x0CF4] {
+                    (gl.glPixelStorei)(p, 0);
+                }
+                while (gl.glGetError)() != 0 {}
+            }
+            if !self.setup() {
+                return false;
+            }
+            let Some((prog, u_size, _, _, ibo)) = self.prog else { return false };
+            let gl = &self.gl;
+            (gl.glUseProgram)(prog);
+            (gl.glBindBuffer)(GL_ELEMENT_ARRAY_BUFFER, ibo);
+            (gl.glDisable)(GL_SCISSOR_TEST);
+            if let Some(bs) = self.bind_sampler {
+                bs(0, 0);
+                bs(1, 0);
+            }
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            if let Some(a) = &self.atlas {
+                (gl.glBindTexture)(GL_TEXTURE_2D, a.tex);
+                Self::nearest(gl);
+            }
+            (gl.glViewport)(0, 0, w, h);
+            (gl.glUniform2f)(u_size, w as f32, h as f32);
+            (gl.glUniform1f)(self.u_flip, if flip { -1.0 } else { 1.0 });
+            (gl.glEnable)(GL_BLEND);
+            (gl.glBlendFunc)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.glClearColor)(0.0, 0.0, 0.0, 0.0);
+            if clear {
+                (gl.glClear)(GL_COLOR_BUFFER_BIT);
+            }
+            // The page of pictures: as wide as the widest one (at least 1024).
+            let widest = cmds.iter().map(|c| match c { GCmd::Image { w, .. } | GCmd::Mask { w, .. } => *w as i32, _ => 0 }).max().unwrap_or(0);
+            self.page_w = widest.max(1024).min(self.max_tex);
+            self.page_h = 0;
+            self.shelf = (0, 0, 0);
+            // The full pixels of the atlas, for the rectangles.
+            let solid = [1.0, 1.0, 1.0, 1.0];
+            for c in cmds {
+                match c {
+                    GCmd::Rect { r, color } => Self::quad(&mut self.verts, r.map(|v| v as f32), solid, *color, 0),
+                    GCmd::Glyph { x, y, key, bits, clip, color } => {
+                        let slot = match self.glyph_slot(*key, bits) {
+                            Some(s) => s,
+                            None => {
+                                // Full: what is queued is drawn, and the atlas starts over.
+                                self.flush();
+                                self.reset_atlas();
+                                match self.glyph_slot(*key, bits) {
+                                    Some(s) => s,
+                                    None => continue,
+                                }
+                            }
+                        };
+                        let (gw, gh) = (bits.w as i32, bits.h as i32);
+                        let x0 = (*x).max(clip[0]);
+                        let y0 = (*y).max(clip[1]);
+                        let x1 = (x + gw).min(clip[2]);
+                        let y1 = (y + gh).min(clip[3]);
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        let (u0, v0) = (slot.0 + x0 - x, slot.1 + y0 - y);
+                        let (u1, v1) = (slot.0 + x1 - x, slot.1 + y1 - y);
+                        Self::quad(&mut self.verts, [x0 as f32, y0 as f32, x1 as f32, y1 as f32], [u0 as f32, v0 as f32, u1 as f32, v1 as f32], *color, 0);
+                    }
+                    GCmd::Cached { x, y, w: cw, h: ch, id, data, clip } => {
+                        self.flush();
+                        let (cw, ch) = (*cw as i32, *ch as i32);
+                        if data.len() < (cw * ch * 4) as usize {
+                            continue;
+                        }
+                        let x0 = (*x).max(clip[0]);
+                        let y0 = (*y).max(clip[1]);
+                        let x1 = (x + cw).min(clip[2]);
+                        let y1 = (y + ch).min(clip[3]);
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        let tex = self.cached_tex(*id, cw, ch, data);
+                        let Some((_, _, u_isize, _, _)) = self.prog else { continue };
+                        let gl = &self.gl;
+                        (gl.glActiveTexture)(GL_TEXTURE0 + 1);
+                        (gl.glBindTexture)(GL_TEXTURE_2D, tex);
+                        (gl.glActiveTexture)(GL_TEXTURE0);
+                        (gl.glUniform2f)(u_isize, cw as f32, ch as f32);
+                        let r = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+                        let uv = [(x0 - x) as f32, (y0 - y) as f32, (x1 - x) as f32, (y1 - y) as f32];
+                        Self::quad(&mut self.verts, r, uv, [1.0; 4], 1);
+                        // Drawn now, with this texture (no page of pictures in it).
+                        self.page_h = 0;
+                        self.flush();
+                    }
+                    GCmd::Clear { r } => {
+                        self.flush();
+                        let gl = &self.gl;
+                        (gl.glEnable)(GL_SCISSOR_TEST);
+                        let y = if flip { r[1] } else { h - r[3] };
+                        (gl.glScissor)(r[0], y, r[2] - r[0], r[3] - r[1]);
+                        (gl.glClear)(GL_COLOR_BUFFER_BIT);
+                        (gl.glDisable)(GL_SCISSOR_TEST);
+                    }
+                    GCmd::Mask { x, y, w: mw, h: mh, cov } => {
+                        // What is there times the coverage: drawn on its own, with dst·src_alpha.
+                        self.flush();
+                        let (mw, mh) = (*mw as i32, *mh as i32);
+                        let Some(slot) = self.page_slot(mw, mh) else { continue };
+                        let need = (self.page_w * self.page_h * 4) as usize;
+                        if self.page.len() < need {
+                            self.page.resize(need, 0);
+                        }
+                        for row in 0..mh as usize {
+                            for col in 0..mw as usize {
+                                let d = ((slot.1 as usize + row) * self.page_w as usize + slot.0 as usize + col) * 4;
+                                self.page[d..d + 4].fill(cov[row * mw as usize + col]);
+                            }
+                        }
+                        let r = [*x as f32, *y as f32, (x + mw) as f32, (y + mh) as f32];
+                        let uv = [slot.0 as f32, slot.1 as f32, (slot.0 + mw) as f32, (slot.1 + mh) as f32];
+                        Self::quad(&mut self.verts, r, uv, [1.0; 4], 1);
+                        (self.gl.glBlendFunc)(GL_ZERO, GL_SRC_ALPHA);
+                        self.flush();
+                        (self.gl.glBlendFunc)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    }
+                    GCmd::Image { x, y, w: iw, h: ih, data } => {
+                        let (iw, ih) = ((*iw as i32).min(self.max_tex), *ih as i32);
+                        let slot = match self.page_slot(iw, ih) {
+                            Some(s) => s,
+                            None => {
+                                self.flush();
+                                match self.page_slot(iw, ih) {
+                                    Some(s) => s,
+                                    None => continue,
+                                }
+                            }
+                        };
+                        let need = (self.page_w * self.page_h * 4) as usize;
+                        if self.page.len() < need {
+                            self.page.resize(need, 0);
+                        }
+                        let (pw, src_w) = (self.page_w as usize, *iw_src(c) as usize);
+                        for row in 0..ih as usize {
+                            let s0 = row * src_w * 4;
+                            let d0 = ((slot.1 as usize + row) * pw + slot.0 as usize) * 4;
+                            self.page[d0..d0 + iw as usize * 4].copy_from_slice(&data[s0..s0 + iw as usize * 4]);
+                        }
+                        let r = [*x as f32, *y as f32, (x + iw) as f32, (y + ih) as f32];
+                        let uv = [slot.0 as f32, slot.1 as f32, (slot.0 + iw) as f32, (slot.1 + ih) as f32];
+                        Self::quad(&mut self.verts, r, uv, [1.0; 4], 1);
+                    }
+                }
+            }
+            self.flush();
+            true
+        }
+    }
+
+    /// Leaves the GL state as the other users of the context expect it (the compositor).
+    ///
+    /// # Safety
+    /// The context of `draw` has to be current.
+    pub unsafe fn restore(&mut self) {
+        unsafe {
+            let gl = &self.gl;
+            for i in 0..4 {
+                (gl.glDisableVertexAttribArray)(i);
+            }
+            (gl.glBindBuffer)(GL_ARRAY_BUFFER, 0);
+            (gl.glBindBuffer)(GL_ELEMENT_ARRAY_BUFFER, 0);
+            (gl.glUseProgram)(0);
+            (gl.glActiveTexture)(GL_TEXTURE0 + 1);
+            (gl.glBindTexture)(GL_TEXTURE_2D, 0);
+            (gl.glActiveTexture)(GL_TEXTURE0);
+            (gl.glBindTexture)(GL_TEXTURE_2D, 0);
+            (gl.glDisable)(GL_SCISSOR_TEST);
+            (gl.glBlendFunc)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 4);
+        }
+    }
+
+    /// The last GL error (0 = none), for finding problems.
+    ///
+    /// # Safety
+    /// A context has to be current.
+    pub unsafe fn error(&self) -> u32 {
+        unsafe { (self.gl.glGetError)() }
+    }
+
+    /// Waits for the GPU to finish (for measuring).
+    ///
+    /// # Safety
+    /// A context has to be current.
+    pub unsafe fn finish(&self) {
+        unsafe { (self.gl.glFinish)() }
+    }
+
+    /// The pixels of the bound framebuffer (RGBA, rows from the bottom).
+    ///
+    /// # Safety
+    /// A context has to be current.
+    pub unsafe fn read(&self, w: i32, h: i32) -> Vec<u8> {
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        unsafe { (self.gl.glReadPixels)(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr() as *mut c_void) };
+        px
+    }
+
+    /// The name of the GPU.
+    ///
+    /// # Safety
+    /// A context has to be current.
+    pub unsafe fn renderer_name(&self) -> String {
+        unsafe {
+            let p = (self.gl.glGetString)(0x1F01);
+            if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+        }
+    }
+}
+
+/// The real width of a picture command (rows of its data).
+fn iw_src(c: &GCmd) -> &u32 {
+    match c {
+        GCmd::Image { w, .. } => w,
+        _ => &0,
+    }
+}
+
