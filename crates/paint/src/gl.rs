@@ -78,6 +78,8 @@ api!(Gles {
     glBindAttribLocation: fn(u32, u32, *const c_char);
     glLinkProgram: fn(u32);
     glGetProgramiv: fn(u32, u32, *mut i32);
+    glDeleteProgram: fn(u32);
+    glDeleteShader: fn(u32);
     glUseProgram: fn(u32);
     glGetUniformLocation: fn(u32, *const c_char) -> i32;
     glUniform1i: fn(i32, i32);
@@ -181,6 +183,22 @@ pub struct Painter {
     /// last use).
     cached: HashMap<u64, (u32, u64)>,
     tick: u64,
+    /// `glGetProgramBinary` and `glProgramBinary`: the program kept compiled on disk.
+    binary: Option<(GetBinary, LoadBinary)>,
+}
+
+type GetBinary = unsafe extern "C" fn(u32, i32, *mut i32, *mut u32, *mut c_void);
+type LoadBinary = unsafe extern "C" fn(u32, u32, *const c_void, i32);
+
+/// Where the compiled program is kept for this GPU and driver (and these shaders): compiling
+/// it leaves ~9 MB in each process (the compiler of GLSL stays loaded), loading it does not
+/// (PLANO, Fase 27.9).
+fn binary_path(renderer: &str, version: &str) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (renderer, version, VS, FS).hash(&mut h);
+    let base = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))?;
+    Some(base.join("glove").join(format!("gpu-program-{:016x}.bin", h.finish())))
 }
 
 impl Painter {
@@ -194,8 +212,11 @@ impl Painter {
                 .iter()
                 .find_map(|n| lib.get::<*const c_void>(n).ok().map(|s| *s).filter(|p| !p.is_null()))
                 .map(|p| std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, u32)>(p));
+            let get_binary = lib.get::<*const c_void>(b"glGetProgramBinary\0").ok().map(|s| *s).filter(|p| !p.is_null());
+            let load_binary = lib.get::<*const c_void>(b"glProgramBinary\0").ok().map(|s| *s).filter(|p| !p.is_null());
+            let binary = get_binary.zip(load_binary).map(|(g, l)| (std::mem::transmute::<*const c_void, GetBinary>(g), std::mem::transmute::<*const c_void, LoadBinary>(l)));
             let gl = Gles::load(&lib, extra)?;
-            Some(Self { _lib: lib, gl, bind_sampler, divisor, prog: None, u_flip: -1, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), reject_software: false, cached: HashMap::new(), tick: 0 })
+            Some(Self { _lib: lib, gl, bind_sampler, divisor, binary, prog: None, u_flip: -1, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), reject_software: false, cached: HashMap::new(), tick: 0 })
         }
     }
 
@@ -209,38 +230,100 @@ impl Painter {
         }
         unsafe {
             let gl = &self.gl;
-            let shader = |kind: u32, src: &str| {
-                let s = (gl.glCreateShader)(kind);
-                let p = src.as_ptr() as *const c_char;
-                (gl.glShaderSource)(s, 1, &p, std::ptr::null());
-                (gl.glCompileShader)(s);
-                let mut ok = 0;
-                (gl.glGetShaderiv)(s, GL_COMPILE_STATUS, &mut ok);
-                (ok != 0).then_some(s)
+            let string = |n: u32| {
+                let p = (gl.glGetString)(n);
+                if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
             };
-            let (Some(vs), Some(fs)) = (shader(GL_VERTEX_SHADER, VS), shader(GL_FRAGMENT_SHADER, FS)) else { return false };
-            let prog = (gl.glCreateProgram)();
-            (gl.glAttachShader)(prog, vs);
-            (gl.glAttachShader)(prog, fs);
-            (gl.glBindAttribLocation)(prog, 0, c"a_pos".as_ptr());
-            (gl.glBindAttribLocation)(prog, 1, c"a_uv".as_ptr());
-            (gl.glBindAttribLocation)(prog, 2, c"a_color".as_ptr());
-            (gl.glBindAttribLocation)(prog, 3, c"a_mode".as_ptr());
-            (gl.glLinkProgram)(prog);
-            let mut ok = 0;
-            (gl.glGetProgramiv)(prog, GL_LINK_STATUS, &mut ok);
-            if ok == 0 {
-                return false;
-            }
+            let (renderer, version) = (string(0x1F01), string(0x1F02));
             // A GPU emulated on the CPU (llvmpipe, in a virtual machine or without a driver)
             // costs more than painting on the CPU: then the tiles go back to the CPU.
             // GLOVE_GPU_PAINT_SOFTWARE=1 keeps it (to test the path without a GPU).
-            let name = (gl.glGetString)(0x1F01);
-            let name = if name.is_null() { String::new() } else { std::ffi::CStr::from_ptr(name).to_string_lossy().to_lowercase() };
+            let name = renderer.to_lowercase();
             if self.reject_software && ["llvmpipe", "softpipe", "swiftshader", "software"].iter().any(|s| name.contains(s)) && std::env::var_os("GLOVE_GPU_PAINT_SOFTWARE").is_none() {
                 eprintln!("glove: the GPU is emulated ({name}); painting on the CPU");
                 return false;
             }
+            // GL_NUM_PROGRAM_BINARY_FORMATS: without one the driver keeps no binaries.
+            let mut formats = 0;
+            if self.binary.is_some() {
+                (gl.glGetIntegerv)(0x87FE, &mut formats);
+            }
+            let binary = self.binary.filter(|_| formats > 0 && std::env::var_os("GLOVE_GPU_NO_BINARY").is_none());
+            let path = binary.and_then(|_| binary_path(&renderer, &version));
+            let linked = |prog: u32| {
+                let mut ok = 0;
+                (gl.glGetProgramiv)(prog, GL_LINK_STATUS, &mut ok);
+                ok != 0
+            };
+            // The program kept from an earlier time (the attribute places go with it).
+            let kept = match (binary, &path) {
+                (Some((_, load)), Some(path)) => std::fs::read(path).ok().filter(|d| d.len() > 8 && &d[..4] == b"GLVP").and_then(|d| {
+                    let fmt = u32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+                    let prog = (gl.glCreateProgram)();
+                    load(prog, fmt, d[8..].as_ptr() as *const c_void, (d.len() - 8) as i32);
+                    while (gl.glGetError)() != 0 {}
+                    if linked(prog) {
+                        Some(prog)
+                    } else {
+                        (gl.glDeleteProgram)(prog);
+                        None
+                    }
+                }),
+                _ => None,
+            };
+            let prog = match kept {
+                Some(prog) => prog,
+                None => {
+                    let shader = |kind: u32, src: &str| {
+                        let s = (gl.glCreateShader)(kind);
+                        let p = src.as_ptr() as *const c_char;
+                        (gl.glShaderSource)(s, 1, &p, std::ptr::null());
+                        (gl.glCompileShader)(s);
+                        let mut ok = 0;
+                        (gl.glGetShaderiv)(s, GL_COMPILE_STATUS, &mut ok);
+                        (ok != 0).then_some(s)
+                    };
+                    let (Some(vs), Some(fs)) = (shader(GL_VERTEX_SHADER, VS), shader(GL_FRAGMENT_SHADER, FS)) else { return false };
+                    let prog = (gl.glCreateProgram)();
+                    (gl.glAttachShader)(prog, vs);
+                    (gl.glAttachShader)(prog, fs);
+                    (gl.glBindAttribLocation)(prog, 0, c"a_pos".as_ptr());
+                    (gl.glBindAttribLocation)(prog, 1, c"a_uv".as_ptr());
+                    (gl.glBindAttribLocation)(prog, 2, c"a_color".as_ptr());
+                    (gl.glBindAttribLocation)(prog, 3, c"a_mode".as_ptr());
+                    (gl.glLinkProgram)(prog);
+                    // The shaders go with the program (deleted now, they go when it goes).
+                    (gl.glDeleteShader)(vs);
+                    (gl.glDeleteShader)(fs);
+                    if !linked(prog) {
+                        return false;
+                    }
+                    // Kept for the next apps (written whole, then renamed: never read half).
+                    if let (Some((get, _)), Some(path)) = (binary, &path) {
+                        let mut len = 0;
+                        (gl.glGetProgramiv)(prog, 0x8741, &mut len);
+                        if len > 0 {
+                            let mut d = vec![0u8; 8 + len as usize];
+                            let (mut got, mut fmt) = (0, 0u32);
+                            get(prog, len, &mut got, &mut fmt, d[8..].as_mut_ptr() as *mut c_void);
+                            while (gl.glGetError)() != 0 {}
+                            if got > 0 && got <= len {
+                                d.truncate(8 + got as usize);
+                                d[..4].copy_from_slice(b"GLVP");
+                                d[4..8].copy_from_slice(&fmt.to_le_bytes());
+                                if let Some(dir) = path.parent() {
+                                    let _ = std::fs::create_dir_all(dir);
+                                }
+                                let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+                                if std::fs::write(&tmp, &d).is_ok() && std::fs::rename(&tmp, path).is_err() {
+                                    let _ = std::fs::remove_file(&tmp);
+                                }
+                            }
+                        }
+                    }
+                    prog
+                }
+            };
             let u_size = (gl.glGetUniformLocation)(prog, c"u_size".as_ptr());
             let u_isize = (gl.glGetUniformLocation)(prog, c"u_isize".as_ptr());
             self.u_flip = (gl.glGetUniformLocation)(prog, c"u_flip".as_ptr());

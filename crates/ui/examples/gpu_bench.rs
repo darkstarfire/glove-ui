@@ -43,8 +43,44 @@ fn window(c: &mut Canvas, f: &Fonts) {
     }
 }
 
+/// The memory of this process (kB): resident, proportional (shared libraries split among
+/// the processes that use them) and private (only this one).
+fn mem() -> String {
+    let s = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let kb = |k: &str| s.lines().filter(|l| l.starts_with(k)).filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).sum::<u64>();
+    format!("rss {} kB, pss {} kB, private clean {} kB, private dirty {} kB", kb("Rss:"), kb("Pss:"), kb("Private_Clean:"), kb("Private_Dirty:"))
+}
+
 fn main() {
+    // As the apps do (glove_ui::run).
+    glove_config::tune_memory();
     let f0 = Fonts::load_system().expect("fonts");
+    println!("memory before the GPU: {}", mem());
+    if std::env::var_os("GPU_BENCH_MEM").is_some() {
+        // Only opening the GPU and drawing nothing (a 1×1 surface): what the driver costs.
+        let _ = glove_ui::gpu::bench(1, 1, &[], 3);
+        println!("memory with the GPU open, nothing drawn: {}", mem());
+        let _ = glove_ui::gpu::bench(1, 1, &[], 1);
+        println!("memory with a second GPU context: {}", mem());
+        let s = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+        let mut cur = String::new();
+        let mut by: std::collections::BTreeMap<String, u64> = Default::default();
+        for l in s.lines() {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() >= 5 && f[0].contains('-') && !l.starts_with("Private") {
+                cur = f.get(5).map(|x| x.to_string()).unwrap_or_else(|| "[anon]".into());
+            } else if l.starts_with("Private_Dirty:") {
+                *by.entry(cur.clone()).or_default() += f[1].parse::<u64>().unwrap_or(0);
+            }
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (k, n) in v.iter().take(12) {
+            println!("  {n:>7} kB  {k}");
+        }
+        return;
+    }
+    let mut first = true;
     for scale in [1.0f32, 1.25] {
         let mut c = Canvas::new(1280.0 / scale, 800.0 / scale, scale).unwrap();
         let n = 30;
@@ -77,6 +113,9 @@ fn main() {
         let (w, h) = (c.px_width() as i32, c.px_height() as i32);
         if let Some((send, total, worst)) = glove_ui::gpu::bench(w, h, &cmds, n) {
             println!("window ×{scale}: CPU paint + wl_shm {cpu:?} | GPU: record {rec:?} + send {send:?} (done on the GPU {total:?}), {} commands, differs by {worst}", cmds.len());
+        }
+        if std::mem::take(&mut first) {
+            println!("memory with the GPU open (one window drawn): {}", mem());
         }
     }
     let f = Fonts::load_system().expect("fonts");
