@@ -385,6 +385,11 @@ pub struct Appearance {
     /// A abertura e o desligamento do sistema (o Plymouth).
     #[serde(default)]
     pub screen_boot: String,
+    /// Desenhar sem a placa de vídeo: as janelas dos apps e as peças do compositor (menus,
+    /// barra, títulos) pintadas pelo processador, o jeito antigo. Para placas ou drivers com
+    /// defeito; sem placa (ou com ela emulada) isso já acontece sozinho.
+    #[serde(default)]
+    pub cpu_drawing: bool,
 }
 
 /// As telas do sistema que têm tema próprio.
@@ -414,7 +419,7 @@ pub fn anim(d: std::time::Duration) -> std::time::Duration {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { highlight: "blue".into(), double_click_minimizes: false, scroll_jump: false, recent_apps: 10, recent_docs: 10, icon_theme: String::new(), reduce_effects: false, system_theme: false, screen_session: String::new(), screen_login: String::new(), screen_boot: String::new() }
+        Self { highlight: "blue".into(), double_click_minimizes: false, scroll_jump: false, recent_apps: 10, recent_docs: 10, icon_theme: String::new(), reduce_effects: false, system_theme: false, screen_session: String::new(), screen_login: String::new(), screen_boot: String::new(), cpu_drawing: false }
     }
 }
 

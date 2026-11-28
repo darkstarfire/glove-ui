@@ -103,7 +103,10 @@ pub(crate) fn with<R>(display: *mut c_void, f: impl FnOnce(Option<&mut Gpu>) -> 
     GPU.with(|g| {
         let mut g = g.borrow_mut();
         if g.is_none() {
-            let opened = if std::env::var_os("GLOVE_NO_GPU_PAINT").is_some() || display.is_null() { None } else { unsafe { Gpu::open(display) } };
+            // Preferências ▸ Aparência ▸ "Desenhar sem a placa de vídeo": vale para os apps abertos
+            // depois de ligada (decidido uma vez, ao abrir a placa).
+            let off = std::env::var_os("GLOVE_NO_GPU_PAINT").is_some() || glove_config::Config::load().appearance.cpu_drawing;
+            let opened = if off || display.is_null() { None } else { unsafe { Gpu::open(display) } };
             if opened.is_none() {
                 eprintln!("glove-ui: tiles painted on the CPU (no EGL/GLES)");
             }
