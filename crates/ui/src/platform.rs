@@ -239,6 +239,22 @@ struct Win {
     tiles: HashMap<u64, TileSurf>,
     /// Open or Save in a window of its own (opened by glove-ui): (owner, request, browser).
     file_of: Option<(u32, u64, crate::filebrowser::FileBrowser)>,
+    /// The window painted by the GPU of the app (PLANO, Fase 27.6): each frame lists what
+    /// changed and OpenGL ES paints it over the buffer, which keeps the older frames.
+    gpu_main: bool,
+    egl: Option<crate::gpu::EglTile>,
+    /// The areas each of the last frames painted (the newest first): a buffer some frames
+    /// old gets them too.
+    gpu_hist: std::collections::VecDeque<Vec<[i32; 4]>>,
+}
+
+impl Drop for Win {
+    fn drop(&mut self) {
+        // The EGL window goes before the surface.
+        if let Some(t) = self.egl.take() {
+            crate::gpu::drop_tile(t);
+        }
+    }
 }
 
 /// O que o usuário aumentou além do mínimo, nos eixos em que ele mexeu (`touched`); os
@@ -342,6 +358,7 @@ impl Shells {
         mem.file_native = mem.alert_native && std::env::var_os("GLOVE_FILE_SHEET").is_none();
         mem.gpu_layers = self.sub.is_some();
         mem.gpu_paint = mem.gpu_layers && crate::gpu::available(self.display as *mut std::ffi::c_void);
+        let gpu_main = mem.gpu_paint;
         Win {
             id,
             window,
@@ -385,6 +402,10 @@ impl Shells {
             alert_of: None,
             file_of: None,
             tiles: HashMap::new(),
+            // GLOVE_NO_GPU_WINDOW=1: the window painted on the CPU (the tiles still by the GPU).
+            gpu_main: gpu_main && !classic_redraw() && std::env::var_os("GLOVE_NO_GPU_WINDOW").is_none(),
+            egl: None,
+            gpu_hist: std::collections::VecDeque::new(),
         }
     }
 }
@@ -1219,6 +1240,12 @@ impl<A: App> Runner<A> {
             && !self.w.input.has_events()
             && !self.w.input.moved;
         self.w.anim_dirty = false;
+        if self.w.gpu_main {
+            // Painted by the GPU: every frame lists what changed (the noted way), also the
+            // first one and the frames only of animations.
+            self.draw_noted(t0);
+            return;
+        }
         // Com o quadro anterior anotado e o mesmo canvas: redesenho parcial. Sem
         // isso (janela nova, tamanho novo), pinta tudo de uma vez, já anotando.
         let noted = !partial && !classic_redraw();
@@ -1445,6 +1472,27 @@ impl<A: App> Runner<A> {
         let rects = glove_paint::draw::merge_rects(rects.into_iter().map(clamp).collect(), 3);
         self.w.ops = ops;
         self.w.ops_valid = true;
+        // Painted by the GPU: the buffer comes back with an older frame; what changed since
+        // that one is painted too.
+        let gpu = self.w.gpu_main && !rects.is_empty();
+        let frame_rects = rects.clone();
+        let mut rects = rects;
+        if gpu {
+            match self.gpu_window_age(pw, ph) {
+                Some(age) if age > 0 && (age as usize) <= self.w.gpu_hist.len() + 1 => {
+                    for h in self.w.gpu_hist.iter().take(age as usize - 1) {
+                        rects.extend_from_slice(h);
+                    }
+                    rects = glove_paint::draw::merge_rects(rects, 3);
+                }
+                Some(_) => rects = vec![full],
+                None => {
+                    self.gpu_window_failed(canvas);
+                    return;
+                }
+            }
+            canvas.start_gpu_clean();
+        }
         let mut t2 = t1;
         if !rects.is_empty() {
             // Passadas só para pintar: os pedidos e o estado do quadro já vieram
@@ -1477,7 +1525,7 @@ impl<A: App> Runner<A> {
                 canvas.set_region(None);
             }
             t2 = std::time::Instant::now();
-            if check_damage() {
+            if check_damage() && !gpu {
                 self.check_against_full(&canvas, &rects);
             }
             self.w.mem.drop_requests();
@@ -1490,8 +1538,12 @@ impl<A: App> Runner<A> {
             self.w.prev.clear();
             self.w.prev_key = key;
         }
+        let cmds = if gpu { Some(canvas.take_gpu()) } else { None };
         let damage = if rects.is_empty() {
             Vec::new()
+        } else if gpu {
+            // What changed since the last frame (the list says it; the pixels are on the GPU).
+            frame_rects
         } else {
             let u = rects.iter().fold([pw, ph, 0, 0], |u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]);
             frame_damage(&mut self.w.prev, canvas.data(), pw, ph, u)
@@ -1506,7 +1558,15 @@ impl<A: App> Runner<A> {
                 self.w.silent.extend(crossed);
             }
         }
-        self.present(&canvas, &damage);
+        match &cmds {
+            Some(cmds) => {
+                if !self.present_gpu(cmds, &damage, pw, ph) {
+                    self.gpu_window_failed(canvas);
+                    return;
+                }
+            }
+            None => self.present(&canvas, &damage),
+        }
         if std::mem::take(&mut self.w.need_commit) && damage.is_empty() {
             self.w.window.commit();
         }
@@ -1514,7 +1574,7 @@ impl<A: App> Runner<A> {
             let px: i64 = rects.iter().map(|r| (r[2] - r[0]) as i64 * (r[3] - r[1]) as i64).sum();
             let sent: i32 = damage.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
             eprintln!(
-                "PROF [{}] desenho={:?} (anotar={:?} ×{} pintar={:?} ×{}) envio={:?} pintou={}px de {} mudou={}px",
+                "PROF [{}] desenho={:?} (anotar={:?} ×{} pintar={:?} ×{}) envio={:?} pintou={}px de {} mudou={}px placa={}",
                 self.w.app_id,
                 t2 - t0,
                 t1 - t0,
@@ -1524,10 +1584,73 @@ impl<A: App> Runner<A> {
                 t3.elapsed(),
                 px,
                 pw as i64 * ph as i64,
-                sent
+                sent,
+                self.w.gpu_main
             );
         }
         self.w.canvas = Some(canvas);
+    }
+
+    /// The EGL window of this window (made the first time) and the age of the buffer it
+    /// paints next. `None`: no GPU after all.
+    fn gpu_window_age(&mut self, pw: i32, ph: i32) -> Option<i32> {
+        let display = self.shells.display as *mut std::ffi::c_void;
+        let surf = smithay_client_toolkit::reexports::client::Proxy::id(self.w.window.wl_surface()).as_ptr() as *mut std::ffi::c_void;
+        let w = &mut self.w;
+        crate::gpu::with(display, |g| {
+            let g = g?;
+            if w.egl.is_none() {
+                w.egl = g.new_tile(surf, pw, ph);
+            }
+            g.window_age(w.egl.as_mut()?, pw, ph)
+        })
+    }
+
+    /// Sends a frame painted by the GPU (the list covers what changed and what the buffer
+    /// lacked). `false`: failed.
+    fn present_gpu(&mut self, cmds: &[glove_paint::gpu::GCmd], damage: &[[i32; 4]], pw: i32, ph: i32) -> bool {
+        if damage.is_empty() {
+            return true;
+        }
+        let surface = self.w.window.wl_surface().clone();
+        if let Some(v) = &self.w.viewport {
+            v.set_destination(self.w.width as i32, self.w.height as i32);
+        } else {
+            surface.set_buffer_scale(self.w.int_scale);
+        }
+        // EGL commits the surface: the frame callback goes in the same commit.
+        surface.frame(&self.qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
+        let display = self.shells.display as *mut std::ffi::c_void;
+        let w = &mut self.w;
+        let ok = crate::gpu::with(display, |g| match (g, w.egl.as_mut()) {
+            (Some(g), Some(t)) => g.paint_window(t, pw, ph, cmds, damage),
+            _ => false,
+        });
+        if ok {
+            self.w.frame_pending = true;
+            self.w.shown = true;
+            self.w.gpu_hist.push_front(damage.to_vec());
+            self.w.gpu_hist.truncate(4);
+        }
+        ok
+    }
+
+    /// The GPU could not paint the window: from now on it is painted on the CPU (all of it
+    /// again, into a new canvas).
+    fn gpu_window_failed(&mut self, canvas: Canvas) {
+        eprintln!("glove-ui: painting the window by the GPU failed; back to the CPU");
+        drop(canvas);
+        self.w.gpu_main = false;
+        if let Some(t) = self.w.egl.take() {
+            crate::gpu::drop_tile(t);
+        }
+        self.w.gpu_hist.clear();
+        self.w.canvas = None;
+        self.w.ops_valid = false;
+        self.w.prev.clear();
+        self.w.prev_key = (0, 0, 0);
+        self.w.buffers.clear();
+        self.redraw_later();
     }
 
     /// GLOVE_CHECK_DAMAGE=1: pinta o quadro inteiro à parte e compara com o

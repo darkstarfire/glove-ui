@@ -27,6 +27,11 @@ pub enum GCmd {
     Glyph { x: i32, y: i32, key: GlyphKey, bits: Rc<GlyphBits>, clip: [i32; 4], color: [f32; 4] },
     /// A picture (premultiplied RGBA, `w`×`h`) painted on the CPU, at (x, y).
     Image { x: i32, y: i32, w: u32, h: u32, data: Vec<u8> },
+    /// Makes a rectangle transparent (what is under the window shows there).
+    Clear { r: [i32; 4] },
+    /// Multiplies what is there by `cov` (0 to 255, one byte per pixel, `w`×`h` at (x, y)):
+    /// the rounded corners of a window.
+    Mask { x: i32, y: i32, w: u32, h: u32, cov: Vec<u8> },
 }
 
 /// The recording of a canvas in GPU mode.
@@ -142,6 +147,30 @@ pub fn replay(cmds: &[GCmd], pm: &mut tiny_skia::Pixmap) {
                     }
                 }
             }
+            GCmd::Clear { r } => {
+                for y in r[1].max(0)..r[3].min(ph) {
+                    let a = ((y * pw + r[0].max(0)) * 4) as usize;
+                    let b = ((y * pw + r[2].min(pw)) * 4) as usize;
+                    if b > a {
+                        data[a..b].fill(0);
+                    }
+                }
+            }
+            GCmd::Mask { x, y, w, h, cov } => {
+                for row in 0..*h as i32 {
+                    for col in 0..*w as i32 {
+                        let (xx, yy) = (x + col, y + row);
+                        if xx < 0 || yy < 0 || xx >= pw || yy >= ph {
+                            continue;
+                        }
+                        let k = cov[(row * *w as i32 + col) as usize] as f32 / 255.0;
+                        let i = ((yy * pw + xx) * 4) as usize;
+                        for j in 0..4 {
+                            data[i + j] = (data[i + j] as f32 * k) as u8;
+                        }
+                    }
+                }
+            }
             GCmd::Image { x, y, w, h, data: img } => {
                 for row in 0..*h as i32 {
                     let yy = y + row;
@@ -177,7 +206,9 @@ mod tests {
 
     fn scene(c: &mut Canvas, f: &crate::Fonts) {
         c.clear(rgba(250, 250, 250, 255));
+        c.pinstripes(0.0, 0.0, 200.0, 9.0, rgba(236, 236, 236, 255), rgba(230, 230, 230, 255));
         c.fill_cell(0.0, 10.0, 200.0, 18.0, rgba(237, 243, 254, 255));
+        c.fill_rect(0.0, 82.0, 200.0, 8.0, &crate::draw::vgrad(82.0, 90.0, &[(0.0, rgba(232, 232, 232, 255)), (1.0, rgba(190, 190, 200, 255))]));
         c.fill(rrect(4.0, 30.0, 120.0, 18.0, 5.0), &solid(rgba(56, 117, 215, 255)));
         f.draw(c, "Arquivo de teste — çãõ", 8.0, 44.0, 12.0, false, rgba(255, 255, 255, 255));
         c.hline(0.0, 50.0, 200.0, rgba(0, 0, 0, 40));
@@ -188,6 +219,33 @@ mod tests {
         c.fill_rect(120.4, 52.0, 70.7, 30.3, &solid(rgba(255, 255, 255, 255)));
         c.fill_rect(130.25, 60.6, 0.5, 9.0, &solid(rgba(0, 90, 200, 255)));
         f.draw(c, "Por cima", 8.0, 78.0, 11.0, false, rgba(0, 0, 0, 220));
+        c.clear_rect(150.0, 5.0, 30.0, 20.0);
+        c.clip_top_corners(6.0);
+        c.clip_bottom_corners(6.0);
+    }
+
+    /// Gradients worked out row by row look like the ones tiny-skia paints pixel by pixel.
+    #[test]
+    fn gradient_rows_match_tiny_skia() {
+        use crate::draw::{linear, vgrad};
+        for scale in [1.0f32, 1.25, 2.0] {
+            let (w, h) = (100.0, 60.0);
+            let mut fast = Canvas::new(w, h, scale).unwrap();
+            let paints = [
+                vgrad(2.0, 50.0, &[(0.0, rgba(232, 232, 232, 255)), (0.5, rgba(150, 180, 220, 255)), (1.0, rgba(200, 200, 200, 255))]),
+                linear(10.0, 0.0, 90.0, 0.0, &[(0.0, rgba(255, 0, 0, 120)), (1.0, rgba(0, 0, 255, 200))]),
+            ];
+            for p in &paints {
+                fast.fill_rect(0.0, 0.0, w, h, p);
+            }
+            // tiny-skia itself, without the shortcut.
+            let mut slow = tiny_skia::Pixmap::new(fast.px_width(), fast.px_height()).unwrap();
+            for p in &paints {
+                slow.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w, h).unwrap(), p, tiny_skia::Transform::from_scale(scale, scale), None);
+            }
+            let worst = fast.data().iter().zip(slow.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+            assert!(worst <= 2, "scale {scale}: differs by {worst}");
+        }
     }
 
     /// The GPU list, played back, gives the same pixels as painting on the CPU.
@@ -215,6 +273,35 @@ mod tests {
                     }
                 }
             }
+            assert!(worst <= 3, "scale {scale}: differs by {worst}");
+        }
+    }
+
+    /// A window painted again only in some areas (partial redraw): the GPU list of those
+    /// areas, played over the last frame, gives the same pixels as the CPU.
+    #[test]
+    fn gpu_regions_match_cpu() {
+        let Some(f) = crate::Fonts::load_system() else { return };
+        for scale in [1.0, 1.25] {
+            let mut cpu = Canvas::new(200.0, 90.0, scale).unwrap();
+            scene(&mut cpu, &f);
+            let mut out = tiny_skia::Pixmap::new(cpu.px_width(), cpu.px_height()).unwrap();
+            out.data_mut().copy_from_slice(cpu.data());
+            let regions = [[10, 30, 90, 60], [0, 0, 40, 20], [100, 60, 250, 112]];
+            let mut g = Canvas::new(200.0, 90.0, scale).unwrap();
+            g.start_gpu_clean();
+            for r in regions {
+                cpu.set_region(Some(r));
+                scene(&mut cpu, &f);
+                cpu.set_region(None);
+                g.set_region(Some(r));
+                scene(&mut g, &f);
+                g.set_region(None);
+            }
+            let cmds = g.take_gpu();
+            assert!(g.data().iter().all(|&b| b == 0), "the canvas stays clear");
+            replay(&cmds, &mut out);
+            let worst = cpu.data().iter().zip(out.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
             assert!(worst <= 3, "scale {scale}: differs by {worst}");
         }
     }
@@ -251,5 +338,55 @@ mod bench {
         }
         let gpu = t.elapsed() / 50;
         eprintln!("cpu {cpu:?} gpu-record {gpu:?} ({n} cmds)");
+    }
+}
+
+#[cfg(test)]
+mod bench_parts {
+    use crate::draw::{rgba, rrect, solid, vgrad, Canvas};
+
+    #[test]
+    #[ignore]
+    fn bench_parts() {
+        let Some(f) = crate::Fonts::load_system() else { return };
+        let mut c = Canvas::new(1280.0, 800.0, 1.0).unwrap();
+        let parts: [(&str, &dyn Fn(&mut Canvas)); 4] = [
+            ("text", &|c: &mut Canvas| {
+                for i in 0..44 {
+                    let y = 70.0 + i as f32 * 16.0;
+                    f.draw(c, &format!("arquivo-{i}.txt"), 222.0, y + 12.0, 12.0, false, rgba(0, 0, 0, 255));
+                    f.draw(c, "Hoje, 12:47", 600.0, y + 12.0, 12.0, false, rgba(0, 0, 0, 255));
+                    f.draw(c, "2 bytes", 800.0, y + 12.0, 12.0, false, rgba(0, 0, 0, 255));
+                    f.draw(c, "Documento de texto", 900.0, y + 12.0, 12.0, false, rgba(0, 0, 0, 255));
+                }
+            }),
+            ("icons", &|c: &mut Canvas| {
+                for i in 0..44 {
+                    let y = 70.0 + i as f32 * 16.0;
+                    c.fill(rrect(204.0, y + 2.0, 12.0, 12.0, 2.0), &solid(rgba(120, 140, 170, 255)));
+                }
+            }),
+            ("gradient", &|c: &mut Canvas| {
+                c.fill_rect(0.0, 0.0, 1280.0, 60.0, &vgrad(0.0, 60.0, &[(0.0, rgba(232, 232, 232, 255)), (1.0, rgba(200, 200, 200, 255))]));
+            }),
+            ("clear", &|c: &mut Canvas| c.clear(rgba(236, 236, 236, 255))),
+        ];
+        for (name, p) in parts {
+            let n = 50;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                p(&mut c);
+            }
+            let cpu = t.elapsed() / n;
+            c.start_gpu();
+            c.take_gpu();
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                c.start_gpu_clean();
+                p(&mut c);
+                c.take_gpu();
+            }
+            eprintln!("{name}: cpu {cpu:?} gpu-record {:?}", t.elapsed() / n);
+        }
     }
 }

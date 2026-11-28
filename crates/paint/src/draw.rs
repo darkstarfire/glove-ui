@@ -39,6 +39,11 @@ pub fn solid(c: Color) -> Paint<'static> {
 }
 
 fn stops(s: &[(f32, Color)]) -> Vec<GradientStop> {
+    eff_stops(s).into_iter().map(|(p, c)| GradientStop::new(p, c)).collect()
+}
+
+/// The stops as painted: the dark appearance and the flat modern bars applied.
+fn eff_stops(s: &[(f32, Color)]) -> Vec<(f32, Color)> {
     let (dark, flat) = GRAD_REMAP.with(|r| r.get());
     // Moderno: degradê cinza-claro (barras de ferramentas, faixas) vira liso.
     let flatten = flat && s.len() > 1 && s.iter().all(|(_, c)| c.alpha() >= 0.9 && lum_sat(*c).1 <= 0.12 && lum_sat(*c).0 >= 0.7);
@@ -52,7 +57,7 @@ fn stops(s: &[(f32, Color)]) -> Vec<GradientStop> {
     s.iter()
         .map(|(p, c)| {
             let c = avg.unwrap_or(*c);
-            GradientStop::new(*p, if dark { dark_grey(c).unwrap_or(c) } else { c })
+            (p.clamp(0.0, 1.0), if dark { dark_grey(c).unwrap_or(c) } else { c })
         })
         .collect()
 }
@@ -102,8 +107,12 @@ fn dark_grey(c: Color) -> Option<Color> {
 thread_local! {
     /// Os últimos degradês criados e a impressão digital dos parâmetros deles: o
     /// redesenho parcial reconhece a tinta por comparação, sem ter de resumi-la.
-    static RECENT: std::cell::RefCell<(Vec<(u64, Shader<'static>)>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    static RECENT: std::cell::RefCell<(Vec<Recent>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
+
+/// A gradient created a moment ago: its fingerprint, the shader and, for a linear one, its
+/// two points and stops (as painted, after the dark/modern changes).
+type Recent = (u64, Shader<'static>, Option<([f32; 4], Vec<(f32, Color)>)>);
 
 fn remember(tag: u64, p: [f32; 4], s: &[(f32, Color)], shader: &Shader<'static>) {
     if matches!(shader, Shader::SolidColor(_)) {
@@ -122,17 +131,41 @@ fn remember(tag: u64, p: [f32; 4], s: &[(f32, Color)], shader: &Shader<'static>)
     RECENT.with(|r| {
         let mut r = r.borrow_mut();
         let (list, at) = &mut *r;
+        let geom = (tag == 21).then(|| (p, eff_stops(s)));
         if list.len() < 8 {
-            list.push((k.finish(), shader.clone()));
+            list.push((k.finish(), shader.clone(), geom));
         } else {
-            list[*at] = (k.finish(), shader.clone());
+            list[*at] = (k.finish(), shader.clone(), geom);
             *at = (*at + 1) % 8;
         }
     });
 }
 
 fn recall(shader: &Shader) -> Option<u64> {
-    RECENT.with(|r| r.borrow().0.iter().find(|(_, s)| s == shader).map(|(k, _)| *k))
+    RECENT.with(|r| r.borrow().0.iter().find(|(_, s, _)| s == shader).map(|(k, _, _)| *k))
+}
+
+/// The points and stops of a linear gradient created a moment ago.
+fn recall_linear(shader: &Shader) -> Option<([f32; 4], Vec<(f32, Color)>)> {
+    RECENT.with(|r| r.borrow().0.iter().find(|(_, s, _)| s == shader).and_then(|(_, _, g)| g.clone()))
+}
+
+/// The color of a gradient at `t` (stops clamped at the ends), mixed as tiny-skia does:
+/// without the alpha multiplied in.
+fn grad_at(stops: &[(f32, Color)], t: f32) -> Color {
+    let first = stops[0];
+    if t <= first.0 {
+        return first.1;
+    }
+    for w in stops.windows(2) {
+        let ((p0, c0), (p1, c1)) = (w[0], w[1]);
+        if t <= p1 {
+            let k = if p1 > p0 { (t - p0) / (p1 - p0) } else { 1.0 };
+            let l = |a: f32, b: f32| a + (b - a) * k;
+            return Color::from_rgba(l(c0.red(), c1.red()), l(c0.green(), c1.green()), l(c0.blue(), c1.blue()), l(c0.alpha(), c1.alpha())).unwrap_or(c1);
+        }
+    }
+    stops[stops.len() - 1].1
 }
 
 /// Gradiente linear entre dois pontos.
@@ -743,6 +776,12 @@ impl Canvas {
         self.set_clip(None);
         self.set_region(None);
         self.pm.fill(Color::TRANSPARENT);
+        self.start_gpu_clean();
+    }
+
+    /// GPU mode on a canvas that is already clear (only ever painted in GPU mode: every
+    /// `take_gpu` leaves it clear), keeping the clip and the region.
+    pub fn start_gpu_clean(&mut self) {
         self.gpu = Some(Box::default());
         // Every drawing notes where it paints (as in the partial redraw): that is how the
         // part painted on the CPU is known.
@@ -798,6 +837,81 @@ impl Canvas {
             }
         }
         true
+    }
+
+    /// A rectangle on whole pixels with a vertical or horizontal linear gradient: each row (or
+    /// column) has one color, worked out once (tiny-skia works out every pixel). In GPU mode
+    /// the rows go in the list as rectangles. `false`: not this case.
+    fn grad_rows(&mut self, x: f32, y: f32, w: f32, h: f32, paint: &Paint) -> bool {
+        if !matches!(paint.shader, Shader::LinearGradient(_)) || paint.blend_mode != tiny_skia::BlendMode::SourceOver {
+            return false;
+        }
+        let s = self.scale;
+        let e = [x * s, y * s, (x + w) * s, (y + h) * s];
+        if paint.anti_alias && !e.iter().all(|v| (v - v.round()).abs() < 0.001) {
+            return false;
+        }
+        let Some((p, stops)) = recall_linear(&paint.shader) else { return false };
+        if stops.is_empty() {
+            return false;
+        }
+        let vertical = p[0] == p[2] && p[1] != p[3];
+        let horizontal = p[1] == p[3] && p[0] != p[2];
+        if !vertical && !horizontal {
+            return false;
+        }
+        let r = e.map(|v| v.round() as i32);
+        // Where it can paint: the crop (GPU) or the pixels at hand (CPU).
+        let area = if self.gpu.is_some() {
+            match self.gpu_begin() {
+                Some(c) => c,
+                None => return true,
+            }
+        } else {
+            inter(self.bounds(), self.inner)
+        };
+        let r = inter(r, area);
+        if is_empty(r) {
+            return true;
+        }
+        let (a0, a1, lo, hi) = if vertical { (p[1], p[3], r[1], r[3]) } else { (p[0], p[2], r[0], r[2]) };
+        let color = |at: i32| grad_at(&stops, ((at as f32 + 0.5) / s - a0) / (a1 - a0));
+        let mut at = lo;
+        while at < hi {
+            let c = color(at);
+            // Rows of the same color go together.
+            let mut end = at + 1;
+            while end < hi && color(end) == c {
+                end += 1;
+            }
+            let band = if vertical { [r[0], at, r[2], end] } else { [at, r[1], end, r[3]] };
+            if self.gpu.is_some() {
+                self.gpu_rect(band, c);
+            } else {
+                self.blend_band(band, c);
+            }
+            at = end;
+        }
+        true
+    }
+
+    /// Paints a band of one color over what is there (pixels of the whole image, inside
+    /// `bounds`).
+    fn blend_band(&mut self, r: [i32; 4], c: Color) {
+        let n = ((r[2] - r[0]) * 4) as usize;
+        if n == 0 || c.alpha() <= 0.0 {
+            return;
+        }
+        let row = premul(c).repeat(n / 4);
+        for yy in r[1]..r[3] {
+            let i = self.idx(r[0], yy);
+            let dst = &mut self.pm.data_mut()[i..i + n];
+            if row[3] == 255 {
+                dst.copy_from_slice(&row);
+            } else {
+                blend_row(dst, &row);
+            }
+        }
     }
 
     /// GPU mode: a rectangle of one color with edges between pixels, smoothed as the CPU
@@ -1038,11 +1152,16 @@ impl Canvas {
         let mut h = Fp::new(1);
         h.color(c);
         let full = [0, 0, self.px_width() as i32, self.px_height() as i32];
-        if let Some(g) = &mut self.gpu {
-            // GPU mode: everything before is covered.
-            g.cmds.clear();
-            g.seg = None;
-            self.pm.fill(Color::TRANSPARENT);
+        if self.gpu.is_some() {
+            // GPU mode: the visible part becomes this color (all of it: what was listed
+            // before is covered).
+            let Some(clip) = self.gpu_begin() else { return };
+            if let Some(g) = &mut self.gpu {
+                if clip == full {
+                    g.cmds.clear();
+                }
+                g.cmds.push(crate::gpu::GCmd::Clear { r: clip });
+            }
             self.gpu_rect(full, c);
             return;
         }
@@ -1124,6 +1243,19 @@ impl Canvas {
     /// Apaga um retângulo (fica transparente): o buraco por onde aparece o que está
     /// embaixo da janela do kit (ex.: a página de um navegador, num widget do sistema).
     pub fn clear_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if self.gpu.is_some() {
+            let s = self.scale;
+            let r = [x * s, y * s, (x + w) * s, (y + h) * s].map(|v| v.round() as i32);
+            if let Some(clip) = self.gpu_begin() {
+                let r = inter(r, clip);
+                if !is_empty(r) {
+                    if let Some(g) = &mut self.gpu {
+                        g.cmds.push(crate::gpu::GCmd::Clear { r });
+                    }
+                }
+            }
+            return;
+        }
         let mut k = Fp::new(91);
         for v in [x, y, w, h] {
             k.f(v);
@@ -1160,6 +1292,9 @@ impl Canvas {
                     return;
                 }
             }
+            if self.grad_rows(x, y, w, h, paint) {
+                return;
+            }
         }
         if self.rec.is_some() {
             let mut k = Fp::new(5);
@@ -1172,6 +1307,9 @@ impl Canvas {
             }
         }
         if !self.visible(x, y, w, h) {
+            return;
+        }
+        if self.grad_rows(x, y, w, h, paint) {
             return;
         }
         // Na escala 1, dentro de um recorte: o tiny-skia desenha retângulos por
@@ -1281,6 +1419,21 @@ impl Canvas {
         let (x0, y0, x1, y1) = self.px_range(x, y, w, h);
         let s = self.scale;
         if x0 >= x1 {
+            return;
+        }
+        if self.gpu.is_some() {
+            // GPU mode: each run of rows of one color is a rectangle.
+            let color_of = |yy: i32| if ((((yy as f32 + 0.5) / s - y).floor() as i32) / 2) % 2 == 0 { a } else { b };
+            let mut start = y0;
+            while start < y1 {
+                let c = color_of(start);
+                let mut end = start + 1;
+                while end < y1 && color_of(end) == c {
+                    end += 1;
+                }
+                self.gpu_rect([x0, start, x1, end], c);
+                start = end;
+            }
             return;
         }
         // Linha pronta de cada cor: copiada (opaca) ou composta com inteiros.
@@ -1427,6 +1580,9 @@ impl Canvas {
         let r = r * self.scale;
         let (w, h) = (self.px_width() as i32, self.px_height() as i32);
         let ri = r.ceil() as i32;
+        if self.gpu_corners(r, [(0, h - ri), (w - ri, h - ri)], false) {
+            return;
+        }
         if self.corner_notes(10, r, [[0, h - ri, ri, h], [w - ri, h - ri, w, h]]) {
             return;
         }
@@ -1461,6 +1617,9 @@ impl Canvas {
         let r = r * self.scale;
         let w = self.px_width() as i32;
         let ri = r.ceil() as i32;
+        if self.gpu_corners(r, [(0, 0), (w - ri, 0)], true) {
+            return;
+        }
         if self.corner_notes(11, r, [[0, 0, ri, ri], [w - ri, 0, w, ri]]) {
             return;
         }
@@ -1488,6 +1647,50 @@ impl Canvas {
                 }
             }
         }
+    }
+
+    /// GPU mode: the two rounded corners as masks (`at`: top-left of the left and the right
+    /// one). The same coverage as painting them on the CPU. `true` = listed.
+    fn gpu_corners(&mut self, r: f32, at: [(i32, i32); 2], top: bool) -> bool {
+        if self.gpu.is_none() {
+            return false;
+        }
+        let Some(clip) = self.gpu_begin() else { return true };
+        let ri = r.ceil() as i32;
+        if ri <= 0 {
+            return true;
+        }
+        for (side, (x0, y0)) in at.into_iter().enumerate() {
+            let mut cov = vec![255u8; (ri * ri) as usize];
+            let mut any = false;
+            for row in 0..ri {
+                for col in 0..ri {
+                    let (x, y) = (x0 + col, y0 + row);
+                    if x < clip[0] || x >= clip[2] || y < clip[1] || y >= clip[3] {
+                        continue;
+                    }
+                    // Distance from the corner of the window, as the CPU counts it.
+                    let dx = if side == 0 { col } else { ri - 1 - col };
+                    let dy = if top { row } else { ri - 1 - row };
+                    let (px, py) = (dx as f32 + 0.5, dy as f32 + 0.5);
+                    if px >= r || py >= r {
+                        continue;
+                    }
+                    let d = ((r - px).powi(2) + (r - py).powi(2)).sqrt();
+                    let c = (r - d + 0.5).clamp(0.0, 1.0);
+                    if c < 1.0 {
+                        cov[(row * ri + col) as usize] = (c * 255.0) as u8;
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                if let Some(g) = &mut self.gpu {
+                    g.cmds.push(crate::gpu::GCmd::Mask { x: x0, y: y0, w: ri as u32, h: ri as u32, cov });
+                }
+            }
+        }
+        true
     }
 
     /// Os dois cantos arredondados são duas operações (cada uma na sua ponta).

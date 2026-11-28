@@ -31,6 +31,10 @@ const EGL_PLATFORM_WAYLAND_KHR: u32 = 0x31D8;
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_ZERO: u32 = 0;
+const GL_SRC_ALPHA: u32 = 0x0302;
+const EGL_BUFFER_AGE_EXT: i32 = 0x313D;
 const GL_ONE: u32 = 1;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_TRIANGLES: u32 = 4;
@@ -91,6 +95,7 @@ api!(Egl {
     eglSwapBuffers: fn(EglDisplay, EglSurface) -> u32;
     eglSwapInterval: fn(EglDisplay, i32) -> u32;
     eglCreatePbufferSurface: fn(EglDisplay, EglConfig, *const i32) -> EglSurface;
+    eglQuerySurface: fn(EglDisplay, EglSurface, i32, *mut i32) -> u32;
 });
 
 api!(Gles {
@@ -99,6 +104,8 @@ api!(Gles {
     glClear: fn(u32);
     glEnable: fn(u32);
     glBlendFunc: fn(u32, u32);
+    glDisable: fn(u32);
+    glScissor: fn(i32, i32, i32, i32);
     glCreateShader: fn(u32) -> u32;
     glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
     glCompileShader: fn(u32);
@@ -211,6 +218,8 @@ pub struct Gpu {
     shelf: (i32, i32, i32),
     /// Could not paint (no program, or the GPU is emulated): every window paints on the CPU.
     broken: bool,
+    /// `eglSwapBuffersWithDamage` (only the areas that changed go to the compositor).
+    swap_damage: Option<unsafe extern "C" fn(EglDisplay, EglSurface, *const i32, i32) -> u32>,
 }
 
 thread_local! {
@@ -287,12 +296,13 @@ impl Gpu {
             if (egl.eglChooseConfig)(dpy, attrs.as_ptr(), &mut cfg, 1, &mut n) == 0 || n < 1 {
                 return None;
             }
+            let swap_damage = [c"eglSwapBuffersWithDamageKHR", c"eglSwapBuffersWithDamageEXT"].iter().map(|n| gpa(n.as_ptr())).find(|p| !p.is_null()).map(|p| std::mem::transmute::<*const c_void, unsafe extern "C" fn(EglDisplay, EglSurface, *const i32, i32) -> u32>(p));
             let cattrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
             let ctx = (egl.eglCreateContext)(dpy, cfg, std::ptr::null_mut(), cattrs.as_ptr());
             if ctx.is_null() {
                 return None;
             }
-            Some(Self { _libs: (le, lg, lw), egl, gl, wl, dpy, cfg, ctx, prog: None, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), broken: false })
+            Some(Self { _libs: (le, lg, lw), egl, gl, wl, dpy, cfg, ctx, prog: None, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), broken: false, swap_damage })
         }
     }
 
@@ -508,11 +518,36 @@ impl Gpu {
                 (self.wl.wl_egl_window_resize)(t.win, w, h, 0, 0);
                 t.size = (w, h);
             }
-            self.paint_on(t.surf, w, h, cmds)
+            self.paint_on(t.surf, w, h, cmds, true, None)
         }
     }
 
-    unsafe fn paint_on(&mut self, surf: EglSurface, w: i32, h: i32, cmds: &[GCmd]) -> bool {
+    /// The window: how many frames old the buffer it paints next is (0 = unknown, paint all).
+    /// The EGL window follows the size first.
+    pub(crate) fn window_age(&mut self, t: &mut EglTile, w: i32, h: i32) -> Option<i32> {
+        unsafe {
+            if t.size != (w, h) {
+                (self.wl.wl_egl_window_resize)(t.win, w, h, 0, 0);
+                t.size = (w, h);
+            }
+            if (self.egl.eglMakeCurrent)(self.dpy, t.surf, t.surf, self.ctx) == 0 {
+                return None;
+            }
+            let mut age = 0;
+            if (self.egl.eglQuerySurface)(self.dpy, t.surf, EGL_BUFFER_AGE_EXT, &mut age) == 0 {
+                age = 0;
+            }
+            Some(age)
+        }
+    }
+
+    /// Paints the areas of the window that changed (`damage`, pixels; the list covers them
+    /// all) over what the buffer had, and sends them.
+    pub(crate) fn paint_window(&mut self, t: &mut EglTile, w: i32, h: i32, cmds: &[GCmd], damage: &[[i32; 4]]) -> bool {
+        unsafe { self.paint_on(t.surf, w, h, cmds, false, Some(damage)) }
+    }
+
+    unsafe fn paint_on(&mut self, surf: EglSurface, w: i32, h: i32, cmds: &[GCmd], clear: bool, damage: Option<&[[i32; 4]]>) -> bool {
         unsafe {
             if (self.egl.eglMakeCurrent)(self.dpy, surf, surf, self.ctx) == 0 {
                 return false;
@@ -530,9 +565,11 @@ impl Gpu {
             (gl.glEnable)(GL_BLEND);
             (gl.glBlendFunc)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             (gl.glClearColor)(0.0, 0.0, 0.0, 0.0);
-            (gl.glClear)(GL_COLOR_BUFFER_BIT);
+            if clear {
+                (gl.glClear)(GL_COLOR_BUFFER_BIT);
+            }
             // The page of pictures: as wide as the widest one (at least 1024).
-            let widest = cmds.iter().map(|c| if let GCmd::Image { w, .. } = c { *w as i32 } else { 0 }).max().unwrap_or(0);
+            let widest = cmds.iter().map(|c| match c { GCmd::Image { w, .. } | GCmd::Mask { w, .. } => *w as i32, _ => 0 }).max().unwrap_or(0);
             self.page_w = widest.max(1024).min(self.max_tex);
             self.page_h = 0;
             self.shelf = (0, 0, 0);
@@ -566,6 +603,36 @@ impl Gpu {
                         let (u1, v1) = (slot.0 + x1 - x, slot.1 + y1 - y);
                         Self::quad(&mut self.verts, [x0 as f32, y0 as f32, x1 as f32, y1 as f32], [u0 as f32, v0 as f32, u1 as f32, v1 as f32], *color, 0);
                     }
+                    GCmd::Clear { r } => {
+                        self.flush();
+                        let gl = &self.gl;
+                        (gl.glEnable)(GL_SCISSOR_TEST);
+                        (gl.glScissor)(r[0], h - r[3], r[2] - r[0], r[3] - r[1]);
+                        (gl.glClear)(GL_COLOR_BUFFER_BIT);
+                        (gl.glDisable)(GL_SCISSOR_TEST);
+                    }
+                    GCmd::Mask { x, y, w: mw, h: mh, cov } => {
+                        // What is there times the coverage: drawn on its own, with dst·src_alpha.
+                        self.flush();
+                        let (mw, mh) = (*mw as i32, *mh as i32);
+                        let Some(slot) = self.page_slot(mw, mh) else { continue };
+                        let need = (self.page_w * self.page_h * 4) as usize;
+                        if self.page.len() < need {
+                            self.page.resize(need, 0);
+                        }
+                        for row in 0..mh as usize {
+                            for col in 0..mw as usize {
+                                let d = ((slot.1 as usize + row) * self.page_w as usize + slot.0 as usize + col) * 4;
+                                self.page[d..d + 4].fill(cov[row * mw as usize + col]);
+                            }
+                        }
+                        let r = [*x as f32, *y as f32, (x + mw) as f32, (y + mh) as f32];
+                        let uv = [slot.0 as f32, slot.1 as f32, (slot.0 + mw) as f32, (slot.1 + mh) as f32];
+                        Self::quad(&mut self.verts, r, uv, [1.0; 4], 1);
+                        (self.gl.glBlendFunc)(GL_ZERO, GL_SRC_ALPHA);
+                        self.flush();
+                        (self.gl.glBlendFunc)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    }
                     GCmd::Image { x, y, w: iw, h: ih, data } => {
                         let (iw, ih) = ((*iw as i32).min(self.max_tex), *ih as i32);
                         let slot = match self.page_slot(iw, ih) {
@@ -595,7 +662,14 @@ impl Gpu {
                 }
             }
             self.flush();
-            (self.egl.eglSwapBuffers)(self.dpy, surf) != 0
+            match (damage, self.swap_damage) {
+                (Some(d), Some(swap)) if !d.is_empty() => {
+                    // EGL counts the rows from the bottom.
+                    let rects: Vec<i32> = d.iter().flat_map(|r| [r[0], h - r[3], r[2] - r[0], r[3] - r[1]]).collect();
+                    swap(self.dpy, surf, rects.as_ptr(), d.len() as i32) != 0
+                }
+                _ => (self.egl.eglSwapBuffers)(self.dpy, surf) != 0,
+            }
         }
     }
 }
@@ -624,12 +698,12 @@ pub fn bench(w: i32, h: i32, cmds: &[GCmd], rounds: u32) -> Option<(std::time::D
         if surf.is_null() {
             return None;
         }
-        g.paint_on(surf, w, h, cmds);
+        g.paint_on(surf, w, h, cmds, true, None);
         (g.gl.glFinish)();
         let (mut send, mut total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         for _ in 0..rounds {
             let t = std::time::Instant::now();
-            g.paint_on(surf, w, h, cmds);
+            g.paint_on(surf, w, h, cmds, true, None);
             send += t.elapsed();
             (g.gl.glFinish)();
             total += t.elapsed();
