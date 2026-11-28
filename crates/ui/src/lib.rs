@@ -13,6 +13,9 @@ pub mod menu;
 pub mod print;
 mod panels;
 #[cfg_attr(feature = "gtk", allow(dead_code))]
+#[doc(hidden)]
+pub mod gpu;
+#[cfg_attr(feature = "gtk", allow(dead_code))]
 mod platform;
 #[cfg(feature = "gtk")]
 mod gtk_platform;

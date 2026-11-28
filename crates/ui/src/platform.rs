@@ -279,6 +279,8 @@ struct Shells {
     viewporter: Option<WpViewporter>,
     /// Surfaces inside the window (the tiles of the scrolling layers, placed by the GPU).
     sub: Option<SubcompositorState>,
+    /// The `wl_display` pointer (for EGL: the tiles painted by the GPU of the app).
+    display: usize,
 }
 
 /// A tile of a scrolling layer shown by the GPU: a surface under the window, cropped to the
@@ -290,10 +292,15 @@ struct TileSurf {
     buffer: Option<Buffer>,
     version: u64,
     place: Option<(i32, i32, i32, i32, i32)>,
+    /// Its EGL window (painted by the GPU of the app).
+    egl: Option<crate::gpu::EglTile>,
 }
 
 impl Drop for TileSurf {
     fn drop(&mut self) {
+        if let Some(t) = self.egl.take() {
+            crate::gpu::drop_tile(t);
+        }
         self.viewport.destroy();
         self.sub.destroy();
         self.surface.destroy();
@@ -334,6 +341,7 @@ impl Shells {
         // GLOVE_FILE_SHEET=1: Open and Save as a sheet inside the window (the old way).
         mem.file_native = mem.alert_native && std::env::var_os("GLOVE_FILE_SHEET").is_none();
         mem.gpu_layers = self.sub.is_some();
+        mem.gpu_paint = mem.gpu_layers && crate::gpu::available(self.display as *mut std::ffi::c_void);
         Win {
             id,
             window,
@@ -624,7 +632,8 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     // GLOVE_NO_GPU_LAYERS=1: the scrolling layers copied into the window (the old way).
     let sub = if viewporter.is_some() && std::env::var_os("GLOVE_NO_GPU_LAYERS").is_none() { SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok() } else { None };
 
-    let shells = Shells { compositor, xdg, frac_mgr, viewporter, sub };
+    let display = if sub.is_some() { conn.backend().display_ptr() as usize } else { 0 };
+    let shells = Shells { compositor, xdg, frac_mgr, viewporter, sub, display };
     let first = shells.open(&qh, 0, &opts);
 
     // Recarrega o tema quando a configuração muda.
@@ -923,6 +932,11 @@ impl<A: App> Runner<A> {
         let parent = w.window.wl_surface().clone();
         let fractional = w.viewport.is_some();
         let (scale, int_scale) = (w.scale, w.int_scale.max(1));
+        let display = self.shells.display as *mut std::ffi::c_void;
+        let t0 = std::time::Instant::now();
+        let mut sent = 0;
+        let mut stats = (0usize, 0usize, 0usize);
+        let mut gpu_failed = false;
         let mut changed = false;
         let before = w.tiles.len();
         w.tiles.retain(|tid, _| places.iter().any(|p| p.tid == *tid));
@@ -936,31 +950,16 @@ impl<A: App> Runner<A> {
                     surface.set_input_region(Some(empty.wl_region()));
                 }
                 let viewport = vp.get_viewport(&surface, qh, NoEvents);
-                w.tiles.insert(p.tid, TileSurf { surface, sub, viewport, buffer: None, version: 0, place: None });
+                w.tiles.insert(p.tid, TileSurf { surface, sub, viewport, buffer: None, version: 0, place: None, egl: None });
             }
             let Some(t) = w.tiles.get_mut(&p.tid) else { continue };
             let Some(layer) = w.mem.layers.get(&p.tid) else { continue };
             let (pw, ph) = (layer.canvas.px_width() as i32, layer.canvas.px_height() as i32);
-            let mut commit = false;
-            if t.version != p.version {
-                let Ok((buf, dst)) = pool.create_buffer(pw, ph, pw * 4, wl_shm::Format::Argb8888) else { continue };
-                // RGBA (tiny-skia) → BGRA (wl_shm Argb8888 em little-endian)
-                for (d, s) in dst.chunks_exact_mut(4).zip(layer.canvas.data().chunks_exact(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
-                }
-                if buf.attach_to(&t.surface).is_err() {
-                    continue;
-                }
-                t.surface.damage_buffer(0, 0, pw, ph);
-                t.buffer = Some(buf);
-                t.version = p.version;
-                commit = true;
-            }
+            let repaint = t.version != p.version;
+            let mut commit = repaint;
+            // Where it goes and what part shows first: painting by the GPU commits the surface.
             let place = (p.x.round() as i32, p.y.round() as i32, p.w.round() as i32, p.src_y, p.h_px);
-            if t.place != Some(place) || commit {
+            if t.place != Some(place) || repaint {
                 t.sub.set_position(place.0, place.1);
                 if fractional {
                     // From the edges in pixels: each tile ends exactly where the next one
@@ -980,10 +979,68 @@ impl<A: App> Runner<A> {
                 t.place = Some(place);
                 commit = true;
             }
+            if repaint {
+                if let Some(cmds) = &layer.cmds {
+                    for c in cmds {
+                        stats.0 += 1;
+                        if let glove_paint::gpu::GCmd::Image { w, h, .. } = c {
+                            stats.1 += 1;
+                            stats.2 += (*w * *h) as usize;
+                        }
+                    }
+                    // Painted by the GPU of the app (EGL commits the surface).
+                    let surf = smithay_client_toolkit::reexports::client::Proxy::id(&t.surface).as_ptr() as *mut std::ffi::c_void;
+                    let ok = crate::gpu::with(display, |g| {
+                        let Some(g) = g else { return false };
+                        if t.egl.is_none() {
+                            t.egl = g.new_tile(surf, pw, ph);
+                        }
+                        match &mut t.egl {
+                            Some(e) => g.paint(e, pw, ph, cmds),
+                            None => false,
+                        }
+                    });
+                    if !ok {
+                        gpu_failed = true;
+                        continue;
+                    }
+                    t.buffer = None;
+                    t.version = p.version;
+                    changed = true;
+                    sent += 1;
+                    continue;
+                }
+                let Ok((buf, dst)) = pool.create_buffer(pw, ph, pw * 4, wl_shm::Format::Argb8888) else { continue };
+                // RGBA (tiny-skia) → BGRA (wl_shm Argb8888 em little-endian)
+                for (d, s) in dst.chunks_exact_mut(4).zip(layer.canvas.data().chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+                if buf.attach_to(&t.surface).is_err() {
+                    continue;
+                }
+                t.surface.damage_buffer(0, 0, pw, ph);
+                t.buffer = Some(buf);
+                t.version = p.version;
+                sent += 1;
+            }
             if commit {
                 t.surface.commit();
                 changed = true;
             }
+        }
+        if sent > 0 && std::env::var_os("GLOVE_PROF").is_some() {
+            eprintln!("PROF [{}] blocos={:?} n={} gpu={} comandos={} imagens={} ({}px)", w.app_id, t0.elapsed(), sent, w.mem.gpu_paint, stats.0, stats.1, stats.2);
+        }
+        if gpu_failed {
+            // No GPU after all: every tile is painted again on the CPU, as surfaces of their own.
+            eprintln!("glove-ui: painting the tiles by the GPU failed; back to the CPU");
+            w.mem.gpu_paint = false;
+            w.mem.layers.clear();
+            w.tiles.clear();
+            w.dirty = true;
         }
         if changed {
             w.need_commit = true;

@@ -1,0 +1,255 @@
+//! Drawing recorded for the GPU (PLANO, Fase 27.5): a canvas in GPU mode does not paint
+//! solid rectangles and letters, it lists them (the GPU of the app draws them from a glyph
+//! atlas). Everything else (paths, gradients, images) is still painted on the CPU, into the
+//! canvas, and goes in the list as a picture of the part it touched, in the same order:
+//! the result is the same as painting everything on the CPU.
+
+use std::rc::Rc;
+
+/// The coverage of one letter (0 = nothing, 255 = full), as `Fonts` rasterized it.
+pub struct GlyphBits {
+    pub left: i32,
+    pub top: i32,
+    pub w: usize,
+    pub h: usize,
+    pub cov: Vec<u8>,
+}
+
+/// What identifies a letter bitmap in the atlas: the fonts, the character, the size in
+/// pixels and bold.
+pub type GlyphKey = (u64, char, u32, bool);
+
+/// One drawing command, in pixels of the whole canvas.
+pub enum GCmd {
+    /// A rectangle of one color (premultiplied RGBA, 0 to 1), already cropped.
+    Rect { r: [i32; 4], color: [f32; 4] },
+    /// A letter with its top-left corner at (x, y), cropped to `clip`.
+    Glyph { x: i32, y: i32, key: GlyphKey, bits: Rc<GlyphBits>, clip: [i32; 4], color: [f32; 4] },
+    /// A picture (premultiplied RGBA, `w`×`h`) painted on the CPU, at (x, y).
+    Image { x: i32, y: i32, w: u32, h: u32, data: Vec<u8> },
+}
+
+/// The recording of a canvas in GPU mode.
+#[derive(Default)]
+pub struct GpuRec {
+    pub cmds: Vec<GCmd>,
+    /// The part of the canvas painted on the CPU since the last command (to cut out as a
+    /// picture before the next GPU command).
+    pub seg: Option<[i32; 4]>,
+}
+
+impl GpuRec {
+    pub fn touch(&mut self, b: [i32; 4]) {
+        if b[0] >= b[2] || b[1] >= b[3] {
+            return;
+        }
+        self.seg = Some(match self.seg {
+            Some(s) => [s[0].min(b[0]), s[1].min(b[1]), s[2].max(b[2]), s[3].max(b[3])],
+            None => b,
+        });
+    }
+}
+
+/// A fast hasher for small keys (letters in caches): the default one is made to resist
+/// attacks and costs more than the lookup itself here.
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+
+/// Premultiplied color, 0 to 1.
+pub fn premul_f(c: tiny_skia::Color) -> [f32; 4] {
+    let a = c.alpha();
+    [c.red() * a, c.green() * a, c.blue() * a, a]
+}
+
+/// Plays a list on the CPU (over what `pm` has): the reference of what the GPU draws, and
+/// the way back when there is no GPU.
+pub fn replay(cmds: &[GCmd], pm: &mut tiny_skia::Pixmap) {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    let over = |data: &mut [u8], i: usize, c: [f32; 4], k: f32| {
+        let a = c[3] * k;
+        let inv = 1.0 - a;
+        for j in 0..3 {
+            data[i + j] = (c[j] * k * 255.0 + data[i + j] as f32 * inv) as u8;
+        }
+        data[i + 3] = (a * 255.0 + data[i + 3] as f32 * inv) as u8;
+    };
+    for c in cmds {
+        match c {
+            GCmd::Rect { r, color } => {
+                for y in r[1].max(0)..r[3].min(ph) {
+                    for x in r[0].max(0)..r[2].min(pw) {
+                        over(data, ((y * pw + x) * 4) as usize, *color, 1.0);
+                    }
+                }
+            }
+            GCmd::Glyph { x, y, bits, clip, color, .. } => {
+                let [cx0, cy0, cx1, cy1] = [clip[0].max(0), clip[1].max(0), clip[2].min(pw), clip[3].min(ph)];
+                for row in 0..bits.h as i32 {
+                    let yy = y + row;
+                    if yy < cy0 || yy >= cy1 {
+                        continue;
+                    }
+                    for col in 0..bits.w as i32 {
+                        let xx = x + col;
+                        if xx < cx0 || xx >= cx1 {
+                            continue;
+                        }
+                        let cov = bits.cov[row as usize * bits.w + col as usize];
+                        if cov != 0 {
+                            over(data, ((yy * pw + xx) * 4) as usize, *color, cov as f32 / 255.0);
+                        }
+                    }
+                }
+            }
+            GCmd::Image { x, y, w, h, data: img } => {
+                for row in 0..*h as i32 {
+                    let yy = y + row;
+                    if yy < 0 || yy >= ph {
+                        continue;
+                    }
+                    for col in 0..*w as i32 {
+                        let xx = x + col;
+                        if xx < 0 || xx >= pw {
+                            continue;
+                        }
+                        let s = ((row * *w as i32 + col) * 4) as usize;
+                        let a = img[s + 3] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        let i = ((yy * pw + xx) * 4) as usize;
+                        let inv = 255 - a;
+                        for j in 0..4 {
+                            data[i + j] = (img[s + j] as u32 + (data[i + j] as u32 * inv + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw::{rgba, rrect, solid, Canvas};
+
+    fn scene(c: &mut Canvas, f: &crate::Fonts) {
+        c.clear(rgba(250, 250, 250, 255));
+        c.fill_cell(0.0, 10.0, 200.0, 18.0, rgba(237, 243, 254, 255));
+        c.fill(rrect(4.0, 30.0, 120.0, 18.0, 5.0), &solid(rgba(56, 117, 215, 255)));
+        f.draw(c, "Arquivo de teste — çãõ", 8.0, 44.0, 12.0, false, rgba(255, 255, 255, 255));
+        c.hline(0.0, 50.0, 200.0, rgba(0, 0, 0, 40));
+        c.set_clip(Some([0, 0, 60, 200]));
+        f.draw(c, "Cortado na coluna", 8.0, 66.0, 12.0, true, rgba(0, 0, 0, 255));
+        c.set_clip(None);
+        c.fill_rect(3.3, 70.2, 50.0, 8.0, &solid(rgba(200, 30, 30, 180)));
+        c.fill_rect(120.4, 52.0, 70.7, 30.3, &solid(rgba(255, 255, 255, 255)));
+        c.fill_rect(130.25, 60.6, 0.5, 9.0, &solid(rgba(0, 90, 200, 255)));
+        f.draw(c, "Por cima", 8.0, 78.0, 11.0, false, rgba(0, 0, 0, 220));
+    }
+
+    /// The GPU list, played back, gives the same pixels as painting on the CPU.
+    #[test]
+    fn gpu_list_matches_cpu() {
+        let Some(f) = crate::Fonts::load_system() else { return };
+        for scale in [1.0, 1.25, 2.0] {
+            let mut cpu = Canvas::new(200.0, 90.0, scale).unwrap();
+            scene(&mut cpu, &f);
+            let mut g = Canvas::new(200.0, 90.0, scale).unwrap();
+            g.start_gpu();
+            scene(&mut g, &f);
+            let cmds = g.take_gpu();
+            assert!(cmds.iter().any(|c| matches!(c, GCmd::Glyph { .. })));
+            assert!(cmds.iter().any(|c| matches!(c, GCmd::Image { .. })));
+            assert!(g.data().iter().all(|&b| b == 0), "the canvas stays clear");
+            let mut out = tiny_skia::Pixmap::new(cpu.px_width(), cpu.px_height()).unwrap();
+            replay(&cmds, &mut out);
+            let worst = cpu.data().iter().zip(out.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+            if worst > 3 {
+                let w = cpu.px_width() as usize;
+                for (i, (a, b)) in cpu.data().chunks(4).zip(out.data().chunks(4)).enumerate() {
+                    if a.iter().zip(b).any(|(x, y)| (*x as i32 - *y as i32).abs() > 3) {
+                        eprintln!("px ({}, {}) cpu {:?} gpu {:?}", i % w, i / w, a, b);
+                    }
+                }
+            }
+            assert!(worst <= 3, "scale {scale}: differs by {worst}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use crate::draw::{rgba, solid, Canvas};
+
+    fn page(c: &mut Canvas, f: &crate::Fonts) {
+        c.fill_rect(0.0, 0.0, 800.0, 256.0, &solid(rgba(255, 255, 255, 255)));
+        for i in 0..16 {
+            f.draw(c, "o glove desenha cada quadro da tela com cuidado e rapidez para ficar leve quadro tela cuidado leve glove", 10.0, 14.0 + i as f32 * 15.0, 12.0, false, rgba(0, 0, 0, 255));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_tile() {
+        let Some(f) = crate::Fonts::load_system() else { return };
+        let mut c = Canvas::new(800.0, 256.0, 1.0).unwrap();
+        page(&mut c, &f);
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            page(&mut c, &f);
+        }
+        let cpu = t.elapsed() / 50;
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..50 {
+            c.start_gpu();
+            page(&mut c, &f);
+            n = c.take_gpu().len();
+        }
+        let gpu = t.elapsed() / 50;
+        eprintln!("cpu {cpu:?} gpu-record {gpu:?} ({n} cmds)");
+    }
+}

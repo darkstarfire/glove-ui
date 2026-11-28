@@ -68,21 +68,15 @@ fn load(paths: &[&str], family: &str) -> Option<FontVec> {
     paths.iter().find_map(|p| open_font(std::path::Path::new(p), 0)).or_else(|| fc_match(family).and_then(|p| open_font(&p, 0)))
 }
 
-/// Bitmap de um caractere já rasterizado.
-struct Glyph {
-    left: i32,
-    top: i32,
-    w: usize,
-    h: usize,
-    cov: Vec<u8>,
-}
+/// Bitmap de um caractere já rasterizado (shared with the GPU recording).
+type Glyph = crate::gpu::GlyphBits;
 
 type Key = (char, u32, bool);
 
 pub struct Fonts {
     regular: FontVec,
     bold: Option<FontVec>,
-    cache: RefCell<HashMap<Key, Glyph>>,
+    cache: RefCell<HashMap<Key, std::rc::Rc<Glyph>, crate::gpu::FxBuild>>,
     /// Fontes reserva (ícones Nerd Font, símbolos), lidas só na primeira vez
     /// que aparece um caractere que a fonte principal não tem.
     fallbacks: std::cell::OnceCell<Vec<(String, std::cell::OnceCell<Option<FontVec>>)>>,
@@ -101,7 +95,7 @@ impl Fonts {
 fn new_fonts(regular: FontVec, bold: Option<FontVec>) -> Fonts {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Fonts { regular, bold, cache: RefCell::new(HashMap::new()), fallbacks: std::cell::OnceCell::new(), id }
+    Fonts { regular, bold, cache: RefCell::new(HashMap::default()), fallbacks: std::cell::OnceCell::new(), id }
 }
 
 /// Arquivo de uma família de fonte instalada (via fontconfig).
@@ -382,7 +376,7 @@ impl Fonts {
             return;
         }
         let color = c.remap_ink(color);
-        if c.recording() {
+        if c.recording() && !c.gpu_on() {
             let mut k = crate::draw::Fp::new(17);
             k.u(self.id);
             k.bytes(text.as_bytes());
@@ -405,6 +399,32 @@ impl Fonts {
         let mut pen = x * s;
         let base = (baseline * s).round() as i32;
         let mut prev: Option<GlyphId> = None;
+        if c.gpu_on() {
+            // GPU mode: the letters go in the list (the atlas of the GPU has the bitmaps).
+            let Some(clip) = c.gpu_begin() else { return };
+            let pc = crate::gpu::premul_f(color);
+            let mut cache = self.cache.borrow_mut();
+            let mut out = Vec::new();
+            for ch in text.chars() {
+                let id = f.glyph_id(ch);
+                if let Some(p) = prev {
+                    pen += sf.kern(p, id);
+                }
+                prev = Some(id);
+                let k = (ch, ppx.to_bits(), bold);
+                let g = cache.entry(k).or_insert_with(|| std::rc::Rc::new(self.rasterize(ch, ppx, bold)));
+                if g.w > 0 && g.h > 0 {
+                    let gx = pen.round() as i32 + g.left;
+                    let gy = base + g.top;
+                    if gx < clip[2] && gy < clip[3] && gx + g.w as i32 > clip[0] && gy + g.h as i32 > clip[1] {
+                        out.push(crate::gpu::GCmd::Glyph { x: gx, y: gy, key: (self.id, ch, ppx.to_bits(), bold), bits: g.clone(), clip, color: pc });
+                    }
+                }
+                pen += if id.0 == 0 && ch > ' ' { self.fallback_advance(ch, ppx, bold) } else { sf.h_advance(id) };
+            }
+            c.gpu_push_all(out);
+            return;
+        }
         let pw = c.pm.width() as i32;
         let [bx0, by0, bx1, by1] = c.bounds();
         let (ox, oy) = c.offset();
@@ -417,7 +437,7 @@ impl Fonts {
                 pen += sf.kern(p, id);
             }
             prev = Some(id);
-            let g = cache.entry((ch, ppx.to_bits(), bold)).or_insert_with(|| self.rasterize(ch, ppx, bold));
+            let g = cache.entry((ch, ppx.to_bits(), bold)).or_insert_with(|| std::rc::Rc::new(self.rasterize(ch, ppx, bold)));
             let gx = pen.round() as i32 + g.left;
             let gy = base + g.top;
             for row in 0..g.h as i32 {

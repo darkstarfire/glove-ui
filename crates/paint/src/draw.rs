@@ -483,6 +483,8 @@ pub struct Canvas {
     /// O recorte não deixa nada à vista: nenhum desenho pinta.
     empty: bool,
     rec: Option<Rec>,
+    /// GPU mode (PLANO, Fase 27.5): rectangles and letters listed for the GPU.
+    gpu: Option<Box<crate::gpu::GpuRec>>,
     /// Aparência escura numa janela de app: o texto quase preto vira claro e os
     /// fundos cinza-claros opacos (escritos fixos nos apps) viram escuros. Os ícones
     /// e as imagens ficam como são.
@@ -556,7 +558,7 @@ impl Canvas {
     pub fn new(w: f32, h: f32, scale: f32) -> Option<Self> {
         let pw = (w * scale).ceil().max(1.0) as u32;
         let ph = (h * scale).ceil().max(1.0) as u32;
-        Some(Self { pm: Pixmap::new(pw, ph)?, scale, w, h, saved: Vec::new(), off: (0, 0), region_on: false, clip_on: false, empty_region: false, user_clip: None, region: None, inner: [0, 0, pw as i32, ph as i32], empty: false, rec: None, dark_remap: false })
+        Some(Self { pm: Pixmap::new(pw, ph)?, scale, w, h, saved: Vec::new(), off: (0, 0), region_on: false, clip_on: false, empty_region: false, user_clip: None, region: None, inner: [0, 0, pw as i32, ph as i32], empty: false, rec: None, gpu: None, dark_remap: false })
     }
 
     /// Cor de texto no modo escuro: o preto e os cinzas escuros clareiam (as cores vivas
@@ -600,6 +602,7 @@ impl Canvas {
     /// é idêntico ao de redesenhar tudo, gastando só com a área recortada.
     /// Vale dentro da região do redesenho parcial (`set_region`), se houver.
     pub fn set_clip(&mut self, r: Option<[i32; 4]>) {
+        self.gpu_flush();
         if self.clip_on {
             self.pop();
             self.clip_on = false;
@@ -620,6 +623,7 @@ impl Canvas {
 
     /// Região do redesenho parcial (o kit): só ela é pintada.
     pub fn set_region(&mut self, r: Option<[i32; 4]>) {
+        self.gpu_flush();
         if self.clip_on {
             self.pop();
             self.clip_on = false;
@@ -732,6 +736,152 @@ impl Canvas {
         self.apply_clip();
     }
 
+    /// Starts GPU mode (PLANO, Fase 27.5): from here on, solid rectangles and letters are
+    /// listed for the GPU and the rest is cut out, in order, as pictures (`take_gpu`). The
+    /// canvas has to be clear (transparent).
+    pub fn start_gpu(&mut self) {
+        self.set_clip(None);
+        self.set_region(None);
+        self.pm.fill(Color::TRANSPARENT);
+        self.gpu = Some(Box::default());
+        // Every drawing notes where it paints (as in the partial redraw): that is how the
+        // part painted on the CPU is known.
+        self.rec = Some(Rec { ops: Vec::new(), dry: false });
+        self.apply_clip();
+    }
+
+    /// Ends GPU mode and gives the list of commands.
+    pub fn take_gpu(&mut self) -> Vec<crate::gpu::GCmd> {
+        self.gpu_flush();
+        let g = self.gpu.take();
+        self.rec = None;
+        self.apply_clip();
+        g.map(|g| g.cmds).unwrap_or_default()
+    }
+
+    /// In GPU mode?
+    #[inline]
+    pub fn gpu_on(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Before a GPU command: what was painted on the CPU goes in the list first. Gives the
+    /// crop (pixels of the whole canvas), or `None` when nothing shows.
+    pub fn gpu_begin(&mut self) -> Option<[i32; 4]> {
+        if self.empty {
+            return None;
+        }
+        self.gpu_flush();
+        Some(self.inner)
+    }
+
+    pub fn gpu_push_all(&mut self, v: Vec<crate::gpu::GCmd>) {
+        if let Some(g) = &mut self.gpu {
+            g.cmds.extend(v);
+        }
+    }
+
+    /// GPU mode: a rectangle of one color in pixels (cropped). `true` = listed.
+    fn gpu_rect(&mut self, r: [i32; 4], c: Color) -> bool {
+        if self.gpu.is_none() {
+            return false;
+        }
+        if c.alpha() <= 0.0 {
+            return true;
+        }
+        let Some(clip) = self.gpu_begin() else { return true };
+        let r = inter(r, clip);
+        if !is_empty(r) {
+            let color = crate::gpu::premul_f(c);
+            if let Some(g) = &mut self.gpu {
+                g.cmds.push(crate::gpu::GCmd::Rect { r, color });
+            }
+        }
+        true
+    }
+
+    /// GPU mode: a rectangle of one color with edges between pixels, smoothed as the CPU
+    /// does (the edge pixels take the part of them it covers): the whole pixels inside, and
+    /// strips of lighter color around. `false`: too thin, painted on the CPU.
+    fn gpu_rect_aa(&mut self, e: [f32; 4], c: Color) -> bool {
+        // Scaled, tiny-skia fills the rectangle as a path, smoothed with 4 samples per pixel:
+        // its edges fall on quarters of a pixel (at scale 1 it covers them exactly).
+        let q = if self.scale == 1.0 { e } else { e.map(|v| (v * 4.0).round() / 4.0) };
+        let [x0, y0, x1, y1] = q;
+        let (ix0, iy0, ix1, iy1) = (x0.ceil(), y0.ceil(), x1.floor(), y1.floor());
+        if ix1 < ix0 || iy1 < iy0 {
+            return false;
+        }
+        let cov = |k: f32| {
+            let mut c2 = c;
+            c2.set_alpha(c.alpha() * k);
+            c2
+        };
+        let (l, r, t, b) = (ix0 - x0, x1 - ix1, iy0 - y0, y1 - iy1);
+        let (ix0i, iy0i, ix1i, iy1i) = (ix0 as i32, iy0 as i32, ix1 as i32, iy1 as i32);
+        let mut parts: Vec<([i32; 4], f32)> = Vec::with_capacity(9);
+        parts.push(([ix0i, iy0i, ix1i, iy1i], 1.0));
+        if l > 0.001 {
+            parts.push(([ix0i - 1, iy0i, ix0i, iy1i], l));
+        }
+        if r > 0.001 {
+            parts.push(([ix1i, iy0i, ix1i + 1, iy1i], r));
+        }
+        if t > 0.001 {
+            parts.push(([ix0i, iy0i - 1, ix1i, iy0i], t));
+            if l > 0.001 {
+                parts.push(([ix0i - 1, iy0i - 1, ix0i, iy0i], t * l));
+            }
+            if r > 0.001 {
+                parts.push(([ix1i, iy0i - 1, ix1i + 1, iy0i], t * r));
+            }
+        }
+        if b > 0.001 {
+            parts.push(([ix0i, iy1i, ix1i, iy1i + 1], b));
+            if l > 0.001 {
+                parts.push(([ix0i - 1, iy1i, ix0i, iy1i + 1], b * l));
+            }
+            if r > 0.001 {
+                parts.push(([ix1i, iy1i, ix1i + 1, iy1i + 1], b * r));
+            }
+        }
+        for (rect, k) in parts {
+            if rect[2] > rect[0] && rect[3] > rect[1] {
+                self.gpu_rect(rect, cov(k));
+            }
+        }
+        true
+    }
+
+    /// Cuts out, as a picture, what was painted on the CPU since the last GPU command (and
+    /// clears it from the canvas, which stays transparent).
+    fn gpu_flush(&mut self) {
+        let Some(seg) = self.gpu.as_mut().and_then(|g| g.seg.take()) else { return };
+        let (ox, oy) = self.off;
+        let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
+        let [x0, y0, x1, y1] = inter(inter(seg, self.inner), [ox, oy, ox + pw, oy + ph]);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let stride = pw as usize * 4;
+        let data = self.pm.data_mut();
+        let mut out = Vec::with_capacity(w * h * 4);
+        let mut any = false;
+        for y in 0..h {
+            let i = (y0 - oy) as usize * stride + y * stride + (x0 - ox) as usize * 4;
+            let row = &mut data[i..i + w * 4];
+            any |= row.chunks_exact(4).any(|p| p[3] != 0);
+            out.extend_from_slice(row);
+            row.fill(0);
+        }
+        if any {
+            if let Some(g) = &mut self.gpu {
+                g.cmds.push(crate::gpu::GCmd::Image { x: x0, y: y0, w: w as u32, h: h as u32, data: out });
+            }
+        }
+    }
+
     /// Está anotando as operações?
     pub fn recording(&self) -> bool {
         self.rec.is_some()
@@ -758,6 +908,13 @@ impl Canvas {
             let full = [0, 0, self.px_width() as i32, self.px_height() as i32];
             let clip = self.user_clip.map_or(full, |c| inter(c, full));
             let b = inter(r, clip);
+            if let Some(g) = &mut self.gpu {
+                // GPU mode: this drawing is painted on the CPU, here.
+                if !self.empty {
+                    g.touch(b);
+                }
+                return self.empty;
+            }
             let rec = self.rec.as_mut().unwrap();
             if !is_empty(b) {
                 // O mesmo desenho com outro recorte pinta outros pixels.
@@ -881,6 +1038,14 @@ impl Canvas {
         let mut h = Fp::new(1);
         h.color(c);
         let full = [0, 0, self.px_width() as i32, self.px_height() as i32];
+        if let Some(g) = &mut self.gpu {
+            // GPU mode: everything before is covered.
+            g.cmds.clear();
+            g.seg = None;
+            self.pm.fill(Color::TRANSPARENT);
+            self.gpu_rect(full, c);
+            return;
+        }
         if self.note(full, h.finish()) {
             return;
         }
@@ -936,6 +1101,9 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        if self.gpu_rect([x0 as i32, y0 as i32, x1 as i32, y1 as i32], color) {
+            return;
+        }
         let mut k = Fp::new(4);
         k.color(color);
         if self.note([x0 as i32, y0 as i32, x1 as i32, y1 as i32], { k.rect([x0 as i32, y0 as i32, x1 as i32, y1 as i32]); k.finish() }) {
@@ -975,6 +1143,24 @@ impl Canvas {
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, paint: &Paint) {
         let mapped = self.remap_paint(paint);
         let paint = mapped.as_ref().unwrap_or(paint);
+        if self.gpu.is_some() && paint.blend_mode == tiny_skia::BlendMode::SourceOver {
+            // On whole pixels (or without smoothing), one color: the GPU draws it the same.
+            if let Shader::SolidColor(c) = paint.shader {
+                let s = self.scale;
+                let e = [x * s, y * s, (x + w) * s, (y + h) * s];
+                let whole = e.iter().all(|v| (v - v.round()).abs() < 0.001);
+                if whole || !paint.anti_alias {
+                    let r = e.map(|v| v.round() as i32);
+                    if r[2] > r[0] && r[3] > r[1] {
+                        self.gpu_rect(r, c);
+                    }
+                    return;
+                }
+                if self.gpu_rect_aa(e, c) {
+                    return;
+                }
+            }
+        }
         if self.rec.is_some() {
             let mut k = Fp::new(5);
             for v in [x, y, w, h] {
@@ -1041,6 +1227,9 @@ impl Canvas {
     }
 
     fn px_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
+        if self.gpu_rect([x, y, x + w, y + h], c) {
+            return;
+        }
         if self.rec.is_some() {
             let mut k = Fp::new(6);
             k.color(c);

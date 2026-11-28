@@ -103,6 +103,8 @@ pub(crate) struct Layer {
     pub(crate) canvas: Canvas,
     key: u64,
     pub(crate) version: u64,
+    /// Painted in GPU mode: the list of commands (the canvas has nothing).
+    pub(crate) cmds: Option<Vec<glove_paint::gpu::GCmd>>,
 }
 
 /// A visible tile in this frame (GPU layers): which one, its painting, where it goes (logical,
@@ -590,6 +592,9 @@ pub struct Memory {
     /// moves them (nothing is repainted nor sent). Off (the GTK backend): the tiles are
     /// copied into the window.
     pub(crate) gpu_layers: bool,
+    /// The tiles are painted by the GPU of the app too (PLANO, Fase 27.5): a tile is a list
+    /// of commands that the platform draws with OpenGL ES (off without EGL).
+    pub(crate) gpu_paint: bool,
     /// Where each visible tile goes in this frame (for the platform).
     pub(crate) layer_out: Vec<LayerPlace>,
     layer_gen: u64,
@@ -1474,9 +1479,16 @@ impl<'a> Ui<'a> {
                     canvas.dark_remap = dark;
                     canvas.set_clip(None);
                     canvas.set_region(None);
-                    draw(&mut canvas, self.fonts, top, h);
+                    let cmds = if gpu && self.mem.gpu_paint {
+                        canvas.start_gpu();
+                        draw(&mut canvas, self.fonts, top, h);
+                        Some(canvas.take_gpu())
+                    } else {
+                        draw(&mut canvas, self.fonts, top, h);
+                        None
+                    };
                     self.mem.layer_gen += 1;
-                    Layer { canvas, key: tkey, version: self.mem.layer_gen }
+                    Layer { canvas, key: tkey, version: self.mem.layer_gen, cmds }
                 }
             };
             // The visible part of this tile.
