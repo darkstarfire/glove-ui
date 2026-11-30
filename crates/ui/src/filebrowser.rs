@@ -73,6 +73,41 @@ fn sheet_fit(asked: Option<(f32, f32)>, default_h: f32, w: f32, h: f32) -> (f32,
     (aw.min(w - 24.0).max(320.0), ah.max(240.0).min(max_h))
 }
 
+/// A path to show in `max_w` points: the home as "~"; too long, "…/" in place of the first
+/// folders, and the name itself cut in the middle (keeping its end, the extension) only when
+/// it alone does not fit.
+fn path_label(fonts: &glove_paint::Fonts, p: &Path, px: f32, max_w: f32) -> String {
+    let h = home();
+    let shown = match p.strip_prefix(&h) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    };
+    let fits = |t: &str| fonts.measure(t, px, false) <= max_w;
+    if fits(&shown) {
+        return shown;
+    }
+    let parts: Vec<&str> = shown.split('/').collect();
+    for skip in 1..parts.len() {
+        let t = format!("…/{}", parts[skip..].join("/"));
+        if fits(&t) {
+            return t;
+        }
+    }
+    // The name alone is too long: its middle goes.
+    let name: Vec<char> = parts.last().copied().unwrap_or("").chars().collect();
+    let (mut a, mut b) = (name.len() / 2, name.len() / 2);
+    while a > 0 {
+        let t: String = name[..a].iter().chain(std::iter::once(&'…')).chain(name[b..].iter()).collect();
+        if fits(&t) {
+            return t;
+        }
+        a -= 1;
+        b = (b + 1).min(name.len());
+    }
+    "…".to_string()
+}
+
 fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
 }
@@ -562,6 +597,18 @@ impl Ui<'_> {
                 }
             }
         }
+        // What Open (or Choose) would give: the whole path, so a name cut in the columns can
+        // be read. Too long, the start of the folders gives way first; the name stays.
+        let picked = match fb.mode {
+            Mode::Open => fb.selected.clone(),
+            Mode::Folder => Some(fb.dir()),
+            Mode::Save => None,
+        };
+        if let Some(p) = picked {
+            let room = (sx + sw - 220.0 - 12.0) - (sx + 18.0);
+            let label = path_label(self.fonts, &p, 12.0, room);
+            self.fonts.draw(self.c, &label, sx + 18.0, by + 16.0, 12.0, false, with_alpha(ink, 0.8));
+        }
         let (mut cancel, mut ok) = (false, false);
         let ok_label = match (&fb.labels, fb.mode) {
             (Some((_, b)), _) => b.as_str(),
@@ -648,5 +695,29 @@ mod sheet_tests {
         assert_eq!(sheet_fit(Some((100.0, 50.0)), 370.0, 1000.0, 700.0), (320.0, 240.0));
         // Janela baixa: a folha não passa dela.
         assert_eq!(sheet_fit(None, 400.0, 700.0, 300.0), (620.0, 292.0));
+    }
+}
+
+#[cfg(test)]
+mod path_label_tests {
+    use super::path_label;
+    use std::path::Path;
+
+    #[test]
+    fn the_name_stays_whole_while_it_fits() {
+        let Some(f) = glove_paint::Fonts::load_system() else { return };
+        let h = super::home();
+        let p = h.join("Downloads/pt-br_windows_11_consumer_editions_version_24h2.iso");
+        // Room for everything: the home as "~".
+        assert_eq!(path_label(&f, &p, 12.0, 2000.0), "~/Downloads/pt-br_windows_11_consumer_editions_version_24h2.iso");
+        // Less room: the folders go first, the name stays whole.
+        let name_w = f.measure("…/pt-br_windows_11_consumer_editions_version_24h2.iso", 12.0, false);
+        assert_eq!(path_label(&f, &p, 12.0, name_w + 1.0), "…/pt-br_windows_11_consumer_editions_version_24h2.iso");
+        // Not even the name fits: cut in its middle, the extension kept.
+        let t = path_label(&f, &p, 12.0, 150.0);
+        assert!(t.contains('…') && t.ends_with(".iso") && t.starts_with("pt-br"), "{t}");
+        assert!(f.measure(&t, 12.0, false) <= 150.0);
+        // Outside the home: the whole path.
+        assert_eq!(path_label(&f, Path::new("/media/pendrive/a.iso"), 12.0, 2000.0), "/media/pendrive/a.iso");
     }
 }
