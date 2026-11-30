@@ -159,7 +159,12 @@ fn chrome_canvas(w: f32, h: f32, scale: f32) -> Option<Canvas> {
 
 pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBarState, doc_icon: Option<Icon>, scale: f32) -> Option<Canvas> {
     let h = TITLE_H as f32;
-    let mut c = chrome_canvas(w, h, scale)?;
+    // At a scale where the bar is not whole pixels (22 points at 1.25 = 27.5) the last row
+    // of the picture was half empty and what is behind showed through it, a line between
+    // the bar and what it touches: the canvas, its background and its bottom line go down
+    // to the next whole pixel (the layout keeps `h`).
+    let hb = (h * scale).ceil() / scale;
+    let mut c = chrome_canvas(w, hb, scale)?;
 
     match theme.variant {
         _ if theme.modern => {
@@ -170,7 +175,7 @@ pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBar
                 (false, true) => rgba(232, 232, 235, 255),
                 (false, false) => rgba(244, 244, 246, 255),
             };
-            c.fill_rect(0.0, 0.0, w, h, &solid(fill));
+            c.fill_rect(0.0, 0.0, w, hb, &solid(fill));
         }
         Variant::Metal => {
             let (top, bot) = if st.active {
@@ -178,8 +183,8 @@ pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBar
             } else {
                 (lighten(theme.metal_top, 0.3), lighten(theme.metal_bottom, 0.4))
             };
-            c.brushed_metal(0.0, 0.0, w, h, top, bot);
-            c.metal_sheen(0.0, 0.0, w, h, w);
+            c.brushed_metal(0.0, 0.0, w, hb, top, bot);
+            c.metal_sheen(0.0, 0.0, w, hb, w);
         }
         Variant::Claro => {
             // Degradê cinza claro e liso, sem listras (10.4). A inativa fica mais clara.
@@ -188,7 +193,7 @@ pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBar
             } else {
                 (rgba(248, 248, 248, 255), rgba(240, 240, 240, 255))
             };
-            c.fill_rect(0.0, 0.0, w, h, &vgrad(0.0, h, &[(0.0, top), (1.0, bot)]));
+            c.fill_rect(0.0, 0.0, w, hb, &vgrad(0.0, hb, &[(0.0, top), (1.0, bot)]));
         }
         Variant::Listras => {
             // Listras claras, quase sem degradê (10.2). A inativa fica translúcida.
@@ -197,9 +202,9 @@ pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBar
             } else {
                 (rgba(250, 250, 250, 200), rgba(238, 238, 238, 200))
             };
-            c.fill_rect(0.0, 0.0, w, h, &vgrad(0.0, h, &[(0.0, top), (1.0, bot)]));
+            c.fill_rect(0.0, 0.0, w, hb, &vgrad(0.0, hb, &[(0.0, top), (1.0, bot)]));
             let a = if st.active { 0.6 } else { 0.35 };
-            c.pinstripes(0.0, 0.0, w, h, rgba(255, 255, 255, 0), with_alpha(Color::WHITE, a));
+            c.pinstripes(0.0, 0.0, w, hb, rgba(255, 255, 255, 0), with_alpha(Color::WHITE, a));
         }
         _ => {
             let (top, bot) = if st.active {
@@ -207,9 +212,9 @@ pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBar
             } else {
                 (rgba(250, 250, 250, 255), rgba(232, 232, 234, 255))
             };
-            c.fill_rect(0.0, 0.0, w, h, &vgrad(0.0, h, &[(0.0, top), (1.0, bot)]));
+            c.fill_rect(0.0, 0.0, w, hb, &vgrad(0.0, hb, &[(0.0, top), (1.0, bot)]));
             let a = if st.active { 0.35 } else { 0.18 };
-            c.pinstripes(0.0, 0.0, w, h, rgba(255, 255, 255, 0), with_alpha(Color::WHITE, a));
+            c.pinstripes(0.0, 0.0, w, hb, rgba(255, 255, 255, 0), with_alpha(Color::WHITE, a));
         }
     }
     c.hline(0.0, 0.0, w, if theme.dark { rgba(255, 255, 255, 34) } else { rgba(255, 255, 255, 200) });
@@ -222,7 +227,7 @@ pub fn titlebar(fonts: &Fonts, theme: &Theme, w: f32, title: &str, st: &TitleBar
     };
     // Metal: título e barra de ferramentas são uma peça só (sem a linha entre eles).
     if theme.variant != Variant::Metal {
-        c.hline(0.0, h - 1.0 / scale, w, edge);
+        c.hline(0.0, hb - 1.0 / scale, w, edge);
     }
     c.clip_top_corners(if theme.modern { 10.0 } else { 6.0 });
 
@@ -314,20 +319,22 @@ pub const MENUBAR_PX: f32 = 14.0;
 #[allow(clippy::too_many_arguments)]
 pub fn menubar(fonts: &Fonts, theme: &Theme, w: f32, titles: &[String], extras: &[Extra], clock: &str, open: Option<usize>, open_extra: Option<usize>, search_open: bool, scale: f32) -> Option<(Canvas, MenuBarLayout)> {
     let h = MENUBAR_H as f32;
-    let mut c = chrome_canvas(w, h, scale)?;
+    // As in `titlebar`: down to the next whole pixel.
+    let hb = (h * scale).ceil() / scale;
+    let mut c = chrome_canvas(w, hb, scale)?;
     let claro = theme.variant == Variant::Claro;
     let modern = theme.modern;
     if modern {
         // Moderno: translúcida (o papel de parede aparece por trás), sem brilho nem linha forte.
-        c.fill_rect(0.0, 0.0, w, h, &solid(if theme.dark { rgba(30, 30, 34, 178) } else { rgba(246, 246, 248, 196) }));
-        c.hline(0.0, h - 1.0 / scale, w, if theme.dark { rgba(0, 0, 0, 90) } else { rgba(0, 0, 0, 30) });
+        c.fill_rect(0.0, 0.0, w, hb, &solid(if theme.dark { rgba(30, 30, 34, 178) } else { rgba(246, 246, 248, 196) }));
+        c.hline(0.0, hb - 1.0 / scale, w, if theme.dark { rgba(0, 0, 0, 90) } else { rgba(0, 0, 0, 30) });
     } else if claro {
         // Degradê brilhante e liso: branco, um pouco mais escuro no meio, branco de novo.
-        c.fill_rect(0.0, 0.0, w, h, &vgrad(0.0, h, &[(0.0, rgba(255, 255, 255, 255)), (0.45, rgba(243, 243, 244, 255)), (0.9, rgba(255, 255, 255, 255))]));
-        c.hline(0.0, h - 1.0 / scale, w, rgba(200, 200, 202, 255));
+        c.fill_rect(0.0, 0.0, w, hb, &vgrad(0.0, hb, &[(0.0, rgba(255, 255, 255, 255)), (0.45, rgba(243, 243, 244, 255)), (0.9, rgba(255, 255, 255, 255))]));
+        c.hline(0.0, hb - 1.0 / scale, w, rgba(200, 200, 202, 255));
     } else {
-        c.pinstripes(0.0, 0.0, w, h, theme.menu_bg_a, theme.menu_bg_b);
-        c.hline(0.0, h - 1.0 / scale, w, rgba(0, 0, 0, 110));
+        c.pinstripes(0.0, 0.0, w, hb, theme.menu_bg_a, theme.menu_bg_b);
+        c.hline(0.0, hb - 1.0 / scale, w, rgba(0, 0, 0, 110));
     }
     // No moderno, o aberto ganha um realce arredondado e discreto (o texto não muda de cor).
     let open_ink = if modern { theme.menu_text } else { Color::WHITE };
@@ -3010,6 +3017,38 @@ pub fn avatar(c: &mut Canvas, x: f32, y: f32, s: f32, seed: u64) {
                 c.fill(circle(cx + dx * k, cy + dy * k, r * k), &solid(white));
             }
             c.fill(rrect(cx - 27.0 * k, cy + 4.0 * k, 54.0 * k, 15.0 * k, 7.5 * k), &solid(white));
+        }
+    }
+}
+
+#[cfg(test)]
+mod bar_edge_tests {
+    use super::*;
+
+    /// At scales where 22 points are not whole pixels (1.25: 27.5) the last row of the title
+    /// bar and of the menu bar has to be fully painted: half empty, what is behind the window
+    /// showed through it as a line between the bar and the window.
+    #[test]
+    fn bars_end_on_a_whole_painted_row() {
+        // The least opaque pixel of the last row and of the one above it.
+        let edge = |c: &Canvas| {
+            let row = |y: u32| (0..c.pm.width()).map(|x| c.pm.pixel(x, y).unwrap().alpha()).min().unwrap();
+            let last = c.pm.height() - 1;
+            (row(last), row(last - 1))
+        };
+        let Some(f) = crate::Fonts::load_system() else { return };
+        for variant in ["", "metal", "modern"] {
+            let theme = crate::Theme::new(crate::Variant::from_config(variant));
+            for scale in [1.0f32, 1.25, 1.5, 1.75] {
+                let st = TitleBarState { active: true, hover: false, pressed: None, zoom_enabled: true, edited: false, pill: false };
+                let title = titlebar(&f, &theme, 300.0, "Documento", &st, None, scale).unwrap();
+                assert_eq!(edge(&title).0, 255, "title bar, theme {variant:?}, scale {scale}");
+                // The menu bars are a bit see-through on purpose: the last row as opaque as
+                // the one above it (half empty it was about half as opaque).
+                let (bar, _) = menubar(&f, &theme, 400.0, &["Arquivo".to_string()], &[], "", None, None, false, scale).unwrap();
+                let (last, above) = edge(&bar);
+                assert!(last as i32 + 12 >= above as i32, "menu bar, theme {variant:?}, scale {scale}: {last} < {above}");
+            }
         }
     }
 }
