@@ -950,7 +950,7 @@ pub fn default_prefs_favorites() -> Vec<String> {
 }
 
 /// Aumente quando a lista padrão do Dock ganhar apps novos.
-pub const DOCK_REV: u32 = 10;
+pub const DOCK_REV: u32 = 11;
 
 /// O item do Dock que abre a grade com todos os apps (o compositor a mostra; não é um programa).
 pub const ALL_APPS_ID: &str = "glove.AllApps";
@@ -1127,7 +1127,7 @@ pub fn default_dock_apps() -> Vec<DockApp> {
         app(tr!("Arquivos"), "files", "glove-files", "glove.Files"),
         app(tr!("Todos os Apps"), "apps-grid", "", ALL_APPS_ID),
         app("Terminal", "terminal", "glove-term", "glove.Terminal"),
-        app("Jangada", "jangada", "glove-browser", "glove.Browser"),
+        app(tr!("Navegador"), "globe", "glove-browser", "glove.Browser"),
         app(tr!("Correio"), "mail", "glove-mail", "glove.Mail"),
         app(tr!("Editor de Texto"), "editor", "glove-edit", "glove.TextEditor"),
         app(tr!("Lembretes"), "notes", "glove-notes", "glove.Notes"),
@@ -1485,10 +1485,11 @@ impl Config {
             ("org.gnome.Calculator", "glove.Calculator"),
         ];
         for a in &mut self.dock_apps {
-            // O Navegador virou a Jangada (o navegador do Glove), com o ícone dela.
-            if a.app_id == "glove.Browser" && a.icon == "globe" {
-                a.icon = "jangada".into();
-                a.name = "Jangada".into();
+            // The Browser is the Firefox again (the Jangada goes on being developed apart,
+            // in All Apps): its name and globe back.
+            if a.app_id == "glove.Browser" && a.icon == "jangada" {
+                a.icon = "globe".into();
+                a.name = tr!("Navegador").into();
             }
             // O Firefox direto (perfil do Glove) virou o glove-browser (NetSurf ou Firefox).
             if a.app_id == "firefox" && a.command.contains(".cache/glove/firefox") {

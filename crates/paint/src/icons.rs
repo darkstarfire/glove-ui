@@ -1458,8 +1458,10 @@ pub fn theme_entries() -> Vec<(Icon, &'static str, &'static [&'static str])> {
         // Apps
         (Icon::Files, "apps", &["system-file-manager", "org.gnome.Nautilus", "nautilus", "glove-files"]),
         (Icon::Terminal, "apps", &["utilities-terminal", "org.gnome.Terminal", "org.gnome.Ptyxis", "org.gnome.Console", "glove-term"]),
-        (Icon::Globe, "apps", &["internet-web-browser"]),
-        (Icon::Jangada, "apps", &["jangada", "web-browser", "glove-browser"]),
+        // The Browser (the Firefox, by the glove-browser) is the compass; the Jangada, being
+        // developed apart, has only its own name.
+        (Icon::Globe, "apps", &["web-browser", "internet-web-browser", "glove-browser"]),
+        (Icon::Jangada, "apps", &["jangada"]),
         (Icon::TextEditor, "apps", &["accessories-text-editor", "org.gnome.TextEditor", "gedit", "glove-edit"]),
         (Icon::Calculator, "apps", &["accessories-calculator", "org.gnome.Calculator", "glove-calc"]),
         (Icon::Settings, "apps", &["preferences-system", "preferences-desktop", "org.gnome.Settings", "gnome-control-center", "glove-prefs"]),
