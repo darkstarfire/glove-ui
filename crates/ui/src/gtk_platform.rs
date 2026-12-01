@@ -1399,7 +1399,7 @@ impl<A: App> State<A> {
     /// Conecta ao Glove para mostrar os menus na barra global (se houver).
     fn conectar_menus(&mut self) {
         use std::io::Write;
-        let Some(path) = std::env::var_os("GLOVE_MENU_SOCKET").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = crate::ui::glove_menu_socket() else { return };
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else { return };
         // As janelas sem barra do Glove (a principal com moldura própria, os alertas) ganham
         // a sombra e os cantos dele: o GTK guarda em volta delas uma margem invisível para
