@@ -496,6 +496,27 @@ pub enum Cursor {
     Text,
 }
 
+/// The screen the window is on, as the compositor announces it (`wl_output`): for the app to
+/// follow its pace (the Hz of the current mode) and its size.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenInfo {
+    /// The number of the `wl_output` in the registry of the compositor (the same while the
+    /// screen exists).
+    pub id: u32,
+    /// The name the compositor gives it (`wl_output.name`, e.g. "glove-0"), if it gives one.
+    pub name: Option<String>,
+    /// Where the screen starts and its size, in points (the logical space of the compositor).
+    pub position: (i32, i32),
+    pub size: (i32, i32),
+    /// The physical size in millimeters (0 when the compositor does not know, as in a window).
+    pub physical_mm: (i32, i32),
+    /// The integer scale of the screen.
+    pub scale: i32,
+    /// The refresh of the current mode in thousandths of a hertz (60000 = 60 Hz); 0 when the
+    /// compositor does not say.
+    pub refresh_mhz: i32,
+}
+
 /// Memória que sobrevive entre quadros.
 #[derive(Default)]
 pub struct Memory {
@@ -618,6 +639,8 @@ pub struct Memory {
     scroll_repeat: Option<(Id, std::time::Instant)>,
     /// Wayland backend: the connection and the surface of this window (`Ui::wayland`).
     pub(crate) wayland: Option<crate::platform::WaylandWindow>,
+    /// Wayland backend: the screen (`wl_output`) the window entered last (`Ui::screen`).
+    pub(crate) screen: Option<ScreenInfo>,
     /// Backend GTK: onde o app põe os widgets do sistema (embaixo do desenho do kit).
     #[cfg(feature = "gtk")]
     pub(crate) native_host: Option<crate::gtk_platform::NativeHost>,
@@ -2346,6 +2369,13 @@ impl<'a> Ui<'a> {
     /// area). `None` on the GTK backend.
     pub fn wayland(&self) -> Option<crate::platform::WaylandWindow> {
         self.mem.wayland.clone()
+    }
+
+    /// Wayland backend: the screen the window is on (the last one it entered), with the Hz
+    /// and the size the compositor announces. `None` before the window enters a screen and on
+    /// the GTK backend.
+    pub fn screen(&self) -> Option<ScreenInfo> {
+        self.mem.screen.clone()
     }
 
     /// Backend GTK: o lugar dos widgets do sistema desta janela (embaixo do desenho do
