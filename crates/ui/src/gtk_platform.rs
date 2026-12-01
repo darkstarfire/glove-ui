@@ -303,7 +303,7 @@ struct Win {
     forced: Vec<[i32; 4]>,
     prev: Vec<u8>,
     prev_key: (u32, u32, u32),
-    wake_pending: bool,
+    wake_pending: Option<std::time::Instant>,
     min: Option<(u32, u32)>,
     last_click: (u32, (f32, f32), u8),
     app_id: String,
@@ -587,7 +587,7 @@ impl<A: App> State<A> {
             forced: Vec::new(),
             prev: Vec::new(),
             prev_key: (0, 0, 0),
-            wake_pending: false,
+            wake_pending: None,
             min: None,
             last_click: (0, (0.0, 0.0), 0),
             app_id: opts.app_id.clone(),
@@ -1139,14 +1139,17 @@ impl<A: App> State<A> {
         }
         let novas = std::mem::take(&mut w.mem.open_windows);
         if let Some(d) = w.mem.wake_after.take() {
-            if !w.wake_pending {
-                w.wake_pending = true;
+            let at = std::time::Instant::now() + d;
+            if w.wake_pending.is_none_or(|p| p <= std::time::Instant::now() || at + std::time::Duration::from_millis(2) < p) {
+                w.wake_pending = Some(at);
                 let id = w.id;
                 let eu = eu.clone();
                 glib::timeout_add_local_once(d, move || {
                     com_fraco(&eu, move |st| {
                         if let Some(i) = st.idx(id) {
-                            st.wins[i].wake_pending = false;
+                            if st.wins[i].wake_pending.is_some_and(|p| p <= std::time::Instant::now() + std::time::Duration::from_millis(2)) {
+                                st.wins[i].wake_pending = None;
+                            }
                             st.wins[i].dirty = true;
                             st.pedir_quadro(i);
                         }

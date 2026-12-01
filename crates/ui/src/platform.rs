@@ -213,8 +213,9 @@ struct Win {
     ops_valid: bool,
     /// Áreas pintadas fora das operações anotadas (animações): entram no próximo quadro.
     forced: Vec<[i32; 4]>,
-    /// Já há um timer de "acordar" pendente (ui.wake_after).
-    wake_pending: bool,
+    /// When the pending "wake up" timer (ui.wake_after) fires: a sooner request gets a
+    /// timer of its own (a later one would swallow it).
+    wake_pending: Option<std::time::Instant>,
     /// Mudança de tamanho pedida pelo app, animada: (de, para, início, duração).
     size_anim: Option<((u32, u32), (u32, u32), std::time::Instant, Duration)>,
     /// Mínimo pedido pelo app com `set_window_min_size` (o último enviado ao compositor).
@@ -388,7 +389,7 @@ impl Shells {
             ops: Vec::new(),
             ops_valid: false,
             forced: Vec::new(),
-            wake_pending: false,
+            wake_pending: None,
             size_anim: None,
             min: None,
             chosen: (None, None),
@@ -1900,14 +1901,17 @@ impl<A: App> Runner<A> {
             }
         }
         if let Some(d) = self.w.mem.wake_after.take() {
-            if !self.w.wake_pending {
-                self.w.wake_pending = true;
+            let at = std::time::Instant::now() + d;
+            if self.w.wake_pending.is_none_or(|p| p <= std::time::Instant::now() || at + Duration::from_millis(2) < p) {
+                self.w.wake_pending = Some(at);
                 let id = self.w.id;
                 let _ = self.loop_handle.insert_source(Timer::from_duration(d), move |_, _, st: &mut Runner<A>| {
                     if !st.focus_id(id) {
                         return TimeoutAction::Drop;
                     }
-                    st.w.wake_pending = false;
+                    if st.w.wake_pending.is_some_and(|p| p <= std::time::Instant::now() + Duration::from_millis(2)) {
+                        st.w.wake_pending = None;
+                    }
                     // A animação de tamanho refaz tudo; as outras podem ser parciais.
                     if st.w.size_anim.is_some() {
                         st.w.dirty = true;
