@@ -29,6 +29,7 @@ pub use glove_paint as paint;
 pub use glove_config as config;
 /// Traduções (a macro `tr!`), o idioma em uso e o separador decimal.
 pub use glove_config::{idioma, tr, tr_dyn, virgula};
+pub use ui::ScreenInfo;
 pub use platform::{app_icon, local_time, theme_from_config, use_own_frame, use_own_frame_main, App, WaylandWindow, WindowOptions};
 /// O `wayland-client` do kit (os tipos de [`WaylandWindow`]), para o app usar a mesma versão.
 pub use smithay_client_toolkit::reexports::client as wayland_client;
