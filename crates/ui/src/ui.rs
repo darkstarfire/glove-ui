@@ -324,6 +324,8 @@ pub struct Input {
     pub right_pressed: bool,
     /// A janela está em zoom (maximizada pelo Glove).
     pub maximized: bool,
+    /// A janela está em tela cheia (o compositor confirmou).
+    pub fullscreen: bool,
     /// Botão do meio pressionado / solto neste quadro.
     pub middle_pressed: bool,
     pub middle_released: bool,
@@ -540,6 +542,8 @@ pub struct Memory {
     pub(crate) minimize_req: bool,
     /// Pedido de zoom (ou de voltar do zoom): moldura própria.
     pub(crate) zoom_req: bool,
+    /// Pedido de tela cheia (ou de sair dela).
+    pub(crate) fullscreen_req: Option<bool>,
     /// Os botões da janela (moldura própria): o apertado.
     pub(crate) title_pressed: Option<glove_paint::chrome::TitleButton>,
     /// Novo tamanho da janela pedido pelo app: (largura, altura, animar).
@@ -619,6 +623,7 @@ impl Memory {
         self.glove_cmds.clear();
         self.minimize_req = false;
         self.zoom_req = false;
+        self.fullscreen_req = None;
         self.size_req = None;
         self.min_req = None;
         self.wake_after = None;
@@ -942,6 +947,17 @@ impl<'a> Ui<'a> {
     }
 
     /// A janela está em zoom?
+    /// Pede tela cheia para a janela (`false`: sair). O estado de verdade chega depois, em
+    /// [`Ui::is_fullscreen`], quando o compositor confirma.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.mem.fullscreen_req = Some(on);
+    }
+
+    /// A janela está em tela cheia.
+    pub fn is_fullscreen(&self) -> bool {
+        self.input.fullscreen
+    }
+
     pub fn maximized(&self) -> bool {
         self.input.maximized
     }

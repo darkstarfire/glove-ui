@@ -1167,6 +1167,14 @@ impl<A: App> State<A> {
         if std::mem::take(&mut w.mem.minimize_req) {
             w.window.minimize();
         }
+        if let Some(f) = w.mem.fullscreen_req.take() {
+            if f {
+                w.window.fullscreen();
+            } else {
+                w.window.unfullscreen();
+            }
+            w.input.fullscreen = f;
+        }
         if std::mem::take(&mut w.mem.zoom_req) {
             if w.window.is_maximized() {
                 w.window.unmaximize();
