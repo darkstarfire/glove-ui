@@ -300,11 +300,38 @@ pub struct KeyPress {
     pub combo: String,
 }
 
+/// O que aconteceu com uma tecla (a entrada crua: [`Ui::raw_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKeyState {
+    Pressed,
+    /// A repetição de uma tecla segurada.
+    Repeated,
+    Released,
+}
+
+/// Uma tecla como o teclado a mandou, para quem repassa a entrada a outro programa (a
+/// página de um navegador): o código do teclado (evdev, o `wl_keyboard.key`), o keysym do
+/// XKB, o texto que ela produz (com as teclas mortas já compostas) e o atalho formatado
+/// (vazio na tecla solta e nas modificadoras).
+#[derive(Clone, Debug)]
+pub struct RawKey {
+    pub state: RawKeyState,
+    pub keycode: u32,
+    pub keysym: u32,
+    pub text: Option<String>,
+    pub combo: String,
+}
+
 /// Estado de entrada acumulado entre dois quadros.
 #[derive(Default)]
 pub struct Input {
     /// A janela tem o foco do teclado (é a janela ativa).
     pub active: bool,
+    /// As teclas deste quadro como o teclado as mandou (apertar, repetir, soltar).
+    pub raw_keys: Vec<RawKey>,
+    /// A rolagem deste quadro veio de um touchpad (`wl_pointer.axis_source` finger ou
+    /// continuous), e não da roda.
+    pub scroll_touchpad: bool,
     pub pos: (f32, f32),
     pub inside: bool,
     pub down: bool,
@@ -357,6 +384,8 @@ impl Input {
         self.moved = false;
         self.clicks = 0;
         self.keys.clear();
+        self.raw_keys.clear();
+        self.scroll_touchpad = false;
         self.menu_actions.clear();
         self.text.clear();
     }
@@ -956,6 +985,16 @@ impl<'a> Ui<'a> {
     /// A janela está em tela cheia.
     pub fn is_fullscreen(&self) -> bool {
         self.input.fullscreen
+    }
+
+    /// As teclas deste quadro como o teclado as mandou (backend Wayland; vazio no GTK).
+    pub fn raw_keys(&self) -> &[RawKey] {
+        &self.input.raw_keys
+    }
+
+    /// A rolagem deste quadro veio de um touchpad.
+    pub fn scroll_from_touchpad(&self) -> bool {
+        self.input.scroll_touchpad
     }
 
     pub fn maximized(&self) -> bool {
