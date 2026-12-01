@@ -349,6 +349,10 @@ pub struct Input {
     pub mods: Mods,
     /// Botão direito pressionado neste quadro (não conta como clique comum).
     pub right_pressed: bool,
+    /// Right button released in this frame.
+    pub right_released: bool,
+    /// The scrolling gesture of the touchpad ended in this frame (`wl_pointer.axis_stop`).
+    pub scroll_stop: bool,
     /// A janela está em zoom (maximizada pelo Glove).
     pub maximized: bool,
     /// The window is in fullscreen (the compositor confirmed it).
@@ -369,13 +373,15 @@ pub struct Input {
 impl Input {
     /// Houve clique ou tecla neste quadro?
     pub fn has_events(&self) -> bool {
-        self.pressed || self.released || self.right_pressed || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty() || self.pinch != 0.0
+        self.pressed || self.released || self.right_pressed || self.right_released || self.scroll_stop || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty() || self.pinch != 0.0
     }
 
     pub fn end_frame(&mut self) {
         self.pinch = 0.0;
         self.pressed = false;
         self.right_pressed = false;
+        self.right_released = false;
+        self.scroll_stop = false;
         self.middle_pressed = false;
         self.middle_released = false;
         self.scroll_x = 0.0;
@@ -975,7 +981,6 @@ impl<'a> Ui<'a> {
         self.mem.zoom_req = true;
     }
 
-    /// A janela está em zoom?
     /// Asks for fullscreen for the window (`false`: leave it). The real state comes later, in
     /// [`Ui::is_fullscreen`], when the compositor confirms it.
     pub fn set_fullscreen(&mut self, on: bool) {
@@ -997,6 +1002,24 @@ impl<'a> Ui<'a> {
         self.input.scroll_touchpad
     }
 
+    /// The scrolling gesture of the touchpad ended in this frame (the fingers left): whoever
+    /// passes the scrolling on to another program tells it the end (the inertia and the
+    /// `scroll-snap` depend on it).
+    pub fn scroll_stopped(&self) -> bool {
+        self.input.scroll_stop
+    }
+
+    /// The right button was released in this frame (anywhere in the window).
+    pub fn right_released(&self) -> bool {
+        self.input.right_released
+    }
+
+    /// The middle button was released in this frame (anywhere in the window).
+    pub fn middle_released(&self) -> bool {
+        self.input.middle_released
+    }
+
+    /// A janela está em zoom?
     pub fn maximized(&self) -> bool {
         self.input.maximized
     }
