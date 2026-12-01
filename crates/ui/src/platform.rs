@@ -2004,6 +2004,13 @@ impl<A: App> Runner<A> {
         if std::mem::take(&mut self.w.mem.minimize_req) {
             self.w.window.set_minimized();
         }
+        if let Some(f) = self.w.mem.fullscreen_req.take() {
+            if f {
+                self.w.window.set_fullscreen(None);
+            } else {
+                self.w.window.unset_fullscreen();
+            }
+        }
         if std::mem::take(&mut self.w.mem.zoom_req) {
             if self.w.input.maximized {
                 self.w.window.unset_maximized();
@@ -2631,6 +2638,11 @@ impl<A: App> WindowHandler for Runner<A> {
             return;
         }
         self.w.input.maximized = cfg.is_maximized();
+        let fullscreen = cfg.is_fullscreen();
+        if fullscreen != self.w.input.fullscreen {
+            self.w.input.fullscreen = fullscreen;
+            self.w.dirty = true;
+        }
         if !self.w.fixed {
             let resizing = cfg.is_resizing();
             if resizing && !self.w.resizing {
