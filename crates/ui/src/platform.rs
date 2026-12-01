@@ -109,6 +109,13 @@ pub trait App: 'static {
         let _ = fd;
         self.fd_ready()
     }
+    /// After `fd_ready_on`: do the windows need to be redrawn? (Default: yes.) A descriptor
+    /// that wakes up a lot (the loop of another program) and almost never changes the screen
+    /// returns false when nothing changed.
+    fn fd_redraw(&mut self, fd: std::os::fd::RawFd) -> bool {
+        let _ = fd;
+        true
+    }
     /// Menus do app para a barra de menu global (enviados só quando mudam).
     fn menus(&self) -> Vec<crate::menu::Menu> {
         Vec::new()
@@ -813,7 +820,9 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
             .handle()
             .insert_source(src, move |_, _, st: &mut Runner<A>| {
                 let keep = st.app.fd_ready_on(fd);
-                st.redraw_all();
+                if st.app.fd_redraw(fd) {
+                    st.redraw_all();
+                }
                 Ok(if keep { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| e.to_string())?;
@@ -1902,7 +1911,9 @@ impl<A: App> Runner<A> {
             let src = Generic::new(unsafe { smithay_client_toolkit::reexports::calloop::generic::FdWrapper::new(fd) }, Interest::READ, Mode::Level);
             let _ = self.loop_handle.insert_source(src, move |_, _, st: &mut Runner<A>| {
                 let keep = st.app.fd_ready_on(fd);
-                st.redraw_all();
+                if st.app.fd_redraw(fd) {
+                    st.redraw_all();
+                }
                 Ok(if keep { PostAction::Continue } else { PostAction::Remove })
             });
         }
@@ -2520,6 +2531,41 @@ impl<A: App> Runner<A> {
         }
     }
 
+    /// The key as it came (for `Ui::raw_keys`): the shortcut is the same one `key` builds.
+    fn raw_key(&mut self, ev: &KeyEvent, state: crate::ui::RawKeyState) {
+        let combo = if state == crate::ui::RawKeyState::Released { String::new() } else { self.combo_of(ev) };
+        self.w.input.raw_keys.push(crate::ui::RawKey { state, keycode: ev.raw_code, keysym: ev.keysym.raw(), text: ev.utf8.clone(), combo });
+    }
+
+    /// The shortcut of a key with the current modifiers ("Super+Shift+Q"); empty for the
+    /// modifier keys.
+    fn combo_of(&self, ev: &KeyEvent) -> String {
+        let name = ev.keysym.name().map(|n| n.trim_start_matches("XK_").to_string()).unwrap_or_default();
+        let is_mod = matches!(
+            ev.keysym,
+            Keysym::Shift_L | Keysym::Shift_R | Keysym::Control_L | Keysym::Control_R | Keysym::Alt_L | Keysym::Alt_R | Keysym::Super_L | Keysym::Super_R | Keysym::Meta_L | Keysym::Meta_R
+        );
+        if is_mod || name.is_empty() {
+            return String::new();
+        }
+        let m = &self.w.input.mods;
+        let mut parts = Vec::new();
+        if m.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if m.alt {
+            parts.push("Alt".to_string());
+        }
+        if m.shift {
+            parts.push("Shift".to_string());
+        }
+        if m.logo {
+            parts.push("Super".to_string());
+        }
+        parts.push(if name.chars().count() == 1 { name.to_uppercase() } else { name });
+        parts.join("+")
+    }
+
     fn key(&mut self, ev: &KeyEvent) {
         let key = match ev.keysym {
             Keysym::BackSpace => Key::Backspace,
@@ -2757,7 +2803,16 @@ impl<A: App> SeatHandler for Runner<A> {
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self
                 .seat_state
-                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|st: &mut Self, _, ev| st.key(&ev)))
+                .get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    self.loop_handle.clone(),
+                    Box::new(|st: &mut Self, _, ev| {
+                        st.raw_key(&ev, crate::ui::RawKeyState::Repeated);
+                        st.key(&ev)
+                    }),
+                )
                 .ok();
         }
     }
@@ -2812,6 +2867,7 @@ impl<A: App> KeyboardHandler for Runner<A> {
             return self.list_popup_key(&ev);
         }
         self.focus_keyboard();
+        self.raw_key(&ev, crate::ui::RawKeyState::Pressed);
         self.key(&ev);
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
@@ -2819,9 +2875,18 @@ impl<A: App> KeyboardHandler for Runner<A> {
             return self.list_popup_key(&ev);
         }
         self.focus_keyboard();
+        self.raw_key(&ev, crate::ui::RawKeyState::Repeated);
         self.key(&ev);
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        if self.list_popup.is_some() {
+            return;
+        }
+        self.focus_keyboard();
+        self.raw_key(&ev, crate::ui::RawKeyState::Released);
+        self.w.dirty = true;
+        self.draw_now();
+    }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.focus_keyboard();
         self.w.input.mods = crate::ui::Mods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, logo: m.logo };
@@ -2887,9 +2952,12 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.w.input.down = false;
                     self.w.input.released = true;
                 }
-                PointerEventKind::Axis { vertical, horizontal, .. } => {
+                PointerEventKind::Axis { vertical, horizontal, source, .. } => {
                     self.w.input.scroll += vertical.absolute as f32;
                     self.w.input.scroll_x += horizontal.absolute as f32;
+                    if matches!(source, Some(wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous)) {
+                        self.w.input.scroll_touchpad = true;
+                    }
                 }
             }
         }

@@ -300,11 +300,38 @@ pub struct KeyPress {
     pub combo: String,
 }
 
+/// What happened to a key (the raw input: [`Ui::raw_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKeyState {
+    Pressed,
+    /// The repetition of a held key.
+    Repeated,
+    Released,
+}
+
+/// A key as the keyboard sent it, for whoever passes the input on to another program (the
+/// page of a browser): the keyboard code (evdev, the `wl_keyboard.key`), the XKB keysym, the
+/// text it produces (with the dead keys already composed) and the formatted shortcut (empty
+/// for the released key and for the modifier keys).
+#[derive(Clone, Debug)]
+pub struct RawKey {
+    pub state: RawKeyState,
+    pub keycode: u32,
+    pub keysym: u32,
+    pub text: Option<String>,
+    pub combo: String,
+}
+
 /// Estado de entrada acumulado entre dois quadros.
 #[derive(Default)]
 pub struct Input {
     /// A janela tem o foco do teclado (é a janela ativa).
     pub active: bool,
+    /// The keys of this frame as the keyboard sent them (press, repeat, release).
+    pub raw_keys: Vec<RawKey>,
+    /// The scrolling of this frame came from a touchpad (`wl_pointer.axis_source` finger or
+    /// continuous), and not from the wheel.
+    pub scroll_touchpad: bool,
     pub pos: (f32, f32),
     pub inside: bool,
     pub down: bool,
@@ -357,6 +384,8 @@ impl Input {
         self.moved = false;
         self.clicks = 0;
         self.keys.clear();
+        self.raw_keys.clear();
+        self.scroll_touchpad = false;
         self.menu_actions.clear();
         self.text.clear();
     }
@@ -956,6 +985,16 @@ impl<'a> Ui<'a> {
     /// The window is in fullscreen.
     pub fn is_fullscreen(&self) -> bool {
         self.input.fullscreen
+    }
+
+    /// The keys of this frame as the keyboard sent them (Wayland backend; empty on GTK).
+    pub fn raw_keys(&self) -> &[RawKey] {
+        &self.input.raw_keys
+    }
+
+    /// The scrolling of this frame came from a touchpad.
+    pub fn scroll_from_touchpad(&self) -> bool {
+        self.input.scroll_touchpad
     }
 
     pub fn maximized(&self) -> bool {
