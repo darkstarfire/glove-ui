@@ -65,6 +65,13 @@ pub trait App: 'static {
     }
     /// Chamado a cada batida do timer de `tick`, antes de redesenhar.
     fn on_tick(&mut self) {}
+    /// Chamado depois de cada rodada de eventos do laço da janela (Wayland), antes de
+    /// dormir de novo: um app com objetos próprios na conexão (uma fila de eventos sua,
+    /// veja [`Ui::wayland`](crate::Ui::wayland)) trata aqui o que chegou para ela, sem
+    /// esperar a batida. Devolva verdadeiro para redesenhar as janelas.
+    fn events_dispatched(&mut self) -> bool {
+        false
+    }
     /// Depois de `on_tick`: as janelas precisam ser redesenhadas? (Padrão: sim.) Apps
     /// com batida rápida (navegador) evitam refazer a janela quando nada mudou.
     fn tick_redraw(&mut self) -> bool {
@@ -115,6 +122,16 @@ pub trait App: 'static {
         let _ = combo;
         false
     }
+}
+
+/// A janela no Wayland, para o app pôr coisas suas nela (ex.: uma subsuperfície com
+/// buffers da GPU): a conexão do kit e a superfície da janela. Os objetos que o app
+/// criar devem ir numa fila de eventos dele (`connection.new_event_queue()`), tratada
+/// em [`App::events_dispatched`].
+#[derive(Clone, Debug)]
+pub struct WaylandWindow {
+    pub connection: Connection,
+    pub surface: wl_surface::WlSurface,
 }
 
 /// Hora local: (ano, mês 1-12, dia, dia da semana 0=domingo, hora, minuto, segundo).
@@ -267,6 +284,7 @@ pub fn use_own_frame_main() {
 
 /// O que é preciso para abrir janelas novas depois da primeira.
 struct Shells {
+    conn: Connection,
     compositor: CompositorState,
     xdg: XdgShell,
     frac_mgr: Option<WpFractionalScaleManagerV1>,
@@ -300,6 +318,7 @@ impl Shells {
         window.commit();
         let mut mem = Memory::with_app_icon(app_icon(&opts.app_id));
         mem.window_id = id;
+        mem.wayland = Some(WaylandWindow { connection: self.conn.clone(), surface: window.wl_surface().clone() });
         // GLOVE_POPUP_IN_WINDOW=1: a lista suspensa desenhada dentro da janela (o jeito antigo).
         mem.native_popups = std::env::var_os("GLOVE_POPUP_IN_WINDOW").is_none();
         // GLOVE_ALERT_SHEET=1: os alertas como folha dentro da janela (o jeito antigo).
@@ -588,7 +607,7 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     let frac_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, NoEvents).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, NoEvents).ok();
 
-    let shells = Shells { compositor, xdg, frac_mgr, viewporter };
+    let shells = Shells { conn: conn.clone(), compositor, xdg, frac_mgr, viewporter };
     let first = shells.open(&qh, 0, &opts);
 
     // Recarrega o tema quando a configuração muda.
@@ -692,6 +711,9 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
 
     while !runner.exit {
         event_loop.dispatch(None::<Duration>, &mut runner)?;
+        if runner.app.events_dispatched() {
+            runner.redraw_all();
+        }
     }
     Ok(())
 }
