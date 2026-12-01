@@ -68,6 +68,13 @@ pub trait App: 'static {
     }
     /// Chamado a cada batida do timer de `tick`, antes de redesenhar.
     fn on_tick(&mut self) {}
+    /// Called after each round of events of the window loop (Wayland), before sleeping
+    /// again: an app with objects of its own on the connection (an event queue of its own,
+    /// see [`Ui::wayland`](crate::Ui::wayland)) handles here what arrived for it, without
+    /// waiting for the tick. Return true to redraw the windows.
+    fn events_dispatched(&mut self) -> bool {
+        false
+    }
     /// Depois de `on_tick`: as janelas precisam ser redesenhadas? (Padrão: sim.) Apps
     /// com batida rápida (navegador) evitam refazer a janela quando nada mudou.
     fn tick_redraw(&mut self) -> bool {
@@ -118,6 +125,16 @@ pub trait App: 'static {
         let _ = combo;
         false
     }
+}
+
+/// The window on Wayland, for the app to put things of its own in it (e.g. a subsurface
+/// with GPU buffers): the connection of the kit and the surface of the window. The objects
+/// the app creates must go on an event queue of its own (`connection.new_event_queue()`),
+/// handled in [`App::events_dispatched`].
+#[derive(Clone, Debug)]
+pub struct WaylandWindow {
+    pub connection: Connection,
+    pub surface: wl_surface::WlSurface,
 }
 
 /// Hora local: (ano, mês 1-12, dia, dia da semana 0=domingo, hora, minuto, segundo).
@@ -291,6 +308,7 @@ pub fn use_own_frame_main() {
 
 /// O que é preciso para abrir janelas novas depois da primeira.
 struct Shells {
+    conn: Connection,
     compositor: CompositorState,
     xdg: XdgShell,
     frac_mgr: Option<WpFractionalScaleManagerV1>,
@@ -352,6 +370,7 @@ impl Shells {
         window.commit();
         let mut mem = Memory::with_app_icon(app_icon(&opts.app_id));
         mem.window_id = id;
+        mem.wayland = Some(WaylandWindow { connection: self.conn.clone(), surface: window.wl_surface().clone() });
         // GLOVE_POPUP_IN_WINDOW=1: a lista suspensa desenhada dentro da janela (o jeito antigo).
         mem.native_popups = std::env::var_os("GLOVE_POPUP_IN_WINDOW").is_none();
         // GLOVE_ALERT_SHEET=1: os alertas como folha dentro da janela (o jeito antigo).
@@ -693,7 +712,7 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     let sub = if viewporter.is_some() && std::env::var_os("GLOVE_NO_GPU_LAYERS").is_none() { SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok() } else { None };
 
     let display = if sub.is_some() { conn.backend().display_ptr() as usize } else { 0 };
-    let shells = Shells { compositor, xdg, frac_mgr, viewporter, sub, display };
+    let shells = Shells { conn: conn.clone(), compositor, xdg, frac_mgr, viewporter, sub, display };
     let first = shells.open(&qh, 0, &opts);
 
     // Recarrega o tema quando a configuração muda.
@@ -802,6 +821,9 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
 
     while !runner.exit {
         event_loop.dispatch(None::<Duration>, &mut runner)?;
+        if runner.app.events_dispatched() {
+            runner.redraw_all();
+        }
     }
     Ok(())
 }
