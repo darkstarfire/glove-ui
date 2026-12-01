@@ -1333,7 +1333,7 @@ impl<A: App> Runner<A> {
     /// Conecta ao Glove para mostrar os menus na barra global (se houver).
     fn connect_menus(&mut self) {
         use std::io::Write;
-        let Some(path) = std::env::var_os("GLOVE_MENU_SOCKET").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = crate::ui::glove_menu_socket() else { return };
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else { return };
         if stream.write_all(format!("HELLO\t{}\n", std::process::id()).as_bytes()).is_err() {
             return;

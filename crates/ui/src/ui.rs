@@ -1088,7 +1088,7 @@ impl<'a> Ui<'a> {
     /// depois que o app fecha: no Glove, quem guarda é o compositor (uma imagem
     /// PNG vai também como imagem, para colar num chat); fora dele, o próprio app.
     pub fn copy_file_kept(&mut self, path: &std::path::Path) {
-        if std::env::var_os("GLOVE_MENU_SOCKET").is_some_and(|s| !s.is_empty()) {
+        if native_menus() {
             self.mem.glove_cmds.push(format!("COPIAR\t{}", path.display()));
         } else {
             self.copy_files(&[path.to_path_buf()], false);
@@ -3808,5 +3808,45 @@ pub fn pretty_combo(s: &str) -> String {
 
 /// O app fala com o Glove (barra de menu global): os menus de contexto podem ser soltos.
 pub fn native_menus() -> bool {
-    std::env::var_os("GLOVE_MENU_SOCKET").is_some_and(|p| !p.is_empty())
+    glove_menu_socket().is_some()
+}
+
+/// O socket dos menus do Glove (a barra de menu global, os menus de contexto, a área de
+/// transferência que fica depois do app). O Glove passa `GLOVE_MENU_SOCKET` aos apps que
+/// ele abre; um app aberto de outro terminal, com só o `WAYLAND_DISPLAY` do Glove, acha o
+/// socket pelo nome que o Glove dá a ele ao lado do Wayland dele
+/// (`$XDG_RUNTIME_DIR/glove-menus-<WAYLAND_DISPLAY>`). Sem nenhum dos dois, `None`.
+pub fn glove_menu_socket() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("GLOVE_MENU_SOCKET").filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
+    let caminho = menu_socket_ao_lado(std::env::var_os("XDG_RUNTIME_DIR")?.as_ref(), &std::env::var_os("WAYLAND_DISPLAY")?)?;
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(&caminho).ok().filter(|m| m.file_type().is_socket()).map(|_| caminho)
+}
+
+/// `$XDG_RUNTIME_DIR/glove-menus-<nome do socket do Wayland>` (o `WAYLAND_DISPLAY` pode ser
+/// um nome ou um caminho inteiro).
+fn menu_socket_ao_lado(runtime: &std::path::Path, wayland: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    let nome = std::path::Path::new(wayland).file_name()?.to_string_lossy().into_owned();
+    if nome.is_empty() {
+        return None;
+    }
+    Some(runtime.join(format!("glove-menus-{nome}")))
+}
+
+#[cfg(test)]
+mod testes_do_socket {
+    use super::menu_socket_ao_lado;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn o_socket_dos_menus_ao_lado_do_wayland() {
+        let run = Path::new("/run/user/1000");
+        assert_eq!(menu_socket_ao_lado(run, OsStr::new("wayland-1")), Some(PathBuf::from("/run/user/1000/glove-menus-wayland-1")));
+        // Um caminho inteiro no WAYLAND_DISPLAY: vale o nome do socket.
+        assert_eq!(menu_socket_ao_lado(run, OsStr::new("/run/user/1000/wayland-2")), Some(PathBuf::from("/run/user/1000/glove-menus-wayland-2")));
+        assert_eq!(menu_socket_ao_lado(run, OsStr::new("")), None);
+    }
 }
