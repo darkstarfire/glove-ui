@@ -326,6 +326,10 @@ pub struct Input {
     pub mods: Mods,
     /// Botão direito pressionado neste quadro (não conta como clique comum).
     pub right_pressed: bool,
+    /// Botão direito solto neste quadro.
+    pub right_released: bool,
+    /// O gesto de rolagem do touchpad acabou neste quadro (`wl_pointer.axis_stop`).
+    pub scroll_stop: bool,
     /// A janela está em zoom (maximizada pelo Glove).
     pub maximized: bool,
     /// A janela está em tela cheia (o compositor confirmou).
@@ -343,12 +347,14 @@ pub struct Input {
 impl Input {
     /// Houve clique ou tecla neste quadro?
     pub fn has_events(&self) -> bool {
-        self.pressed || self.released || self.right_pressed || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty()
+        self.pressed || self.released || self.right_pressed || self.right_released || self.scroll_stop || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty()
     }
 
     pub fn end_frame(&mut self) {
         self.pressed = false;
         self.right_pressed = false;
+        self.right_released = false;
+        self.scroll_stop = false;
         self.middle_pressed = false;
         self.middle_released = false;
         self.scroll_x = 0.0;
@@ -925,7 +931,6 @@ impl<'a> Ui<'a> {
         self.mem.zoom_req = true;
     }
 
-    /// A janela está em zoom?
     /// Pede tela cheia para a janela (`false`: sair). O estado de verdade chega depois, em
     /// [`Ui::is_fullscreen`], quando o compositor confirma.
     pub fn set_fullscreen(&mut self, on: bool) {
@@ -947,6 +952,23 @@ impl<'a> Ui<'a> {
         self.input.scroll_touchpad
     }
 
+    /// O gesto de rolagem do touchpad acabou neste quadro (os dedos saíram): quem repassa a
+    /// rolagem a outro programa avisa o fim (a inércia e o `scroll-snap` dependem disso).
+    pub fn scroll_stopped(&self) -> bool {
+        self.input.scroll_stop
+    }
+
+    /// O botão direito foi solto neste quadro (em qualquer lugar da janela).
+    pub fn right_released(&self) -> bool {
+        self.input.right_released
+    }
+
+    /// O botão do meio foi solto neste quadro (em qualquer lugar da janela).
+    pub fn middle_released(&self) -> bool {
+        self.input.middle_released
+    }
+
+    /// A janela está em zoom?
     pub fn maximized(&self) -> bool {
         self.input.maximized
     }

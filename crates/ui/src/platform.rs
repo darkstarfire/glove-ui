@@ -2465,7 +2465,7 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.last_serial = serial;
                     self.w.input.right_pressed = true;
                 }
-                PointerEventKind::Release { button: 0x111, .. } => {}
+                PointerEventKind::Release { button: 0x111, .. } => self.w.input.right_released = true,
                 // Botão do meio: à parte (links em aba nova, colar), não é um clique comum.
                 PointerEventKind::Press { button: 0x112, serial, .. } => {
                     self.last_serial = serial;
@@ -2493,6 +2493,9 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.w.input.scroll_x += horizontal.absolute as f32;
                     if matches!(source, Some(wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous)) {
                         self.w.input.scroll_touchpad = true;
+                    }
+                    if vertical.stop || horizontal.stop {
+                        self.w.input.scroll_stop = true;
                     }
                 }
             }
