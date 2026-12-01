@@ -577,6 +577,8 @@ pub struct Memory {
     pub(crate) watch_req: Vec<std::os::fd::RawFd>,
     /// Seta de rolagem apertada: (id, próxima repetição).
     scroll_repeat: Option<(Id, std::time::Instant)>,
+    /// Backend Wayland: a conexão e a superfície desta janela (`Ui::wayland`).
+    pub(crate) wayland: Option<crate::platform::WaylandWindow>,
     /// Backend GTK: onde o app põe os widgets do sistema (embaixo do desenho do kit).
     #[cfg(feature = "gtk")]
     pub(crate) native_host: Option<crate::gtk_platform::NativeHost>,
@@ -2259,6 +2261,13 @@ impl<'a> Ui<'a> {
     /// O teclado está num widget do sistema dentro da janela (backend GTK), não no kit.
     pub fn native_focus(&self) -> bool {
         self.input.native_focus
+    }
+
+    /// Backend Wayland: a conexão do kit e a superfície desta janela, para o app pôr nela
+    /// coisas suas (ex.: uma `wl_subsurface` com buffers DMA-BUF por cima de uma área).
+    /// `None` no backend GTK.
+    pub fn wayland(&self) -> Option<crate::platform::WaylandWindow> {
+        self.mem.wayland.clone()
     }
 
     /// Backend GTK: o lugar dos widgets do sistema desta janela (embaixo do desenho do
