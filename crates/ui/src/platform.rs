@@ -209,6 +209,9 @@ struct Win {
     /// (bordas, tamanho) no próximo commit, mesmo que nenhum pixel mude.
     need_commit: bool,
     frame_pending: bool,
+    /// As telas em que a janela está (`surface_enter`/`surface_leave`), da mais antiga para
+    /// a mais nova: a última é a de `Ui::screen`.
+    outputs: Vec<wl_output::WlOutput>,
     input: Input,
     mem: Memory,
     /// Buffers reaproveitados entre quadros, cada um com o número do quadro que
@@ -345,6 +348,7 @@ impl Shells {
             anim_dirty: false,
             need_commit: false,
             frame_pending: false,
+            outputs: Vec::new(),
             input: Input::default(),
             mem,
             buffers: Vec::new(),
@@ -2189,8 +2193,48 @@ impl<A: App> CompositorHandler for Runner<A> {
         self.w.frame_pending = false;
         self.draw_now();
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if !self.focus_surface(surface) {
+            return;
+        }
+        self.w.outputs.retain(|o| o != output);
+        self.w.outputs.push(output.clone());
+        if refresh_screen(&mut self.w, &self.output_state) {
+            self.request_redraw(qh);
+        }
+    }
+    fn surface_leave(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if !self.focus_surface(surface) {
+            return;
+        }
+        self.w.outputs.retain(|o| o != output);
+        if refresh_screen(&mut self.w, &self.output_state) {
+            self.request_redraw(qh);
+        }
+    }
+}
+
+/// A tela da janela (`Ui::screen`) a partir da última em que ela entrou. Devolve se mudou.
+fn refresh_screen(w: &mut Win, outputs: &OutputState) -> bool {
+    let novo = w.outputs.last().and_then(|o| outputs.info(o)).map(|i| {
+        let modes: Vec<(i32, i32, i32, bool)> = i.modes.iter().map(|m| (m.dimensions.0, m.dimensions.1, m.refresh_rate, m.current)).collect();
+        screen_info(i.id, i.name.clone(), i.logical_position.unwrap_or(i.location), i.logical_size, i.physical_size, i.scale_factor, &modes)
+    });
+    if w.mem.screen == novo {
+        return false;
+    }
+    w.mem.screen = novo;
+    true
+}
+
+/// Monta a `ScreenInfo` do que o compositor anunciou. `modes`: (largura, altura, mHz,
+/// atual). O modo é o atual; sem um marcado, o primeiro (o Glove anuncia vários). Sem o
+/// tamanho lógico (`xdg_output`), o do modo dividido pela escala.
+fn screen_info(id: u32, name: Option<String>, position: (i32, i32), logical: Option<(i32, i32)>, physical_mm: (i32, i32), scale: i32, modes: &[(i32, i32, i32, bool)]) -> crate::ui::ScreenInfo {
+    let modo = modes.iter().find(|m| m.3).or(modes.first());
+    let escala = scale.max(1);
+    let size = logical.or(modo.map(|m| (m.0 / escala, m.1 / escala))).unwrap_or((0, 0));
+    crate::ui::ScreenInfo { id, name, position, size, physical_mm, scale: escala, refresh_mhz: modo.map_or(0, |m| m.2.max(0)) }
 }
 
 impl<A: App> OutputHandler for Runner<A> {
@@ -2198,8 +2242,29 @@ impl<A: App> OutputHandler for Runner<A> {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // O modo, a escala ou o tamanho de uma tela mudou: as janelas nela ficam sabendo.
+        if refresh_screen(&mut self.w, &self.output_state) && self.w.outputs.contains(&output) {
+            self.request_redraw(qh);
+        }
+        for o in &mut self.others {
+            if refresh_screen(o, &self.output_state) {
+                o.dirty = true;
+            }
+        }
+    }
+    fn output_destroyed(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.w.outputs.retain(|o| *o != output);
+        if refresh_screen(&mut self.w, &self.output_state) {
+            self.request_redraw(qh);
+        }
+        for o in &mut self.others {
+            o.outputs.retain(|x| *x != output);
+            if refresh_screen(o, &self.output_state) {
+                o.dirty = true;
+            }
+        }
+    }
 }
 
 impl<A: App> WindowHandler for Runner<A> {
@@ -2680,6 +2745,22 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: App + 'static> Runner<A>);
 
 #[cfg(test)]
 mod tests {
+    /// A tela da janela: os Hz do modo atual, ou do primeiro quando nenhum é o atual (o
+    /// Glove anuncia vários sem marcar), e o tamanho lógico pela escala sem `xdg_output`.
+    #[test]
+    fn tela_pelo_modo_atual() {
+        use super::screen_info;
+        let modos = [(1280, 800, 60000, false), (2560, 1600, 143912, true)];
+        let t = screen_info(15, Some("DP-1".into()), (0, 0), None, (600, 340), 2, &modos);
+        assert_eq!((t.refresh_mhz, t.size, t.scale, t.physical_mm), (143912, (1280, 800), 2, (600, 340)));
+        let glove = [(1280, 800, 60000, false), (1281, 800, 60000, false)];
+        let t = screen_info(15, Some("glove-0".into()), (0, 0), Some((1280, 800)), (0, 0), 1, &glove);
+        assert_eq!((t.refresh_mhz, t.size), (60000, (1280, 800)));
+        // Sem modo nenhum: frequência desconhecida (0), e a escala nunca abaixo de 1.
+        let t = screen_info(1, None, (0, 0), None, (0, 0), 0, &[]);
+        assert_eq!((t.refresh_mhz, t.size, t.scale), (0, (0, 0), 1));
+    }
+
     /// Janela com mínimo que muda (Preferências): acompanha o mínimo até o usuário
     /// aumentar; o que ele aumentou continua, e nunca fica abaixo do mínimo novo.
     #[test]
