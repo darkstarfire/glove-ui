@@ -332,15 +332,19 @@ pub struct Input {
     /// O teclado está num widget do sistema dentro da janela (backend GTK: a página de
     /// um navegador), não nos do kit.
     pub native_focus: bool,
+    /// The pinch of two fingers in this frame: the logarithm of the change of scale
+    /// (positive = the fingers opened).
+    pub pinch: f32,
 }
 
 impl Input {
     /// Houve clique ou tecla neste quadro?
     pub fn has_events(&self) -> bool {
-        self.pressed || self.released || self.right_pressed || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty()
+        self.pressed || self.released || self.right_pressed || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty() || self.pinch != 0.0
     }
 
     pub fn end_frame(&mut self) {
+        self.pinch = 0.0;
         self.pressed = false;
         self.right_pressed = false;
         self.middle_pressed = false;
@@ -1253,6 +1257,12 @@ impl<'a> Ui<'a> {
     }
 
     /// Algo (arquivos de outro app ou desta janela) está sendo arrastado por cima.
+    /// The pinch of two fingers on the touchpad over `r` in this frame, as the factor of zoom
+    /// (1 = none; more than 1 = the fingers opened: zoom in).
+    pub fn pinch_in(&self, r: Rect) -> f32 {
+        if self.input.pinch != 0.0 && r.contains(self.input.pos) { self.input.pinch.exp() } else { 1.0 }
+    }
+
     pub fn drag_hovering(&self) -> bool {
         self.mem.dnd_hover
     }

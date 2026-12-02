@@ -51,6 +51,7 @@ use smithay_client_toolkit::{
 use wayland_protocols::wp::{
     fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1::{self, WpFractionalScaleV1}},
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+    pointer_gestures::zv1::client::{zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1}, zwp_pointer_gestures_v1::ZwpPointerGesturesV1},
 };
 
 use crate::ui::{Input, Key, KeyPress, Memory, Ui};
@@ -430,6 +431,11 @@ struct Runner<A: App> {
     app: A,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    /// The gestures of the touchpad (the pinch: zoom), its window and the last scale.
+    gestures: Option<ZwpPointerGesturesV1>,
+    pinch: Option<ZwpPointerGesturePinchV1>,
+    pinch_win: Option<u32>,
+    pinch_last: f64,
     /// O ponteiro com os formatos de cursor (seta, mãozinha, barra de texto) e o que
     /// está valendo agora (`None` = mandar de novo, ex.: o mouse acabou de entrar).
     themed: Option<smithay_client_toolkit::seat::pointer::ThemedPointer>,
@@ -609,6 +615,37 @@ const TEXT_MIMES: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_S
 pub struct NoEvents;
 /// Recebe a escala preferida do compositor.
 pub struct FracData;
+/// Receives the pinch of two fingers on the touchpad (zoom).
+pub struct PinchData;
+
+impl<A: App> Dispatch2<ZwpPointerGesturesV1, Runner<A>> for NoEvents {
+    fn event(&self, _: &mut Runner<A>, _: &ZwpPointerGesturesV1, _: <ZwpPointerGesturesV1 as smithay_client_toolkit::reexports::client::Proxy>::Event, _: &Connection, _: &QueueHandle<Runner<A>>) {}
+}
+impl<A: App> Dispatch2<ZwpPointerGesturePinchV1, Runner<A>> for PinchData {
+    fn event(&self, st: &mut Runner<A>, _: &ZwpPointerGesturePinchV1, ev: zwp_pointer_gesture_pinch_v1::Event, _: &Connection, _: &QueueHandle<Runner<A>>) {
+        match ev {
+            zwp_pointer_gesture_pinch_v1::Event::Begin { surface, .. } => {
+                st.pinch_win = None;
+                st.pinch_last = 1.0;
+                if st.focus_surface(&surface) {
+                    st.pinch_win = Some(st.w.id);
+                }
+            }
+            zwp_pointer_gesture_pinch_v1::Event::Update { scale, .. } => {
+                let Some(id) = st.pinch_win else { return };
+                if scale > 0.0 && st.focus_id(id) {
+                    // The change since the last update, summed (as a logarithm) until the frame.
+                    st.w.input.pinch += (scale / st.pinch_last).ln() as f32;
+                    st.pinch_last = scale;
+                    st.w.dirty = true;
+                    st.draw_now();
+                }
+            }
+            zwp_pointer_gesture_pinch_v1::Event::End { .. } => st.pinch_win = None,
+            _ => {}
+        }
+    }
+}
 
 impl<A: App> Dispatch2<WpFractionalScaleManagerV1, Runner<A>> for NoEvents {
     fn event(&self, _: &mut Runner<A>, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as smithay_client_toolkit::reexports::client::Proxy>::Event, _: &Connection, _: &QueueHandle<Runner<A>>) {}
@@ -651,6 +688,7 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     let shm = Shm::bind(&globals, &qh)?;
     let frac_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, NoEvents).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, NoEvents).ok();
+    let gestures: Option<ZwpPointerGesturesV1> = globals.bind(&qh, 1..=1, NoEvents).ok();
     // GLOVE_NO_GPU_LAYERS=1: the scrolling layers copied into the window (the old way).
     let sub = if viewporter.is_some() && std::env::var_os("GLOVE_NO_GPU_LAYERS").is_none() { SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok() } else { None };
 
@@ -718,6 +756,10 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
         app,
         keyboard: None,
         pointer: None,
+        gestures,
+        pinch: None,
+        pinch_win: None,
+        pinch_last: 1.0,
         themed: None,
         cursor_on: None,
         conn: conn.clone(),
@@ -2668,6 +2710,9 @@ impl<A: App> SeatHandler for Runner<A> {
                 None => self.seat_state.get_pointer(qh, &seat).ok(),
             };
             self.cursor_on = None;
+            if let (Some(g), Some(p)) = (&self.gestures, &self.pointer) {
+                self.pinch = Some(g.get_pinch_gesture(p, qh, PinchData));
+            }
         }
         self.seat = Some(seat.clone());
         if self.data_device.is_none() {
@@ -2685,6 +2730,9 @@ impl<A: App> SeatHandler for Runner<A> {
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Pointer {
             self.themed = None;
+            if let Some(g) = self.pinch.take() {
+                g.destroy();
+            }
             if let Some(p) = self.pointer.take() {
                 p.release();
             }
