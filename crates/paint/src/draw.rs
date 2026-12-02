@@ -2030,13 +2030,17 @@ pub fn gel_circle(c: &mut Canvas, cx: f32, cy: f32, r: f32, base: Color) {
 /// No moderno, o "gel" é liso: a cor (as coloridas) ou o fundo de controle (as neutras,
 /// claras no claro e grafite no escuro), com um contorno fino.
 fn modern_colors(base: Color) -> (Color, Color) {
+    modern_colors_in(base, crate::theme::dark())
+}
+
+fn modern_colors_in(base: Color, dark: bool) -> (Color, Color) {
     let (r, g, b) = (base.red(), base.green(), base.blue());
     let colored = (r - b).abs() + (g - b).abs() + (r - g).abs() > 0.15;
     if colored {
         return (base, with_alpha(darken(base, 0.25), 0.7));
     }
     let l = 0.3 * r + 0.59 * g + 0.11 * b;
-    if crate::theme::dark() {
+    if dark {
         // Os mais escuros (apertados) ficam um pouco mais claros no escuro.
         let v = if l > 0.88 { 92 } else { 112 };
         (rgba(v, v, v + 4, 255), rgba(255, 255, 255, 30))
@@ -2047,11 +2051,19 @@ fn modern_colors(base: Color) -> (Color, Color) {
 
 /// Pílula/retângulo de gel (botões, destaque de menu, barras).
 pub fn gel_rect(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, base: Color) {
-    if crate::theme::modern() {
+    gel_rect_styled(c, x, y, w, h, r, base, crate::theme::modern(), crate::theme::dark());
+}
+
+/// `gel_rect` in a given style (modern or not, dark or not), whatever the style of the
+/// process: for drawing the controls of every visual at once (the themes of the apps from
+/// outside Glove), without touching the look of what the process shows.
+#[allow(clippy::too_many_arguments)]
+pub fn gel_rect_styled(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, base: Color, modern: bool, dark: bool) {
+    if modern {
         // Moderno: retângulo liso de cantos suaves e uma sombrinha de 1 ponto embaixo.
         let r = r.min(6.0);
-        let (fill, edge) = modern_colors(base);
-        c.fill(rrect(x, y + 0.5, w, h, r), &solid(rgba(0, 0, 0, if crate::theme::dark() { 60 } else { 18 })));
+        let (fill, edge) = modern_colors_in(base, dark);
+        c.fill(rrect(x, y + 0.5, w, h, r), &solid(rgba(0, 0, 0, if dark { 60 } else { 18 })));
         c.fill(rrect(x, y, w, h, r), &solid(fill));
         c.stroke(rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, (r - 0.5).max(0.0)), &solid(edge), 1.0);
         return;

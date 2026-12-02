@@ -390,6 +390,10 @@ pub struct Appearance {
     /// defeito; sem placa (ou com ela emulada) isso já acontece sozinho.
     #[serde(default)]
     pub cpu_drawing: bool,
+    /// Usar a aparência nos apps GTK e Qt: o Glove põe neles o tema do visual escolhido (e
+    /// guarda o que havia antes, devolvido ao desligar). Ligada também numa configuração
+    /// antiga, sem o campo.
+    pub app_theming: bool,
 }
 
 /// As telas do sistema que têm tema próprio.
@@ -419,7 +423,7 @@ pub fn anim(d: std::time::Duration) -> std::time::Duration {
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { highlight: "blue".into(), double_click_minimizes: false, scroll_jump: false, recent_apps: 10, recent_docs: 10, icon_theme: String::new(), reduce_effects: false, system_theme: false, screen_session: String::new(), screen_login: String::new(), screen_boot: String::new(), cpu_drawing: false }
+        Self { highlight: "blue".into(), double_click_minimizes: false, scroll_jump: false, recent_apps: 10, recent_docs: 10, icon_theme: String::new(), reduce_effects: false, system_theme: false, screen_session: String::new(), screen_login: String::new(), screen_boot: String::new(), cpu_drawing: false, app_theming: true }
     }
 }
 
@@ -1851,6 +1855,20 @@ app_id = "meu.app"
         assert!(c.dock_apps.iter().any(|a| a.app_id == "meu.app"));
         assert!(c.dock_apps.iter().any(|a| a.app_id == "glove.Chess"));
         assert!(!c.migrate());
+    }
+}
+
+#[cfg(test)]
+mod app_theming_tests {
+    use super::*;
+
+    #[test]
+    fn on_in_an_old_config_without_the_field() {
+        let a: Appearance = toml::from_str("highlight = \"green\"\n").unwrap();
+        assert!(a.app_theming);
+        assert_eq!(a.highlight, "green");
+        let off: Appearance = toml::from_str("app_theming = false\n").unwrap();
+        assert!(!off.app_theming);
     }
 }
 

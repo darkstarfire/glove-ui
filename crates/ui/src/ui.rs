@@ -1647,6 +1647,25 @@ impl<'a> Ui<'a> {
         self.label_ex(t, 11.0, false, rgba(90, 90, 90, 255));
     }
 
+    /// Small text in several lines, broken at the available width (an explanation under a
+    /// check box that would go past the edge of the window).
+    pub fn small_wrapped(&mut self, t: &str) {
+        let max = self.available_width();
+        let mut line = String::new();
+        for word in t.split_whitespace() {
+            let test = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if self.fonts.measure(&test, 11.0, false) > max && !line.is_empty() {
+                self.small(&line);
+                line = word.to_string();
+            } else {
+                line = test;
+            }
+        }
+        if !line.is_empty() {
+            self.small(&line);
+        }
+    }
+
     /// Rótulo alinhado à direita numa largura fixa (formulários).
     pub fn label_right(&mut self, t: &str, width: f32) {
         // Maior que a coluna: termina em "…" (nunca passa da borda da área).
