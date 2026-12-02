@@ -1167,6 +1167,14 @@ impl<A: App> State<A> {
         if std::mem::take(&mut w.mem.minimize_req) {
             w.window.minimize();
         }
+        if let Some(f) = w.mem.fullscreen_req.take() {
+            if f {
+                w.window.fullscreen();
+            } else {
+                w.window.unfullscreen();
+            }
+            w.input.fullscreen = f;
+        }
         if std::mem::take(&mut w.mem.zoom_req) {
             if w.window.is_maximized() {
                 w.window.unmaximize();
@@ -1391,7 +1399,7 @@ impl<A: App> State<A> {
     /// Conecta ao Glove para mostrar os menus na barra global (se houver).
     fn conectar_menus(&mut self) {
         use std::io::Write;
-        let Some(path) = std::env::var_os("GLOVE_MENU_SOCKET").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = crate::ui::glove_menu_socket() else { return };
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else { return };
         // As janelas sem barra do Glove (a principal com moldura própria, os alertas) ganham
         // a sombra e os cantos dele: o GTK guarda em volta delas uma margem invisível para

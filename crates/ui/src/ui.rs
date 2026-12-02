@@ -300,11 +300,38 @@ pub struct KeyPress {
     pub combo: String,
 }
 
+/// What happened to a key (the raw input: [`Ui::raw_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKeyState {
+    Pressed,
+    /// The repetition of a held key.
+    Repeated,
+    Released,
+}
+
+/// A key as the keyboard sent it, for whoever passes the input on to another program (the
+/// page of a browser): the keyboard code (evdev, the `wl_keyboard.key`), the XKB keysym, the
+/// text it produces (with the dead keys already composed) and the formatted shortcut (empty
+/// for the released key and for the modifier keys).
+#[derive(Clone, Debug)]
+pub struct RawKey {
+    pub state: RawKeyState,
+    pub keycode: u32,
+    pub keysym: u32,
+    pub text: Option<String>,
+    pub combo: String,
+}
+
 /// Estado de entrada acumulado entre dois quadros.
 #[derive(Default)]
 pub struct Input {
     /// A janela tem o foco do teclado (é a janela ativa).
     pub active: bool,
+    /// The keys of this frame as the keyboard sent them (press, repeat, release).
+    pub raw_keys: Vec<RawKey>,
+    /// The scrolling of this frame came from a touchpad (`wl_pointer.axis_source` finger or
+    /// continuous), and not from the wheel.
+    pub scroll_touchpad: bool,
     pub pos: (f32, f32),
     pub inside: bool,
     pub down: bool,
@@ -322,8 +349,14 @@ pub struct Input {
     pub mods: Mods,
     /// Botão direito pressionado neste quadro (não conta como clique comum).
     pub right_pressed: bool,
+    /// Right button released in this frame.
+    pub right_released: bool,
+    /// The scrolling gesture of the touchpad ended in this frame (`wl_pointer.axis_stop`).
+    pub scroll_stop: bool,
     /// A janela está em zoom (maximizada pelo Glove).
     pub maximized: bool,
+    /// The window is in fullscreen (the compositor confirmed it).
+    pub fullscreen: bool,
     /// Botão do meio pressionado / solto neste quadro.
     pub middle_pressed: bool,
     pub middle_released: bool,
@@ -340,13 +373,15 @@ pub struct Input {
 impl Input {
     /// Houve clique ou tecla neste quadro?
     pub fn has_events(&self) -> bool {
-        self.pressed || self.released || self.right_pressed || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty() || self.pinch != 0.0
+        self.pressed || self.released || self.right_pressed || self.right_released || self.scroll_stop || self.middle_pressed || self.middle_released || self.scroll != 0.0 || self.scroll_x != 0.0 || !self.keys.is_empty() || !self.text.is_empty() || !self.menu_actions.is_empty() || self.pinch != 0.0
     }
 
     pub fn end_frame(&mut self) {
         self.pinch = 0.0;
         self.pressed = false;
         self.right_pressed = false;
+        self.right_released = false;
+        self.scroll_stop = false;
         self.middle_pressed = false;
         self.middle_released = false;
         self.scroll_x = 0.0;
@@ -355,6 +390,8 @@ impl Input {
         self.moved = false;
         self.clicks = 0;
         self.keys.clear();
+        self.raw_keys.clear();
+        self.scroll_touchpad = false;
         self.menu_actions.clear();
         self.text.clear();
     }
@@ -459,6 +496,27 @@ pub enum Cursor {
     Text,
 }
 
+/// The screen the window is on, as the compositor announces it (`wl_output`): for the app to
+/// follow its pace (the Hz of the current mode) and its size.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenInfo {
+    /// The number of the `wl_output` in the registry of the compositor (the same while the
+    /// screen exists).
+    pub id: u32,
+    /// The name the compositor gives it (`wl_output.name`, e.g. "glove-0"), if it gives one.
+    pub name: Option<String>,
+    /// Where the screen starts and its size, in points (the logical space of the compositor).
+    pub position: (i32, i32),
+    pub size: (i32, i32),
+    /// The physical size in millimeters (0 when the compositor does not know, as in a window).
+    pub physical_mm: (i32, i32),
+    /// The integer scale of the screen.
+    pub scale: i32,
+    /// The refresh of the current mode in thousandths of a hertz (60000 = 60 Hz); 0 when the
+    /// compositor does not say.
+    pub refresh_mhz: i32,
+}
+
 /// Memória que sobrevive entre quadros.
 #[derive(Default)]
 pub struct Memory {
@@ -540,6 +598,8 @@ pub struct Memory {
     pub(crate) minimize_req: bool,
     /// Pedido de zoom (ou de voltar do zoom): moldura própria.
     pub(crate) zoom_req: bool,
+    /// Request for fullscreen (or to leave it).
+    pub(crate) fullscreen_req: Option<bool>,
     /// Os botões da janela (moldura própria): o apertado.
     pub(crate) title_pressed: Option<glove_paint::chrome::TitleButton>,
     /// Novo tamanho da janela pedido pelo app: (largura, altura, animar).
@@ -577,6 +637,10 @@ pub struct Memory {
     pub(crate) watch_req: Vec<std::os::fd::RawFd>,
     /// Seta de rolagem apertada: (id, próxima repetição).
     scroll_repeat: Option<(Id, std::time::Instant)>,
+    /// Wayland backend: the connection and the surface of this window (`Ui::wayland`).
+    pub(crate) wayland: Option<crate::platform::WaylandWindow>,
+    /// Wayland backend: the screen (`wl_output`) the window entered last (`Ui::screen`).
+    pub(crate) screen: Option<ScreenInfo>,
     /// Backend GTK: onde o app põe os widgets do sistema (embaixo do desenho do kit).
     #[cfg(feature = "gtk")]
     pub(crate) native_host: Option<crate::gtk_platform::NativeHost>,
@@ -617,6 +681,7 @@ impl Memory {
         self.glove_cmds.clear();
         self.minimize_req = false;
         self.zoom_req = false;
+        self.fullscreen_req = None;
         self.size_req = None;
         self.min_req = None;
         self.wake_after = None;
@@ -939,6 +1004,44 @@ impl<'a> Ui<'a> {
         self.mem.zoom_req = true;
     }
 
+    /// Asks for fullscreen for the window (`false`: leave it). The real state comes later, in
+    /// [`Ui::is_fullscreen`], when the compositor confirms it.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.mem.fullscreen_req = Some(on);
+    }
+
+    /// The window is in fullscreen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.input.fullscreen
+    }
+
+    /// The keys of this frame as the keyboard sent them (Wayland backend; empty on GTK).
+    pub fn raw_keys(&self) -> &[RawKey] {
+        &self.input.raw_keys
+    }
+
+    /// The scrolling of this frame came from a touchpad.
+    pub fn scroll_from_touchpad(&self) -> bool {
+        self.input.scroll_touchpad
+    }
+
+    /// The scrolling gesture of the touchpad ended in this frame (the fingers left): whoever
+    /// passes the scrolling on to another program tells it the end (the inertia and the
+    /// `scroll-snap` depend on it).
+    pub fn scroll_stopped(&self) -> bool {
+        self.input.scroll_stop
+    }
+
+    /// The right button was released in this frame (anywhere in the window).
+    pub fn right_released(&self) -> bool {
+        self.input.right_released
+    }
+
+    /// The middle button was released in this frame (anywhere in the window).
+    pub fn middle_released(&self) -> bool {
+        self.input.middle_released
+    }
+
     /// A janela está em zoom?
     pub fn maximized(&self) -> bool {
         self.input.maximized
@@ -1059,7 +1162,7 @@ impl<'a> Ui<'a> {
     /// depois que o app fecha: no Glove, quem guarda é o compositor (uma imagem
     /// PNG vai também como imagem, para colar num chat); fora dele, o próprio app.
     pub fn copy_file_kept(&mut self, path: &std::path::Path) {
-        if std::env::var_os("GLOVE_MENU_SOCKET").is_some_and(|s| !s.is_empty()) {
+        if native_menus() {
             self.mem.glove_cmds.push(format!("COPIAR\t{}", path.display()));
         } else {
             self.copy_files(&[path.to_path_buf()], false);
@@ -2259,6 +2362,20 @@ impl<'a> Ui<'a> {
     /// O teclado está num widget do sistema dentro da janela (backend GTK), não no kit.
     pub fn native_focus(&self) -> bool {
         self.input.native_focus
+    }
+
+    /// Wayland backend: the connection of the kit and the surface of this window, for the
+    /// app to put things of its own in it (e.g. a `wl_subsurface` with DMA-BUF buffers over an
+    /// area). `None` on the GTK backend.
+    pub fn wayland(&self) -> Option<crate::platform::WaylandWindow> {
+        self.mem.wayland.clone()
+    }
+
+    /// Wayland backend: the screen the window is on (the last one it entered), with the Hz
+    /// and the size the compositor announces. `None` before the window enters a screen and on
+    /// the GTK backend.
+    pub fn screen(&self) -> Option<ScreenInfo> {
+        self.mem.screen.clone()
     }
 
     /// Backend GTK: o lugar dos widgets do sistema desta janela (embaixo do desenho do
@@ -3881,5 +3998,45 @@ pub fn pretty_combo(s: &str) -> String {
 
 /// O app fala com o Glove (barra de menu global): os menus de contexto podem ser soltos.
 pub fn native_menus() -> bool {
-    std::env::var_os("GLOVE_MENU_SOCKET").is_some_and(|p| !p.is_empty())
+    glove_menu_socket().is_some()
+}
+
+/// The socket of the menus of the Glove (the global menu bar, the context menus, the
+/// clipboard that outlives the app). The Glove passes `GLOVE_MENU_SOCKET` to the apps it
+/// opens; an app opened from another terminal, with only the `WAYLAND_DISPLAY` of the Glove,
+/// finds the socket by the name the Glove gives it next to its Wayland socket
+/// (`$XDG_RUNTIME_DIR/glove-menus-<WAYLAND_DISPLAY>`). Without either, `None`.
+pub fn glove_menu_socket() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("GLOVE_MENU_SOCKET").filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
+    let path = menu_socket_beside(std::env::var_os("XDG_RUNTIME_DIR")?.as_ref(), &std::env::var_os("WAYLAND_DISPLAY")?)?;
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(&path).ok().filter(|m| m.file_type().is_socket()).map(|_| path)
+}
+
+/// `$XDG_RUNTIME_DIR/glove-menus-<name of the Wayland socket>` (the `WAYLAND_DISPLAY` can be a
+/// name or a whole path).
+fn menu_socket_beside(runtime: &std::path::Path, wayland: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(wayland).file_name()?.to_string_lossy().into_owned();
+    if name.is_empty() {
+        return None;
+    }
+    Some(runtime.join(format!("glove-menus-{name}")))
+}
+
+#[cfg(test)]
+mod menu_socket_tests {
+    use super::menu_socket_beside;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_menu_socket_beside_the_wayland_one() {
+        let run = Path::new("/run/user/1000");
+        assert_eq!(menu_socket_beside(run, OsStr::new("wayland-1")), Some(PathBuf::from("/run/user/1000/glove-menus-wayland-1")));
+        // A whole path in WAYLAND_DISPLAY: the name of the socket counts.
+        assert_eq!(menu_socket_beside(run, OsStr::new("/run/user/1000/wayland-2")), Some(PathBuf::from("/run/user/1000/glove-menus-wayland-2")));
+        assert_eq!(menu_socket_beside(run, OsStr::new("")), None);
+    }
 }

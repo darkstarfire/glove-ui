@@ -68,6 +68,13 @@ pub trait App: 'static {
     }
     /// Chamado a cada batida do timer de `tick`, antes de redesenhar.
     fn on_tick(&mut self) {}
+    /// Called after each round of events of the window loop (Wayland), before sleeping
+    /// again: an app with objects of its own on the connection (an event queue of its own,
+    /// see [`Ui::wayland`](crate::Ui::wayland)) handles here what arrived for it, without
+    /// waiting for the tick. Return true to redraw the windows.
+    fn events_dispatched(&mut self) -> bool {
+        false
+    }
     /// Depois de `on_tick`: as janelas precisam ser redesenhadas? (Padrão: sim.) Apps
     /// com batida rápida (navegador) evitam refazer a janela quando nada mudou.
     fn tick_redraw(&mut self) -> bool {
@@ -102,6 +109,13 @@ pub trait App: 'static {
         let _ = fd;
         self.fd_ready()
     }
+    /// After `fd_ready_on`: do the windows need to be redrawn? (Default: yes.) A descriptor
+    /// that wakes up a lot (the loop of another program) and almost never changes the screen
+    /// returns false when nothing changed.
+    fn fd_redraw(&mut self, fd: std::os::fd::RawFd) -> bool {
+        let _ = fd;
+        true
+    }
     /// Menus do app para a barra de menu global (enviados só quando mudam).
     fn menus(&self) -> Vec<crate::menu::Menu> {
         Vec::new()
@@ -118,6 +132,16 @@ pub trait App: 'static {
         let _ = combo;
         false
     }
+}
+
+/// The window on Wayland, for the app to put things of its own in it (e.g. a subsurface
+/// with GPU buffers): the connection of the kit and the surface of the window. The objects
+/// the app creates must go on an event queue of its own (`connection.new_event_queue()`),
+/// handled in [`App::events_dispatched`].
+#[derive(Clone, Debug)]
+pub struct WaylandWindow {
+    pub connection: Connection,
+    pub surface: wl_surface::WlSurface,
 }
 
 /// Hora local: (ano, mês 1-12, dia, dia da semana 0=domingo, hora, minuto, segundo).
@@ -188,6 +212,9 @@ struct Win {
     /// (bordas, tamanho) no próximo commit, mesmo que nenhum pixel mude.
     need_commit: bool,
     frame_pending: bool,
+    /// The outputs the window is on (`surface_enter`/`surface_leave`), from the oldest to the
+    /// newest: the last one is the one of `Ui::screen`.
+    outputs: Vec<wl_output::WlOutput>,
     input: Input,
     mem: Memory,
     /// Buffers reaproveitados entre quadros, cada um com o número do quadro que
@@ -291,6 +318,7 @@ pub fn use_own_frame_main() {
 
 /// O que é preciso para abrir janelas novas depois da primeira.
 struct Shells {
+    conn: Connection,
     compositor: CompositorState,
     xdg: XdgShell,
     frac_mgr: Option<WpFractionalScaleManagerV1>,
@@ -352,6 +380,7 @@ impl Shells {
         window.commit();
         let mut mem = Memory::with_app_icon(app_icon(&opts.app_id));
         mem.window_id = id;
+        mem.wayland = Some(WaylandWindow { connection: self.conn.clone(), surface: window.wl_surface().clone() });
         // GLOVE_POPUP_IN_WINDOW=1: a lista suspensa desenhada dentro da janela (o jeito antigo).
         mem.native_popups = std::env::var_os("GLOVE_POPUP_IN_WINDOW").is_none();
         // GLOVE_ALERT_SHEET=1: os alertas como folha dentro da janela (o jeito antigo).
@@ -376,6 +405,7 @@ impl Shells {
             anim_dirty: false,
             need_commit: false,
             frame_pending: false,
+            outputs: Vec::new(),
             input: Input::default(),
             mem,
             buffers: Vec::new(),
@@ -693,7 +723,7 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     let sub = if viewporter.is_some() && std::env::var_os("GLOVE_NO_GPU_LAYERS").is_none() { SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok() } else { None };
 
     let display = if sub.is_some() { conn.backend().display_ptr() as usize } else { 0 };
-    let shells = Shells { compositor, xdg, frac_mgr, viewporter, sub, display };
+    let shells = Shells { conn: conn.clone(), compositor, xdg, frac_mgr, viewporter, sub, display };
     let first = shells.open(&qh, 0, &opts);
 
     // Recarrega o tema quando a configuração muda.
@@ -794,7 +824,9 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
             .handle()
             .insert_source(src, move |_, _, st: &mut Runner<A>| {
                 let keep = st.app.fd_ready_on(fd);
-                st.redraw_all();
+                if st.app.fd_redraw(fd) {
+                    st.redraw_all();
+                }
                 Ok(if keep { PostAction::Continue } else { PostAction::Remove })
             })
             .map_err(|e| e.to_string())?;
@@ -802,6 +834,9 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
 
     while !runner.exit {
         event_loop.dispatch(None::<Duration>, &mut runner)?;
+        if runner.app.events_dispatched() {
+            runner.redraw_all();
+        }
     }
     Ok(())
 }
@@ -1749,7 +1784,7 @@ impl<A: App> Runner<A> {
     /// Conecta ao Glove para mostrar os menus na barra global (se houver).
     fn connect_menus(&mut self) {
         use std::io::Write;
-        let Some(path) = std::env::var_os("GLOVE_MENU_SOCKET").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = crate::ui::glove_menu_socket() else { return };
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else { return };
         if stream.write_all(format!("HELLO\t{}\n", std::process::id()).as_bytes()).is_err() {
             return;
@@ -1880,7 +1915,9 @@ impl<A: App> Runner<A> {
             let src = Generic::new(unsafe { smithay_client_toolkit::reexports::calloop::generic::FdWrapper::new(fd) }, Interest::READ, Mode::Level);
             let _ = self.loop_handle.insert_source(src, move |_, _, st: &mut Runner<A>| {
                 let keep = st.app.fd_ready_on(fd);
-                st.redraw_all();
+                if st.app.fd_redraw(fd) {
+                    st.redraw_all();
+                }
                 Ok(if keep { PostAction::Continue } else { PostAction::Remove })
             });
         }
@@ -1981,6 +2018,13 @@ impl<A: App> Runner<A> {
         }
         if std::mem::take(&mut self.w.mem.minimize_req) {
             self.w.window.set_minimized();
+        }
+        if let Some(f) = self.w.mem.fullscreen_req.take() {
+            if f {
+                self.w.window.set_fullscreen(None);
+            } else {
+                self.w.window.unset_fullscreen();
+            }
         }
         if std::mem::take(&mut self.w.mem.zoom_req) {
             if self.w.input.maximized {
@@ -2491,6 +2535,41 @@ impl<A: App> Runner<A> {
         }
     }
 
+    /// The key as it came (for `Ui::raw_keys`): the shortcut is the same one `key` builds.
+    fn raw_key(&mut self, ev: &KeyEvent, state: crate::ui::RawKeyState) {
+        let combo = if state == crate::ui::RawKeyState::Released { String::new() } else { self.combo_of(ev) };
+        self.w.input.raw_keys.push(crate::ui::RawKey { state, keycode: ev.raw_code, keysym: ev.keysym.raw(), text: ev.utf8.clone(), combo });
+    }
+
+    /// The shortcut of a key with the current modifiers ("Super+Shift+Q"); empty for the
+    /// modifier keys.
+    fn combo_of(&self, ev: &KeyEvent) -> String {
+        let name = ev.keysym.name().map(|n| n.trim_start_matches("XK_").to_string()).unwrap_or_default();
+        let is_mod = matches!(
+            ev.keysym,
+            Keysym::Shift_L | Keysym::Shift_R | Keysym::Control_L | Keysym::Control_R | Keysym::Alt_L | Keysym::Alt_R | Keysym::Super_L | Keysym::Super_R | Keysym::Meta_L | Keysym::Meta_R
+        );
+        if is_mod || name.is_empty() {
+            return String::new();
+        }
+        let m = &self.w.input.mods;
+        let mut parts = Vec::new();
+        if m.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if m.alt {
+            parts.push("Alt".to_string());
+        }
+        if m.shift {
+            parts.push("Shift".to_string());
+        }
+        if m.logo {
+            parts.push("Super".to_string());
+        }
+        parts.push(if name.chars().count() == 1 { name.to_uppercase() } else { name });
+        parts.join("+")
+    }
+
     fn key(&mut self, ev: &KeyEvent) {
         let key = match ev.keysym {
             Keysym::BackSpace => Key::Backspace,
@@ -2566,8 +2645,48 @@ impl<A: App> CompositorHandler for Runner<A> {
         self.w.frame_pending = false;
         self.draw_now();
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if !self.focus_surface(surface) {
+            return;
+        }
+        self.w.outputs.retain(|o| o != output);
+        self.w.outputs.push(output.clone());
+        if refresh_screen(&mut self.w, &self.output_state) {
+            self.request_redraw(qh);
+        }
+    }
+    fn surface_leave(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if !self.focus_surface(surface) {
+            return;
+        }
+        self.w.outputs.retain(|o| o != output);
+        if refresh_screen(&mut self.w, &self.output_state) {
+            self.request_redraw(qh);
+        }
+    }
+}
+
+/// The screen of the window (`Ui::screen`) from the last output it entered. Returns whether it changed.
+fn refresh_screen(w: &mut Win, outputs: &OutputState) -> bool {
+    let info = w.outputs.last().and_then(|o| outputs.info(o)).map(|i| {
+        let modes: Vec<(i32, i32, i32, bool)> = i.modes.iter().map(|m| (m.dimensions.0, m.dimensions.1, m.refresh_rate, m.current)).collect();
+        screen_info(i.id, i.name.clone(), i.logical_position.unwrap_or(i.location), i.logical_size, i.physical_size, i.scale_factor, &modes)
+    });
+    if w.mem.screen == info {
+        return false;
+    }
+    w.mem.screen = info;
+    true
+}
+
+/// Builds the `ScreenInfo` from what the compositor announced. `modes`: (width, height, mHz,
+/// current). The mode is the current one; without one marked, the first (the Glove announces
+/// several). Without the logical size (`xdg_output`), the one of the mode divided by the scale.
+fn screen_info(id: u32, name: Option<String>, position: (i32, i32), logical: Option<(i32, i32)>, physical_mm: (i32, i32), scale: i32, modes: &[(i32, i32, i32, bool)]) -> crate::ui::ScreenInfo {
+    let mode = modes.iter().find(|m| m.3).or(modes.first());
+    let scale = scale.max(1);
+    let size = logical.or(mode.map(|m| (m.0 / scale, m.1 / scale))).unwrap_or((0, 0));
+    crate::ui::ScreenInfo { id, name, position, size, physical_mm, scale, refresh_mhz: mode.map_or(0, |m| m.2.max(0)) }
 }
 
 impl<A: App> OutputHandler for Runner<A> {
@@ -2575,8 +2694,29 @@ impl<A: App> OutputHandler for Runner<A> {
         &mut self.output_state
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // The mode, the scale or the size of an output changed: the windows on it learn it.
+        if refresh_screen(&mut self.w, &self.output_state) && self.w.outputs.contains(&output) {
+            self.request_redraw(qh);
+        }
+        for o in &mut self.others {
+            if refresh_screen(o, &self.output_state) {
+                o.dirty = true;
+            }
+        }
+    }
+    fn output_destroyed(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.w.outputs.retain(|o| *o != output);
+        if refresh_screen(&mut self.w, &self.output_state) {
+            self.request_redraw(qh);
+        }
+        for o in &mut self.others {
+            o.outputs.retain(|x| *x != output);
+            if refresh_screen(o, &self.output_state) {
+                o.dirty = true;
+            }
+        }
+    }
 }
 
 impl<A: App> WindowHandler for Runner<A> {
@@ -2609,6 +2749,11 @@ impl<A: App> WindowHandler for Runner<A> {
             return;
         }
         self.w.input.maximized = cfg.is_maximized();
+        let fullscreen = cfg.is_fullscreen();
+        if fullscreen != self.w.input.fullscreen {
+            self.w.input.fullscreen = fullscreen;
+            self.w.dirty = true;
+        }
         if !self.w.fixed {
             let resizing = cfg.is_resizing();
             if resizing && !self.w.resizing {
@@ -2723,7 +2868,16 @@ impl<A: App> SeatHandler for Runner<A> {
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self
                 .seat_state
-                .get_keyboard_with_repeat(qh, &seat, None, self.loop_handle.clone(), Box::new(|st: &mut Self, _, ev| st.key(&ev)))
+                .get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    self.loop_handle.clone(),
+                    Box::new(|st: &mut Self, _, ev| {
+                        st.raw_key(&ev, crate::ui::RawKeyState::Repeated);
+                        st.key(&ev)
+                    }),
+                )
                 .ok();
         }
     }
@@ -2778,6 +2932,7 @@ impl<A: App> KeyboardHandler for Runner<A> {
             return self.list_popup_key(&ev);
         }
         self.focus_keyboard();
+        self.raw_key(&ev, crate::ui::RawKeyState::Pressed);
         self.key(&ev);
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
@@ -2785,9 +2940,18 @@ impl<A: App> KeyboardHandler for Runner<A> {
             return self.list_popup_key(&ev);
         }
         self.focus_keyboard();
+        self.raw_key(&ev, crate::ui::RawKeyState::Repeated);
         self.key(&ev);
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, ev: KeyEvent) {
+        if self.list_popup.is_some() {
+            return;
+        }
+        self.focus_keyboard();
+        self.raw_key(&ev, crate::ui::RawKeyState::Released);
+        self.w.dirty = true;
+        self.draw_now();
+    }
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.focus_keyboard();
         self.w.input.mods = crate::ui::Mods { ctrl: m.ctrl, alt: m.alt, shift: m.shift, logo: m.logo };
@@ -2830,7 +2994,7 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.last_serial = serial;
                     self.w.input.right_pressed = true;
                 }
-                PointerEventKind::Release { button: 0x111, .. } => {}
+                PointerEventKind::Release { button: 0x111, .. } => self.w.input.right_released = true,
                 // Botão do meio: à parte (links em aba nova, colar), não é um clique comum.
                 PointerEventKind::Press { button: 0x112, serial, .. } => {
                     self.last_serial = serial;
@@ -2853,9 +3017,15 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.w.input.down = false;
                     self.w.input.released = true;
                 }
-                PointerEventKind::Axis { vertical, horizontal, .. } => {
+                PointerEventKind::Axis { vertical, horizontal, source, .. } => {
                     self.w.input.scroll += vertical.absolute as f32;
                     self.w.input.scroll_x += horizontal.absolute as f32;
+                    if matches!(source, Some(wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous)) {
+                        self.w.input.scroll_touchpad = true;
+                    }
+                    if vertical.stop || horizontal.stop {
+                        self.w.input.scroll_stop = true;
+                    }
                 }
             }
         }
@@ -3039,6 +3209,23 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: App + 'static> Runner<A>);
 
 #[cfg(test)]
 mod tests {
+    /// The screen of the window: the Hz of the current mode, or of the first one when none is
+    /// current (the Glove announces several without marking one), and the logical size by the
+    /// scale without `xdg_output`.
+    #[test]
+    fn screen_by_the_current_mode() {
+        use super::screen_info;
+        let modes = [(1280, 800, 60000, false), (2560, 1600, 143912, true)];
+        let t = screen_info(15, Some("DP-1".into()), (0, 0), None, (600, 340), 2, &modes);
+        assert_eq!((t.refresh_mhz, t.size, t.scale, t.physical_mm), (143912, (1280, 800), 2, (600, 340)));
+        let glove = [(1280, 800, 60000, false), (1281, 800, 60000, false)];
+        let t = screen_info(15, Some("glove-0".into()), (0, 0), Some((1280, 800)), (0, 0), 1, &glove);
+        assert_eq!((t.refresh_mhz, t.size), (60000, (1280, 800)));
+        // No mode at all: unknown refresh (0), and the scale never below 1.
+        let t = screen_info(1, None, (0, 0), None, (0, 0), 0, &[]);
+        assert_eq!((t.refresh_mhz, t.size, t.scale), (0, (0, 0), 1));
+    }
+
     /// Janela com mínimo que muda (Preferências): acompanha o mínimo até o usuário
     /// aumentar; o que ele aumentou continua, e nunca fica abaixo do mínimo novo.
     #[test]

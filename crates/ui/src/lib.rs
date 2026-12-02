@@ -29,7 +29,10 @@ pub use glove_paint as paint;
 pub use glove_config as config;
 /// Traduções (a macro `tr!`), o idioma em uso e o separador decimal.
 pub use glove_config::{idioma, tr, tr_dyn, virgula};
-pub use platform::{app_icon, local_time, theme_from_config, use_own_frame, use_own_frame_main, App, WindowOptions};
+pub use ui::ScreenInfo;
+pub use platform::{app_icon, local_time, theme_from_config, use_own_frame, use_own_frame_main, App, WaylandWindow, WindowOptions};
+/// The `wayland-client` of the kit (the types of [`WaylandWindow`]), for the app to use the same version.
+pub use smithay_client_toolkit::reexports::client as wayland_client;
 #[cfg(not(feature = "gtk"))]
 pub use platform::run;
 /// Backend GTK 4 (feature `gtk`): as janelas do kit são janelas do GTK, com lugar para
