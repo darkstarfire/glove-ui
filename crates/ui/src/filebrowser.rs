@@ -63,6 +63,10 @@ pub struct FileBrowser {
     grip: Option<(f32, f32, f32, f32)>,
     /// In the Glove the sheet opens as a window of its own: the request it is waiting on.
     pub(crate) native_key: Option<u64>,
+    /// Save: the formats offered (name shown, extension without the dot) and the one chosen;
+    /// choosing one changes the extension of the name.
+    pub formats: Vec<(String, String)>,
+    pub format: usize,
 }
 
 /// Tamanho da folha dentro de uma janela `(w, h)`: o que o usuário pediu (ou o
@@ -179,7 +183,7 @@ impl FileBrowser {
 
     fn new(mode: Mode, dir: Option<PathBuf>, name: String, filter: &[&str]) -> Self {
         let dir = dir.filter(|d| d.is_dir()).unwrap_or_else(home);
-        Self { mode, columns: vec![dir], selected: None, name, filter: filter.iter().map(|s| s.to_lowercase()).collect(), scroll: vec![0.0], error: None, first: true, new_folder: None, new_folder_first: false, new_folder_fresh: false, listing: Default::default(), whole_window: false, grown_from: None, labels: None, sheet_size: None, grip: None, native_key: None }
+        Self { mode, columns: vec![dir], selected: None, name, filter: filter.iter().map(|s| s.to_lowercase()).collect(), scroll: vec![0.0], error: None, first: true, new_folder: None, new_folder_first: false, new_folder_fresh: false, listing: Default::default(), whole_window: false, grown_from: None, labels: None, sheet_size: None, grip: None, native_key: None, formats: Vec::new(), format: 0 }
     }
 
     /// The same request, for the window of its own (Open or Save in a new window, in the
@@ -188,8 +192,29 @@ impl FileBrowser {
         let mut f = FileBrowser::new(self.mode, self.columns.last().cloned(), self.name.clone(), &[]);
         f.filter = self.filter.clone();
         f.labels = self.labels.clone();
+        f.formats = self.formats.clone();
+        f.format = self.format;
         f.whole_window = true;
         f
+    }
+
+    /// Save with a format menu: `formats` as (name shown, extension). The one of the name's
+    /// extension starts chosen.
+    pub fn with_formats(mut self, formats: &[(&str, &str)]) -> Self {
+        self.formats = formats.iter().map(|(l, e)| (l.to_string(), e.to_lowercase())).collect();
+        let ext = std::path::Path::new(&self.name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        self.format = self.formats.iter().position(|(_, e)| *e == ext).unwrap_or(0);
+        self
+    }
+
+    /// The name with the chosen format's extension in place of its own.
+    fn set_format_ext(&mut self) {
+        let Some((_, ext)) = self.formats.get(self.format) else { return };
+        let stem = match self.name.rfind('.') {
+            Some(i) if i > 0 => self.name[..i].to_string(),
+            _ => self.name.clone(),
+        };
+        self.name = format!("{stem}.{ext}");
     }
 
     /// The title of that window.
@@ -427,6 +452,18 @@ impl Ui<'_> {
                 }
             }
             y += 34.0;
+            if !fb.formats.is_empty() {
+                self.fonts.draw(self.c, tr!("Formato:"), sx + 18.0, y + 15.0, 13.0, false, ink);
+                let labels: Vec<String> = fb.formats.iter().map(|(l, _)| l.clone()).collect();
+                let mut chosen = fb.format;
+                let mut changed = false;
+                self.area(Rect::new(sx + 112.0, y, (sw - 130.0).min(240.0), 22.0), |ui| changed = ui.popup(&mut chosen, &labels, (sw - 130.0).min(240.0)));
+                if changed {
+                    fb.format = chosen;
+                    fb.set_format_ext();
+                }
+                y += 32.0;
+            }
         } else {
             let title = match &fb.labels {
                 Some((t, _)) => t.as_str(),
