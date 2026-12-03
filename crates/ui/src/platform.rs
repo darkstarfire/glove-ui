@@ -259,6 +259,13 @@ struct Win {
     touched: (bool, bool),
     /// Algum quadro já foi para a tela (antes disso o tamanho muda sem animar).
     shown: bool,
+    /// The compositor asked for client-side decorations (the window draws its own frame):
+    /// the band inside the edges resizes it ([`resize_edge`]).
+    csd: bool,
+    /// The edge under the mouse, in the resize band (the cursor shows it).
+    edge_hover: Option<ResizeEdge>,
+    /// A press in the resize band started a resize: its release is not a click.
+    edge_press: bool,
     // Clique duplo/triplo
     last_click: (u32, (f32, f32), u8),
     app_id: String,
@@ -314,6 +321,66 @@ pub(crate) static OWN_FRAME_MAIN: std::sync::atomic::AtomicBool = std::sync::ato
 /// Chame antes de `run`: a janela principal desenha a própria moldura.
 pub fn use_own_frame_main() {
     OWN_FRAME_MAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
+
+/// The band inside the edges of a window that draws its own frame (client-side decorations)
+/// that resizes it, in points. Without it such a window had no way to be resized: the kit has
+/// only the grip in the corner (that an app can hide, as the Jangada does), and a compositor
+/// gives its resize border only to the windows it decorates (the Glove before 0.15.41, labwc).
+/// The GTK backend has the invisible margin of GTK around the window for it.
+const RESIZE_BAND: f32 = 5.0;
+/// Near a corner (this far along the edge, in points), the band resizes in both directions.
+const RESIZE_CORNER: f32 = 16.0;
+
+/// Does the window have the resize band? Only a window that draws its own frame, can change
+/// its size and is neither maximized nor in fullscreen.
+fn resize_band_on(fixed: bool, csd: bool, maximized: bool, fullscreen: bool) -> bool {
+    csd && !fixed && !maximized && !fullscreen
+}
+
+/// The edge of a window of `size` (points) under `pos` (window points) in a resize band of
+/// `band` points, or `None` away from the edges (and outside the window).
+fn resize_edge(pos: (f32, f32), size: (f32, f32), band: f32, corner: f32) -> Option<ResizeEdge> {
+    let ((x, y), (w, h)) = (pos, size);
+    if x < 0.0 || y < 0.0 || x >= w || y >= h {
+        return None;
+    }
+    let (left, right, top, bottom) = (x < band, x >= w - band, y < band, y >= h - band);
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    let (on_x, on_y) = (left || right, top || bottom);
+    let left = left || (on_y && x < corner);
+    let right = !left && (right || (on_y && x >= w - corner));
+    let top = top || (on_x && y < corner);
+    let bottom = !top && (bottom || (on_x && y >= h - corner));
+    Some(match (top, bottom, left, right) {
+        (true, _, true, _) => ResizeEdge::TopLeft,
+        (true, _, _, true) => ResizeEdge::TopRight,
+        (_, true, true, _) => ResizeEdge::BottomLeft,
+        (_, true, _, true) => ResizeEdge::BottomRight,
+        (true, ..) => ResizeEdge::Top,
+        (_, true, ..) => ResizeEdge::Bottom,
+        (_, _, true, _) => ResizeEdge::Left,
+        _ => ResizeEdge::Right,
+    })
+}
+
+/// The cursor of an edge of the resize band.
+fn edge_cursor(e: ResizeEdge) -> smithay_client_toolkit::seat::pointer::CursorIcon {
+    use smithay_client_toolkit::seat::pointer::CursorIcon;
+    match e {
+        ResizeEdge::Top => CursorIcon::NResize,
+        ResizeEdge::Bottom => CursorIcon::SResize,
+        ResizeEdge::Left => CursorIcon::WResize,
+        ResizeEdge::Right => CursorIcon::EResize,
+        ResizeEdge::TopLeft => CursorIcon::NwResize,
+        ResizeEdge::TopRight => CursorIcon::NeResize,
+        ResizeEdge::BottomLeft => CursorIcon::SwResize,
+        _ => CursorIcon::SeResize,
+    }
 }
 
 /// O que é preciso para abrir janelas novas depois da primeira.
@@ -429,6 +496,9 @@ impl Shells {
             drag_base: (0, 0),
             touched: (false, false),
             shown: false,
+            csd: false,
+            edge_hover: None,
+            edge_press: false,
             last_click: (0, (0.0, 0.0), 0),
             app_id: opts.app_id.clone(),
             alert_of: None,
@@ -469,7 +539,7 @@ struct Runner<A: App> {
     /// O ponteiro com os formatos de cursor (seta, mãozinha, barra de texto) e o que
     /// está valendo agora (`None` = mandar de novo, ex.: o mouse acabou de entrar).
     themed: Option<smithay_client_toolkit::seat::pointer::ThemedPointer>,
-    cursor_on: Option<crate::ui::Cursor>,
+    cursor_on: Option<smithay_client_toolkit::seat::pointer::CursorIcon>,
     conn: Connection,
     loop_handle: LoopHandle<'static, Runner<A>>,
     qh: QueueHandle<Runner<A>>,
@@ -1888,6 +1958,38 @@ impl<A: App> Runner<A> {
         }
     }
 
+    /// The edge of the resize band under `pos` (window points), if the window has the band.
+    fn edge_at(&self, pos: (f32, f32)) -> Option<ResizeEdge> {
+        let w = &self.w;
+        if !resize_band_on(w.fixed, w.csd, w.input.maximized, w.input.fullscreen) {
+            return None;
+        }
+        resize_edge(pos, (w.width as f32, w.height as f32), RESIZE_BAND, RESIZE_CORNER)
+    }
+
+    /// The cursor the window wants now: the one of the edge in the resize band, or the one the
+    /// frame asked for. Sent only when it changes.
+    fn apply_cursor(&mut self) {
+        use smithay_client_toolkit::seat::pointer::CursorIcon;
+        let icon = match self.w.edge_hover {
+            Some(e) => edge_cursor(e),
+            None => match self.w.mem.mouse_cursor {
+                crate::ui::Cursor::Arrow => CursorIcon::Default,
+                crate::ui::Cursor::Hand => CursorIcon::Pointer,
+                crate::ui::Cursor::Text => CursorIcon::Text,
+            },
+        };
+        if self.cursor_on == Some(icon) {
+            return;
+        }
+        if let Some(t) = &self.themed {
+            if t.set_cursor(&self.conn, icon).is_ok() {
+                self.cursor_on = Some(icon);
+                self.w.cursor_moved = true;
+            }
+        }
+    }
+
     /// Devolve verdadeiro se o tamanho mudou na hora (o quadro precisa ser refeito).
     fn after_frame(&mut self) -> bool {
         let mut resized = false;
@@ -1895,20 +1997,8 @@ impl<A: App> Runner<A> {
         self.sync_file_window();
         self.sync_layers();
         // O cursor que o quadro pediu (só manda quando muda, com o mouse sobre a janela).
-        let want = self.w.mem.mouse_cursor;
-        if self.w.input.inside && self.cursor_on != Some(want) {
-            if let Some(t) = &self.themed {
-                use smithay_client_toolkit::seat::pointer::CursorIcon;
-                let icon = match want {
-                    crate::ui::Cursor::Arrow => CursorIcon::Default,
-                    crate::ui::Cursor::Hand => CursorIcon::Pointer,
-                    crate::ui::Cursor::Text => CursorIcon::Text,
-                };
-                if t.set_cursor(&self.conn, icon).is_ok() {
-                    self.cursor_on = Some(want);
-                    self.w.cursor_moved = true;
-                }
-            }
+        if self.w.input.inside {
+            self.apply_cursor();
         }
         for fd in std::mem::take(&mut self.w.mem.watch_req) {
             // Segurança: o app garante que o descritor vive enquanto observado.
@@ -2749,6 +2839,7 @@ impl<A: App> WindowHandler for Runner<A> {
             return;
         }
         self.w.input.maximized = cfg.is_maximized();
+        self.w.csd = matches!(cfg.decoration_mode, smithay_client_toolkit::shell::xdg::window::DecorationMode::Client);
         let fullscreen = cfg.is_fullscreen();
         if fullscreen != self.w.input.fullscreen {
             self.w.input.fullscreen = fullscreen;
@@ -2982,12 +3073,26 @@ impl<A: App> PointerHandler for Runner<A> {
                 }
             }
             self.w.input.pos = (e.position.0 as f32, e.position.1 as f32);
+            // The resize band: the cursor shows the edge right away (a motion alone may not
+            // redraw the window).
+            if matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }) {
+                let edge = self.edge_at(self.w.input.pos);
+                if edge != self.w.edge_hover || matches!(e.kind, PointerEventKind::Enter { .. }) {
+                    self.w.edge_hover = edge;
+                    if matches!(e.kind, PointerEventKind::Enter { .. }) {
+                        self.cursor_on = None;
+                    }
+                    self.apply_cursor();
+                }
+            }
             match e.kind {
                 PointerEventKind::Enter { .. } => {
                     self.w.input.inside = true;
-                    self.cursor_on = None;
                 }
-                PointerEventKind::Leave { .. } => self.w.input.inside = false,
+                PointerEventKind::Leave { .. } => {
+                    self.w.input.inside = false;
+                    self.w.edge_hover = None;
+                }
                 PointerEventKind::Motion { .. } => self.w.input.moved = true,
                 // Botão direito: só para menus de contexto (não é um clique comum).
                 PointerEventKind::Press { button: 0x111, serial, .. } => {
@@ -3001,6 +3106,16 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.w.input.middle_pressed = true;
                 }
                 PointerEventKind::Release { button: 0x112, .. } => self.w.input.middle_released = true,
+                // The left button in the resize band: the compositor resizes the window, and
+                // the app does not see the press (nor its release).
+                PointerEventKind::Press { button: 0x110, serial, .. } if self.edge_at(self.w.input.pos).is_some() => {
+                    self.last_serial = serial;
+                    if let (Some(edge), Some(seat)) = (self.edge_at(self.w.input.pos), &self.seat) {
+                        self.w.window.resize(seat, serial, edge);
+                        self.w.edge_press = true;
+                    }
+                }
+                PointerEventKind::Release { button: 0x110, .. } if std::mem::take(&mut self.w.edge_press) => {}
                 PointerEventKind::Press { serial, time, .. } => {
                     self.last_serial = serial;
                     self.press_serial = serial;
@@ -3209,6 +3324,45 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: App + 'static> Runner<A>);
 
 #[cfg(test)]
 mod tests {
+    /// The resize band of a window that draws its own frame: each edge and corner, nothing in
+    /// the middle nor outside the window.
+    #[test]
+    fn resize_band_edges() {
+        use super::{resize_edge, ResizeEdge, RESIZE_BAND, RESIZE_CORNER};
+        let size = (1100.0, 780.0);
+        let e = |x, y| resize_edge((x, y), size, RESIZE_BAND, RESIZE_CORNER);
+        assert_eq!(e(550.0, 390.0), None);
+        assert_eq!(e(550.0, 1.0), Some(ResizeEdge::Top));
+        assert_eq!(e(550.0, 778.0), Some(ResizeEdge::Bottom));
+        assert_eq!(e(0.0, 390.0), Some(ResizeEdge::Left));
+        assert_eq!(e(1099.0, 390.0), Some(ResizeEdge::Right));
+        assert_eq!(e(2.0, 2.0), Some(ResizeEdge::TopLeft));
+        assert_eq!(e(1097.0, 2.0), Some(ResizeEdge::TopRight));
+        assert_eq!(e(2.0, 777.0), Some(ResizeEdge::BottomLeft));
+        assert_eq!(e(1097.0, 777.0), Some(ResizeEdge::BottomRight));
+        // Near a corner along an edge (inside the band only on one axis): both directions.
+        assert_eq!(e(1099.0, 770.0), Some(ResizeEdge::BottomRight));
+        assert_eq!(e(10.0, 1.0), Some(ResizeEdge::TopLeft));
+        // Just inside the band, and just past it.
+        assert_eq!(e(1100.0 - RESIZE_BAND, 390.0), Some(ResizeEdge::Right));
+        assert_eq!(e(1100.0 - RESIZE_BAND - 0.5, 390.0), None);
+        // Outside the window (the compositor's border, if it has one).
+        assert_eq!(e(-1.0, 390.0), None);
+        assert_eq!(e(1100.0, 390.0), None);
+    }
+
+    /// Only a resizable window that draws its own frame, neither maximized nor in fullscreen,
+    /// has the band (a window decorated by the compositor gets its border from it).
+    #[test]
+    fn resize_band_only_where_it_belongs() {
+        use super::resize_band_on;
+        assert!(resize_band_on(false, true, false, false));
+        assert!(!resize_band_on(true, true, false, false));
+        assert!(!resize_band_on(false, false, false, false));
+        assert!(!resize_band_on(false, true, true, false));
+        assert!(!resize_band_on(false, true, false, true));
+    }
+
     /// The screen of the window: the Hz of the current mode, or of the first one when none is
     /// current (the Glove announces several without marking one), and the logical size by the
     /// scale without `xdg_output`.
