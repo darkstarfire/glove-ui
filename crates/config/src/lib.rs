@@ -1942,11 +1942,65 @@ const FILE_APPS: &[(&str, &str, &str, &str)] = &[
     ("glove-music", "Música", "audio-x-generic", "audio/mpeg;audio/flac;audio/ogg;audio/x-wav;audio/wav;audio/x-vorbis+ogg;"),
 ];
 
+/// The types the user chose a default app for (the `[Default Applications]` of their
+/// `mimeapps.list`).
+fn user_default_types() -> Vec<String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    let mut out = Vec::new();
+    for list in [config.join("mimeapps.list"), home.join(".local/share/applications/mimeapps.list")] {
+        if let Ok(text) = std::fs::read_to_string(list) {
+            out.extend(default_types(&text));
+        }
+    }
+    out
+}
+
+/// The types of the `[Default Applications]` group of a `mimeapps.list`.
+fn default_types(text: &str) -> Vec<String> {
+    let mut in_defaults = false;
+    let mut out = Vec::new();
+    for l in text.lines().map(str::trim) {
+        if l.starts_with('[') {
+            in_defaults = l == "[Default Applications]";
+        } else if in_defaults {
+            if let Some((k, v)) = l.split_once('=') {
+                if !v.trim().is_empty() {
+                    out.push(k.trim().to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod default_types_tests {
+    #[test]
+    fn only_the_default_applications_count() {
+        let text = "[Added Associations]\ntext/markdown=typora.desktop;\n\n[Default Applications]\ntext/plain=org.gnome.TextEditor.desktop\napplication/pdf=okular.desktop\nimage/png=\n";
+        assert_eq!(super::default_types(text), ["text/plain", "application/pdf"]);
+    }
+}
+
 /// Registra os apps do Glove que abrem arquivos em `~/.local/share/applications`
 /// (`glove-*.desktop`, fora dos menus): assim aparecem em "Abrir com" e podem ser o
-/// app padrão de um tipo. `bin_dir` é a pasta dos programas. Na primeira vez, cada
-/// app vira o padrão dos tipos que ainda não têm um. Só grava o que mudou.
+/// app padrão de um tipo. `bin_dir` é a pasta dos programas. Each app becomes the default
+/// for the types it lists for the first time, unless the user chose an app for them. Só
+/// grava o que mudou. The Glove, the Files and the Glove Writer call it as they start (an
+/// update reaches "Open With" without a new session).
 pub fn register_file_apps(bin_dir: &std::path::Path) {
+    register_file_apps_in(bin_dir)
+}
+
+/// `register_file_apps` with the folder of the running program (for the apps).
+pub fn register_file_apps_here() {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        register_file_apps_in(&dir);
+    }
+}
+
+fn register_file_apps_in(bin_dir: &std::path::Path) {
     let Some(home) = std::env::var_os("HOME") else { return };
     let dir = std::path::PathBuf::from(home).join(".local/share/applications");
     if std::fs::create_dir_all(&dir).is_err() {
@@ -1979,8 +2033,11 @@ pub fn register_file_apps(bin_dir: &std::path::Path) {
         );
         let old = std::fs::read_to_string(&path).ok();
         if old.as_deref() != Some(text.as_str()) {
-            if old.is_none() {
-                fresh.push((*bin, *mimes));
+            // The types this entry did not list before (all of them the first time).
+            let before = old.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("MimeType="))).unwrap_or("");
+            let added: Vec<String> = mimes.split(';').filter(|m| !m.is_empty() && !before.split(';').any(|b| b == *m)).map(str::to_string).collect();
+            if !added.is_empty() {
+                fresh.push((*bin, added));
             }
             changed = std::fs::write(&path, text).is_ok() || changed;
         }
@@ -1990,12 +2047,12 @@ pub fn register_file_apps(bin_dir: &std::path::Path) {
     }
     std::thread::spawn(move || {
         let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
+        // A type the app has just learned opens in it, unless the user chose an app for it
+        // (the system's default, such as the LibreOffice for Word, is not a choice).
+        let chosen = user_default_types();
         for (bin, mimes) in fresh {
-            for m in mimes.split(';').filter(|m| !m.is_empty()) {
-                let def = std::process::Command::new("xdg-mime").args(["query", "default", m]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-                if def.is_empty() {
-                    let _ = std::process::Command::new("xdg-mime").args(["default", &format!("{bin}.desktop"), m]).status();
-                }
+            for m in mimes.iter().filter(|m| !chosen.contains(m)) {
+                let _ = std::process::Command::new("xdg-mime").args(["default", &format!("{bin}.desktop"), m]).status();
             }
         }
     });
