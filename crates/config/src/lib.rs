@@ -1217,7 +1217,7 @@ pub fn default_dock_apps() -> Vec<DockApp> {
         app("Terminal", "terminal", "glove-term", "glove.Terminal"),
         app(tr!("Navegador"), "globe", "glove-browser", "glove.Browser"),
         app(tr!("Correio"), "mail", "glove-mail", "glove.Mail"),
-        app(tr!("Editor de Texto"), "editor", "glove-edit", "glove.TextEditor"),
+        app("Glove Writer", "editor", "glove-edit", "glove.TextEditor"),
         app(tr!("Lembretes"), "notes", "glove-notes", "glove.Notes"),
         app(tr!("Contatos"), "contacts", "glove-contacts", "glove.Contacts"),
         app(tr!("Agenda"), "calendar", "glove-calendar", "glove.Calendar"),
@@ -1465,6 +1465,11 @@ impl Config {
             }
             if a.icon == "chaves" {
                 a.icon = "keychain".into();
+                changed = true;
+            }
+            // The Text Editor became the Glove Writer (0.15.59): the name it was given by default.
+            if a.app_id == "glove.TextEditor" && (a.name == "Editor de Texto" || a.name == "Text Editor") {
+                a.name = "Glove Writer".into();
                 changed = true;
             }
             // The program is the first word of the command (maybe with a folder in front).
@@ -1756,6 +1761,15 @@ mod tests {
     }
 
     #[test]
+    fn the_text_editor_in_the_dock_becomes_the_glove_writer() {
+        let mut c = Config::default();
+        c.dock_apps = vec![DockApp { name: "Editor de Texto".into(), icon: "editor".into(), command: "glove-edit".into(), app_id: "glove.TextEditor".into() }];
+        assert!(c.rename_old_names());
+        assert_eq!(c.dock_apps[0].name, "Glove Writer");
+        assert!(!c.rename_old_names());
+    }
+
+    #[test]
     fn old_names_in_stored_config() {
         let mut c = Config::default();
         c.dock_apps = vec![
@@ -1773,6 +1787,8 @@ mod tests {
         assert_eq!((c.dock_apps[1].command.as_str(), c.dock_apps[1].app_id.as_str()), ("/usr/bin/glove-browser https://exemplo.com", "glove.Browser"));
         assert_eq!(c.dock_apps[2].command, "glove-files");
         assert_eq!(c.dock_apps[3].command, "glove-edit glove-sair");
+        // A name the user gave stays; the default one becomes the Glove Writer.
+        assert_eq!(c.dock_apps[3].name, "Editor");
         assert_eq!(c.dock_apps[4].app_id, ALL_APPS_ID);
         assert_eq!((c.dock_apps[5].icon.as_str(), c.dock_apps[5].command.as_str(), c.dock_apps[5].app_id.as_str()), ("keychain", "glove-keychain", "glove.Keychain"));
         assert_eq!(c.prefs_favorites, ["network", "dock", "date-time"]);
@@ -1920,7 +1936,7 @@ const FILE_APPS: &[(&str, &str, &str, &str)] = &[
     // Pastas: o Arquivos (o "abrir pasta" dos apps de fora, como o Firefox).
     ("glove-files", "Arquivos", "system-file-manager", "inode/directory;"),
     ("glove-view", "Visualizador", "image-x-generic", "image/png;image/jpeg;image/pjpeg;image/webp;application/pdf;"),
-    ("glove-edit", "Editor de Texto", "accessories-text-editor", "text/plain;text/markdown;text/x-csrc;text/x-chdr;text/x-python;text/x-shellscript;application/x-shellscript;text/x-rust;application/json;application/toml;application/xml;text/xml;text/css;text/html;"),
+    ("glove-edit", "Glove Writer", "accessories-text-editor", "application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.wordprocessingml.template;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.text-template;application/rtf;text/rtf;text/plain;text/markdown;text/x-csrc;text/x-chdr;text/x-python;text/x-shellscript;application/x-shellscript;text/x-rust;application/json;application/toml;application/xml;text/xml;text/css;text/html;"),
     ("glove-video", "Vídeo", "video-x-generic", "video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;video/x-flv;video/3gpp;"),
     ("glove-fonts", "Livro de Fontes", "font-x-generic", "font/ttf;font/otf;font/collection;application/x-font-ttf;application/x-font-otf;"),
     ("glove-music", "Música", "audio-x-generic", "audio/mpeg;audio/flac;audio/ogg;audio/x-wav;audio/wav;audio/x-vorbis+ogg;"),
