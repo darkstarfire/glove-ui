@@ -273,6 +273,13 @@ struct Win {
     alert_of: Option<(u32, crate::ui::AlertReq)>,
     /// The tiles of the scrolling layers shown by the GPU (by tile).
     tiles: HashMap<u64, TileSurf>,
+    /// Tiles no longer shown: moved out of sight with the window's last commit (together
+    /// with the tiles that replace them) and destroyed at the start of the next frame.
+    /// Destroyed at once, a subsurface vanishes right away, before the window's commit
+    /// brings the new tiles: painting a tile by the GPU sends the destruction to the
+    /// compositor halfway through the frame, and a jump of the scroll bar or a zoom (every
+    /// tile replaced) showed holes and pieces in the wrong place for a moment.
+    retired: Vec<TileSurf>,
     /// Open or Save in a window of its own (opened by glove-ui): (owner, request, browser).
     file_of: Option<(u32, u64, crate::filebrowser::FileBrowser)>,
     /// The window painted by the GPU of the app (PLANO, Fase 27.6): each frame lists what
@@ -504,6 +511,7 @@ impl Shells {
             alert_of: None,
             file_of: None,
             tiles: HashMap::new(),
+            retired: Vec::new(),
             // GLOVE_NO_GPU_WINDOW=1: the window painted on the CPU (the tiles still by the GPU).
             gpu_main: gpu_main && !classic_redraw() && std::env::var_os("GLOVE_NO_GPU_WINDOW").is_none(),
             egl: None,
@@ -1107,9 +1115,16 @@ impl<A: App> Runner<A> {
         let mut stats = (0usize, 0usize, 0usize);
         let mut gpu_failed = false;
         let mut changed = false;
-        let before = w.tiles.len();
-        w.tiles.retain(|tid, _| places.iter().any(|p| p.tid == *tid));
-        changed |= w.tiles.len() != before;
+        // Tiles left out of this frame: out of sight with the window's commit, destroyed
+        // in the next frame (`retired`).
+        let gone: Vec<u64> = w.tiles.keys().filter(|tid| !places.iter().any(|p| p.tid == **tid)).copied().collect();
+        for tid in gone {
+            if let Some(t) = w.tiles.remove(&tid) {
+                t.sub.set_position(-100_000, -100_000);
+                w.retired.push(t);
+                changed = true;
+            }
+        }
         for p in &places {
             if !w.tiles.contains_key(&p.tid) {
                 let (sub, surface) = subc.create_subsurface(parent.clone(), qh);
@@ -1375,6 +1390,8 @@ impl<A: App> Runner<A> {
             return;
         }
         self.step_size_anim();
+        // The previous frame was committed and shown: its retired tiles can go.
+        self.w.retired.clear();
         let t0 = std::time::Instant::now();
         // Redesenho parcial: se só as animações pediram este quadro (nenhum
         // evento, nada do app), refaz só a área delas; o resto do canvas já
