@@ -911,6 +911,12 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// The wheel steps of one `wl_pointer` axis: `value120` (120 per step; a high-resolution
+/// wheel sends fractions) or, from an older compositor, `discrete`.
+fn wheel_steps(value120: i32, discrete: i32) -> f32 {
+    if value120 != 0 { value120 as f32 / 120.0 } else { discrete as f32 }
+}
+
 /// União dos retângulos lógicos em pixels físicos, com folga para a
 /// suavização das bordas.
 /// GLOVE_FULL_REDRAW=1: o jeito antigo (cada quadro pintado inteiro, sem anotar).
@@ -3137,6 +3143,9 @@ impl<A: App> PointerHandler for Runner<A> {
                     self.w.input.scroll_x += horizontal.absolute as f32;
                     if matches!(source, Some(wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous)) {
                         self.w.input.scroll_touchpad = true;
+                    } else {
+                        self.w.input.wheel_steps.0 += wheel_steps(vertical.value120, vertical.discrete);
+                        self.w.input.wheel_steps.1 += wheel_steps(horizontal.value120, horizontal.discrete);
                     }
                     if vertical.stop || horizontal.stop {
                         self.w.input.scroll_stop = true;
@@ -3324,6 +3333,18 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: App + 'static> Runner<A>);
 
 #[cfg(test)]
 mod tests {
+    /// The wheel steps: `value120` first (a high-resolution wheel sends fractions of a
+    /// step), `discrete` from an older compositor, nothing from a touchpad.
+    #[test]
+    fn wheel_steps_from_value120_or_discrete() {
+        use super::wheel_steps;
+        assert_eq!(wheel_steps(120, 1), 1.0);
+        assert_eq!(wheel_steps(-240, -2), -2.0);
+        assert_eq!(wheel_steps(30, 0), 0.25);
+        assert_eq!(wheel_steps(0, 1), 1.0);
+        assert_eq!(wheel_steps(0, 0), 0.0);
+    }
+
     /// The resize band of a window that draws its own frame: each edge and corner, nothing in
     /// the middle nor outside the window.
     #[test]

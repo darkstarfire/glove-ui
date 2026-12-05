@@ -362,6 +362,10 @@ pub struct Input {
     pub middle_released: bool,
     /// Rolagem para os lados neste quadro (positivo = para a direita).
     pub scroll_x: f32,
+    /// The wheel steps of this frame (vertical, horizontal; positive = down, right), from
+    /// `wl_pointer.axis_value120` (a fraction of a step on a high-resolution wheel) or
+    /// `axis_discrete`. Zero for a touchpad, and on GTK.
+    pub wheel_steps: (f32, f32),
     /// O teclado está num widget do sistema dentro da janela (backend GTK: a página de
     /// um navegador), não nos do kit.
     pub native_focus: bool,
@@ -385,6 +389,7 @@ impl Input {
         self.middle_pressed = false;
         self.middle_released = false;
         self.scroll_x = 0.0;
+        self.wheel_steps = (0.0, 0.0);
         self.released = false;
         self.scroll = 0.0;
         self.moved = false;
@@ -1463,6 +1468,15 @@ impl<'a> Ui<'a> {
     /// Rolagem para os lados sobre `r` neste quadro (positivo = para a direita).
     pub fn scroll_x_in(&self, r: Rect) -> f32 {
         if self.hovered(r) { self.input.scroll_x } else { 0.0 }
+    }
+
+    /// The wheel steps over `r` in this frame (horizontal, vertical; positive = right,
+    /// down), as the mouse wheel clicked them: `(0, 0)` for a touchpad, or with no step
+    /// information (an old compositor, the GTK backend). Whoever passes the scrolling on to
+    /// a web engine sends these instead of the pixels: the engine animates a step (smooth
+    /// scrolling), while the pixels of a wheel jump at once.
+    pub fn wheel_steps_in(&self, r: Rect) -> (f32, f32) {
+        if self.hovered(r) { (self.input.wheel_steps.1, self.input.wheel_steps.0) } else { (0.0, 0.0) }
     }
 
     /// Botão direito pressionado dentro de `r` neste quadro (menus de contexto).
@@ -4042,6 +4056,27 @@ fn menu_socket_beside(runtime: &std::path::Path, wayland: &std::ffi::OsStr) -> O
         return None;
     }
     Some(runtime.join(format!("glove-menus-{name}")))
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{Input, Rect};
+
+    /// The wheel steps reach whoever is under the pointer, once per frame.
+    #[test]
+    fn wheel_steps_over_a_rect() {
+        let mut input = Input { inside: true, pos: (50.0, 50.0), wheel_steps: (2.0, -0.5), scroll: 30.0, ..Default::default() };
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        if let (Some(fonts), Some(mut canvas)) = (glove_paint::Fonts::load_system(), glove_paint::draw::Canvas::new(100.0, 100.0, 1.0)) {
+            let theme = crate::platform::theme_from_config();
+            let mut mem = super::Memory::default();
+            let ui = super::Ui::new(&mut canvas, &theme, &fonts, &fonts, false, &input, &mut mem);
+            assert_eq!(ui.wheel_steps_in(r), (-0.5, 2.0));
+            assert_eq!(ui.wheel_steps_in(Rect::new(200.0, 0.0, 10.0, 10.0)), (0.0, 0.0));
+        }
+        input.end_frame();
+        assert_eq!(input.wheel_steps, (0.0, 0.0));
+    }
 }
 
 #[cfg(test)]
