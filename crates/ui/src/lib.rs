@@ -9,6 +9,7 @@
 pub mod clipfiles;
 pub mod filebrowser;
 pub mod image;
+pub mod links;
 pub mod menu;
 pub mod print;
 mod panels;

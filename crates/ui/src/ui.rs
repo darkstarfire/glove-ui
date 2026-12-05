@@ -3286,6 +3286,15 @@ impl<'a> Ui<'a> {
     // -----------------------------------------------------------------------
 
     pub fn list(&mut self, selected: &mut Option<usize>, rows: &[String], width: f32, height: f32) -> bool {
+        self.list_tagged(selected, rows, &[], width, height)
+    }
+
+    /// `list` with a tag before the text of some rows, in bold and in its colour (white on
+    /// the selected row): `tags[i]` goes with `rows[i]`. The texts start together, after
+    /// the widest tag.
+    pub fn list_tagged(&mut self, selected: &mut Option<usize>, rows: &[String], tags: &[Option<(String, Color)>], width: f32, height: f32) -> bool {
+        let tag_w = tags.iter().flatten().map(|(t, _)| self.fonts.measure(t, 12.0, true)).fold(0.0f32, f32::max);
+        let text_x = if tag_w > 0.0 { 8.0 + tag_w.ceil() + 8.0 } else { 8.0 };
         let id = self.next_id();
         let r = self.alloc(width, height);
         let row_h = 19.0;
@@ -3322,8 +3331,11 @@ impl<'a> Ui<'a> {
                 self.c.fill_rect(r.x + 1.0, top, r.w - 2.0, bot - top, &solid(rgba(237, 243, 254, 255)));
             }
             if y >= r.y && y + row_h <= r.y + r.h + 4.0 {
-                let t = self.fonts.ellipsize(&rows[i], 12.0, false, r.w - 16.0);
-                self.fonts.draw(self.c, &t, r.x + 8.0, y + 14.0, 12.0, false, if sel { Color::WHITE } else { ink() });
+                if let Some(Some((tag, color))) = tags.get(i) {
+                    self.fonts.draw(self.c, tag, r.x + 8.0, y + 14.0, 12.0, true, if sel { Color::WHITE } else { *color });
+                }
+                let t = self.fonts.ellipsize(&rows[i], 12.0, false, r.w - text_x - 8.0);
+                self.fonts.draw(self.c, &t, r.x + text_x, y + 14.0, 12.0, false, if sel { Color::WHITE } else { ink() });
             }
         }
         changed
