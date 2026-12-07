@@ -958,7 +958,10 @@ impl<A: App> State<A> {
             let Some(c) = eu.upgrade() else { return glib::ControlFlow::Break };
             let Ok(mut st) = c.st.try_borrow_mut() else { return glib::ControlFlow::Continue };
             let keep = st.app.fd_ready_on(fd);
-            st.redraw_all();
+            // As in the Wayland backend: the app says whether the event changed the screen.
+            if st.app.fd_redraw(fd) {
+                st.redraw_all();
+            }
             drop(st);
             esvaziar(&c);
             if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
