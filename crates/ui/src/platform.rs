@@ -273,8 +273,10 @@ struct Win {
     alert_of: Option<(u32, crate::ui::AlertReq)>,
     /// The tiles of the scrolling layers shown by the GPU (by tile).
     tiles: HashMap<u64, TileSurf>,
-    /// Tiles no longer shown: moved out of sight with the window's last commit (together
-    /// with the tiles that replace them) and destroyed at the start of the next frame.
+    /// Tiles no longer shown: emptied with the window's last commit (together with the tiles
+    /// that replace them) and destroyed at the start of the next frame. Emptied, not moved
+    /// away: a subsurface far outside makes the compositor see a window as wide as the
+    /// distance (0.15.63 moved them to -100000, and its shadow and frame broke).
     /// Destroyed at once, a subsurface vanishes right away, before the window's commit
     /// brings the new tiles: painting a tile by the GPU sends the destruction to the
     /// compositor halfway through the frame, and a jump of the scroll bar or a zoom (every
@@ -1115,12 +1117,13 @@ impl<A: App> Runner<A> {
         let mut stats = (0usize, 0usize, 0usize);
         let mut gpu_failed = false;
         let mut changed = false;
-        // Tiles left out of this frame: out of sight with the window's commit, destroyed
-        // in the next frame (`retired`).
+        // Tiles left out of this frame: emptied with the window's commit (a synchronized
+        // subsurface keeps its new state until then), destroyed in the next frame (`retired`).
         let gone: Vec<u64> = w.tiles.keys().filter(|tid| !places.iter().any(|p| p.tid == **tid)).copied().collect();
         for tid in gone {
             if let Some(t) = w.tiles.remove(&tid) {
-                t.sub.set_position(-100_000, -100_000);
+                t.surface.attach(None, 0, 0);
+                t.surface.commit();
                 w.retired.push(t);
                 changed = true;
             }
