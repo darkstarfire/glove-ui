@@ -1146,7 +1146,17 @@ impl<A: App> Runner<A> {
             let mut commit = repaint;
             // Where it goes and what part shows first: painting by the GPU commits the surface.
             let place = (p.x.round() as i32, p.y.round() as i32, p.w.round() as i32, p.src_y, p.h_px);
-            if t.place != Some(place) || repaint {
+            if let Some((src, dst_h)) = p.stretch {
+                // Stretched (a zoom going on): a part of the tile, scaled by the compositor.
+                let k = if fractional { 1.0 } else { int_scale as f64 };
+                t.sub.set_position(place.0, place.1);
+                t.surface.set_buffer_scale(if fractional { 1 } else { int_scale });
+                t.viewport.set_source(src[0] as f64 / k, src[1] as f64 / k, src[2] as f64 / k, src[3] as f64 / k);
+                t.viewport.set_destination(place.2.max(1), (dst_h.round() as i32).max(1));
+                // The next frame painted as usual places it again.
+                t.place = None;
+                commit = true;
+            } else if t.place != Some(place) || repaint {
                 t.sub.set_position(place.0, place.1);
                 if fractional {
                     // From the edges in pixels: each tile ends exactly where the next one

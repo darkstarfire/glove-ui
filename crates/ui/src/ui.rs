@@ -118,6 +118,9 @@ pub(crate) struct LayerPlace {
     pub w: f32,
     pub src_y: i32,
     pub h_px: i32,
+    /// Shown stretched (`scroll_layer_stretched`): the part of the tile that shows (x, y, w,
+    /// h in its pixels) and the height it takes in the window (logical).
+    pub stretch: Option<([f32; 4], f32)>,
 }
 
 /// Linha de uma tabela. `children`: `None` = folha, `Some(aberta)` = tem filhos
@@ -666,6 +669,9 @@ pub struct Memory {
     /// Where each visible tile goes in this frame (for the platform).
     pub(crate) layer_out: Vec<LayerPlace>,
     layer_gen: u64,
+    /// The last time each scrolling layer was painted: the offset, the area and the tile
+    /// height in pixels (what `scroll_layer_stretched` shows stretched).
+    layer_last: HashMap<Id, (f32, Rect, i32)>,
 }
 
 impl Memory {
@@ -1611,13 +1617,92 @@ impl<'a> Ui<'a> {
             if b > a {
                 let dst_y = (y0 + (a - off_px)) as f32 / scale;
                 if gpu {
-                    self.mem.layer_out.push(LayerPlace { tid, version: tile.version, x: x0 as f32 / scale, y: dst_y, w: r.w, src_y: a - tile_top_px, h_px: b - a });
+                    self.mem.layer_out.push(LayerPlace { tid, version: tile.version, x: x0 as f32 / scale, y: dst_y, w: r.w, src_y: a - tile_top_px, h_px: b - a, stretch: None });
                 } else {
                     self.c.draw_layer_window(&tile.canvas, a - tile_top_px, b - a, x0 as f32 / scale, dst_y, tile.key);
                 }
             }
             self.mem.layers.insert(tid, tile);
         }
+        self.mem.layer_last.insert(id, (offset, r, TILE_PX));
+    }
+
+    /// The tiles of the scrolling layer `key` as they were last painted, stretched by `k` and
+    /// moved by `shift` (logical): what was at `p` (relative to `r`) shows at `r + shift + k·p`.
+    /// Nothing is painted: the GPU of the compositor scales the tiles, so a zoom follows the
+    /// mouse wheel at once, and the app paints them sharp at the new size when the wheel
+    /// stops. Where no painted tile reaches shows `bg`. False when it cannot be done (no
+    /// GPU layers, the layer never painted, the area changed size): paint it as usual.
+    pub fn scroll_layer_stretched(&mut self, key: u64, r: Rect, k: f32, shift: (f32, f32), bg: Color) -> bool {
+        let id = key ^ 0x5c70_11a7;
+        if !self.mem.gpu_layers || !(k.is_finite() && k > 0.0) {
+            return false;
+        }
+        let Some(&(offset, r0, tile_px)) = self.mem.layer_last.get(&id) else { return false };
+        if r0 != r {
+            return false;
+        }
+        let scale = self.c.scale;
+        let tile_h = tile_px as f32 / scale;
+        // Edges on whole logical pixels, each tile ending where the next starts.
+        let edge_y = |c: f32| (r.y + shift.1 + k * (c - offset)).round();
+        let (x0, x1) = ((r.x + shift.0).round(), (r.x + shift.0 + k * r.w).round());
+        let (vx0, vx1) = (x0.max(r.x.round()), x1.min((r.x + r.w).round()));
+        if vx1 <= vx0 || x1 <= x0 {
+            self.c.fill_rect(r.x, r.y, r.w, r.h, &solid(bg));
+            return true;
+        }
+        // The rows the tiles cover (top, bottom): the hole for them, and the background only
+        // around it (the window repaints only what changed, not the whole area every step).
+        let mut rows: Vec<(f32, f32)> = Vec::new();
+        let first = ((offset - shift.1 / k) / tile_h).floor().max(0.0) as i64;
+        let last = ((offset + (r.h - shift.1) / k) / tile_h).floor() as i64;
+        for t in first..=last {
+            let tid = id ^ (t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let Some(tile) = self.mem.layers.get(&tid) else { continue };
+            self.mem.layers_used.push(tid);
+            let top = t as f32 * tile_h;
+            let (y0, y1) = (edge_y(top), edge_y(top + tile.canvas.h));
+            let (vy0, vy1) = (y0.max(r.y.round()), y1.min((r.y + r.h).round()));
+            if vy1 <= vy0 || y1 <= y0 {
+                continue;
+            }
+            let (pw, ph) = (tile.canvas.px_width() as f32, tile.canvas.px_height() as f32);
+            let sx = ((vx0 - x0) / (x1 - x0) * pw).clamp(0.0, pw - 1.0);
+            let sy = ((vy0 - y0) / (y1 - y0) * ph).clamp(0.0, ph - 1.0);
+            let sw = ((vx1 - vx0) / (x1 - x0) * pw).min(pw - sx).max(1.0);
+            let sh = ((vy1 - vy0) / (y1 - y0) * ph).min(ph - sy).max(1.0);
+            // Tiles next to each other make one row: one hole, the same while the zoom goes on.
+            match rows.last_mut() {
+                Some(last) if (last.1 - vy0).abs() < 0.01 => last.1 = vy1,
+                _ => rows.push((vy0, vy1)),
+            }
+            self.mem.layer_out.push(LayerPlace { tid, version: tile.version, x: vx0, y: vy0, w: vx1 - vx0, src_y: sy as i32, h_px: sh as i32, stretch: Some(([sx, sy, sw, sh], vy1 - vy0)) });
+        }
+        let bgp = solid(bg);
+        let c = &mut *self.c;
+        let mut fill = |x: f32, y: f32, w: f32, h: f32| {
+            if w > 0.0 && h > 0.0 {
+                c.fill_rect(x, y, w, h, &bgp);
+            }
+        };
+        let mut y = r.y;
+        for &(a, b) in &rows {
+            fill(r.x, y, r.w, a - y);
+            fill(r.x, a, vx0 - r.x, b - a);
+            fill(vx1, a, r.x + r.w - vx1, b - a);
+            y = y.max(b);
+        }
+        fill(r.x, y, r.w, r.y + r.h - y);
+        for (a, b) in rows {
+            // Covering the whole area: the very hole of `scroll_layer` (nothing to repaint).
+            if vx0 <= r.x.round() && vx1 >= (r.x + r.w).round() && a <= r.y.round() && b >= (r.y + r.h).round() {
+                self.c.clear_rect(r.x, r.y, r.w, r.h);
+            } else {
+                self.c.clear_rect(vx0, a, vx1 - vx0, b - a);
+            }
+        }
+        true
     }
 
     // -----------------------------------------------------------------------
