@@ -675,6 +675,11 @@ pub struct Memory {
     /// How tall the content of each tab of a `tab_box` came out last time, so the box
     /// grows to hold it.
     tab_content: HashMap<(Id, usize), f32>,
+    /// The colour of the text of the next line field, when not the usual ink (the glass
+    /// fields of the login screen are white on the wallpaper).
+    field_ink: Option<Color>,
+    /// The next `popup` is drawn as a glass pill (`glass_popup`).
+    glass_popup: bool,
 }
 
 impl Memory {
@@ -2015,6 +2020,14 @@ impl<'a> Ui<'a> {
     // Pop-up (lista suspensa)
     // -----------------------------------------------------------------------
 
+    /// A `popup` drawn as a glass pill with white text (the login screen of the Modern look).
+    pub fn glass_popup(&mut self, value: &mut usize, options: &[String], width: f32) -> bool {
+        self.mem.glass_popup = true;
+        let changed = self.popup(value, options, width);
+        self.mem.glass_popup = false;
+        changed
+    }
+
     pub fn popup(&mut self, value: &mut usize, options: &[String], width: f32) -> bool {
         let id = self.next_id();
         let r = self.alloc(width, CONTROL_H);
@@ -2040,6 +2053,27 @@ impl<'a> Ui<'a> {
 
         let cap = 20.0;
         let ax = r.x + r.w - cap / 2.0;
+        if std::mem::take(&mut self.mem.glass_popup) {
+            // Glass pill: the name in the middle, white chevrons at the right end.
+            self.glass_pill(r, open);
+            let cx = r.x + r.w - r.h / 2.0 - 2.0;
+            let chevron = |c: &mut Canvas, y: f32, d: f32| {
+                let mut pb = glove_paint::tiny_skia::PathBuilder::new();
+                pb.move_to(cx - 3.0, y);
+                pb.line_to(cx, y + 3.0 * d);
+                pb.line_to(cx + 3.0, y);
+                c.stroke(pb.finish(), &solid(rgba(255, 255, 255, 220)), 1.4);
+            };
+            chevron(self.c, r.y + r.h / 2.0 - 1.5, -1.0);
+            chevron(self.c, r.y + r.h / 2.0 + 1.5, 1.0);
+            let label = options.get(*value).map(|s| s.as_str()).unwrap_or("");
+            let t = self.fonts.ellipsize(label, TEXT, false, r.w - r.h - 16.0);
+            let tw = self.fonts.measure(&t, TEXT, false);
+            let remap = std::mem::replace(&mut self.c.dark_remap, false);
+            self.fonts.draw(self.c, &t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 + TEXT * 0.36, TEXT, false, Color::WHITE);
+            self.c.dark_remap = remap;
+            return changed;
+        }
         if self.theme.modern {
             // Moderno: o corpo liso e, no lugar da ponta de gel, um quadradinho liso na
             // cor de destaque com as duas setas em traço branco.
@@ -2386,10 +2420,11 @@ impl<'a> Ui<'a> {
             let xb = width(&buf.text()[..sb]);
             sc.fill_rect(x0 + xa, (tr.h - px * 1.35) / 2.0, xb - xa, px * 1.35, &solid(with_alpha(self.theme.highlight, 0.45)));
         }
-        fonts.draw(&mut sc, buf.text(), x0, base, px, false, ink());
+        let color = self.mem.field_ink.unwrap_or_else(ink);
+        fonts.draw(&mut sc, buf.text(), x0, base, px, false, color);
         if focused && sa == sb {
             let cx = (x0 + width(&buf.text()[..buf.cursor])).round();
-            sc.fill_rect(cx, (tr.h - px * 1.3) / 2.0, 1.0, px * 1.3, &solid(ink()));
+            sc.fill_rect(cx, (tr.h - px * 1.3) / 2.0, 1.0, px * 1.3, &solid(color));
         }
         self.c.end_sub(&mut sc, tr.x, tr.y);
         self.mem.scratch.insert(id, sc);
@@ -2549,6 +2584,77 @@ impl<'a> Ui<'a> {
         if focused {
             let cx = r.x + 5.5 + (cur.saturating_sub(first)) as f32 * step;
             self.c.fill_rect(cx, r.y + 4.0, 1.0, r.h - 8.0, &solid(ink()));
+        }
+        self.c.dark_remap = remap;
+        enter
+    }
+
+    /// The pill of a glass field (login and lock screens of the Modern look): see-through
+    /// white over the wallpaper, a brighter rim when it has the cursor.
+    fn glass_pill(&mut self, r: Rect, focused: bool) {
+        let rad = r.h / 2.0;
+        self.c.fill(rrect(r.x, r.y, r.w, r.h, rad), &solid(rgba(255, 255, 255, if focused { 72 } else { 64 })));
+        self.c.stroke(rrect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, rad - 0.5), &solid(rgba(255, 255, 255, if focused { 110 } else { 70 })), 1.0);
+    }
+
+    /// A text field as a glass pill with white text (the login screen of the Modern look,
+    /// as the lock screen). `placeholder` shows in the middle while it is empty. Returns
+    /// (changed, Enter).
+    pub fn glass_text_field_in(&mut self, r: Rect, value: &mut String, placeholder: &str, autofocus: bool) -> (bool, bool) {
+        let id = self.next_id();
+        let px = (r.h * 0.5).min(14.0);
+        // The text starts after the round end of the pill.
+        let inner = Rect::new(r.x + r.h / 2.0 - 4.0, r.y, r.w - r.h + 8.0, r.h);
+        let empty = value.is_empty();
+        self.glass_pill(r, false);
+        self.mem.field_ink = Some(Color::WHITE);
+        let remap = std::mem::replace(&mut self.c.dark_remap, false);
+        let res = self.campo_de_texto(id, inner, value, autofocus, px, |ui, focused| {
+            if focused {
+                ui.glass_pill(r, true);
+            }
+        });
+        if empty && value.is_empty() {
+            let tw = self.fonts.measure(placeholder, px, false);
+            self.fonts.draw(self.c, placeholder, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 + px * 0.36, px, false, rgba(255, 255, 255, 150));
+        }
+        self.c.dark_remap = remap;
+        self.mem.field_ink = None;
+        res
+    }
+
+    /// A password field as a glass pill: white dots in the middle, as on the lock screen
+    /// of the Modern look. Returns true on Enter.
+    pub fn glass_password_field_in(&mut self, r: Rect, value: &mut String, placeholder: &str, autofocus: bool) -> bool {
+        let id = self.next_id();
+        if autofocus {
+            self.mem.focus = Some(id);
+        }
+        let (_, enter) = self.edit_line(id, r, value);
+        let focused = self.mem.focus == Some(id);
+        self.glass_pill(r, focused);
+        let remap = std::mem::replace(&mut self.c.dark_remap, false);
+        let cx = r.x + r.w / 2.0;
+        let caret = |ui: &mut Self, x: f32| ui.c.fill_rect(x.round(), r.y + 8.0, 1.0, r.h - 16.0, &solid(rgba(255, 255, 255, 230)));
+        let n = value.chars().count();
+        if n == 0 {
+            let px = 13.0;
+            let tw = self.fonts.measure(placeholder, px, false);
+            self.fonts.draw(self.c, placeholder, cx - tw / 2.0, r.y + r.h / 2.0 + px * 0.36, px, false, rgba(255, 255, 255, 150));
+            if focused {
+                caret(self, cx - tw / 2.0 - 4.0);
+            }
+        } else {
+            let step = 9.0;
+            let shown = n.min(((r.w - r.h) / step) as usize).max(1);
+            let mut dx = cx - shown as f32 * step / 2.0;
+            for _ in 0..shown {
+                self.c.fill(circle(dx + 4.0, r.y + r.h / 2.0, 3.4), &solid(rgba(255, 255, 255, 240)));
+                dx += step;
+            }
+            if focused {
+                caret(self, dx + 2.0);
+            }
         }
         self.c.dark_remap = remap;
         enter
