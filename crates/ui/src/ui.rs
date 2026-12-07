@@ -672,6 +672,9 @@ pub struct Memory {
     /// The last time each scrolling layer was painted: the offset, the area and the tile
     /// height in pixels (what `scroll_layer_stretched` shows stretched).
     layer_last: HashMap<Id, (f32, Rect, i32)>,
+    /// How tall the content of each tab of a `tab_box` came out last time, so the box
+    /// grows to hold it.
+    tab_content: HashMap<(Id, usize), f32>,
 }
 
 impl Memory {
@@ -2750,6 +2753,11 @@ impl<'a> Ui<'a> {
     /// Caixa em relevo com abas (segmentado de texto) centradas na borda de cima.
     /// Devolve verdadeiro quando a aba muda.
     pub fn tab_box(&mut self, value: &mut usize, labels: &[&str], height: f32, f: impl FnOnce(&mut Self)) -> bool {
+        let id = self.next_id();
+        let shown = *value;
+        // `height` is the least: the box grows when the content needs more room.
+        let fit = |h: f32| SEGMENT_H + 28.0 + h;
+        let height = self.mem.tab_content.get(&(id, shown)).map_or(height, |&h| height.max(fit(h)));
         let w = self.available_width();
         let (x0, y0) = self.cursor();
         let r = self.alloc(w, height);
@@ -2766,7 +2774,11 @@ impl<'a> Ui<'a> {
                 }
             }
         });
-        self.area(Rect::new(b.x + 18.0, b.y + SEGMENT_H / 2.0 + 14.0, b.w - 36.0, b.h - SEGMENT_H / 2.0 - 24.0), f);
+        let (_, used) = self.area_size(Rect::new(b.x + 18.0, b.y + SEGMENT_H / 2.0 + 14.0, b.w - 36.0, b.h - SEGMENT_H / 2.0 - 24.0), f);
+        if self.mem.tab_content.insert((id, shown), used) != Some(used) && fit(used) > height + 0.5 {
+            // It did not fit: one more frame with the box tall enough.
+            self.wake_after(std::time::Duration::ZERO);
+        }
         changed
     }
 
