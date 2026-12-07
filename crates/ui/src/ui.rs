@@ -2660,6 +2660,20 @@ impl<'a> Ui<'a> {
         self.segments(r, &labels, &widths, selected, enabled)
     }
 
+    /// A text button in the same look as the toolbar segments, at `r` (one segment per
+    /// label, as wide as its text). `r.w` is ignored: the width comes from the labels.
+    pub fn segmented_text_in(&mut self, r: Rect, labels: &[&str], enabled: &[bool]) -> Option<usize> {
+        let widths: Vec<f32> = labels.iter().map(|l| (self.fonts.measure(l, 12.0, false) + 24.0).round()).collect();
+        let total: f32 = widths.iter().sum();
+        let segs: Vec<SegLabel> = labels.iter().map(|l| SegLabel::Text(l)).collect();
+        self.segments(Rect::new(r.x, r.y, total, r.h), &segs, &widths, None, enabled)
+    }
+
+    /// How wide `segmented_text_in` comes out for these labels.
+    pub fn segmented_text_width(&self, labels: &[&str]) -> f32 {
+        labels.iter().map(|l| (self.fonts.measure(l, 12.0, false) + 24.0).round()).sum()
+    }
+
     /// Segmentado com textos (abas do 10.3/10.4), centrado na largura disponível.
     pub fn segmented_text(&mut self, labels: &[&str], selected: Option<usize>) -> Option<usize> {
         let avail = self.available_width();
