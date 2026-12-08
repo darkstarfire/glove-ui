@@ -155,17 +155,7 @@ fn find_with(theme: &str, name: &str, px: u32, full: bool) -> Option<PathBuf> {
                 for ext in ["svg", "png"] {
                     let f = root.join(&d.path).join(format!("{name}.{ext}"));
                     if f.is_file() {
-                        let eff = d.size * d.scale;
-                        let dist = if d.scalable {
-                            if full { 0 } else { 1 }
-                        } else if full && d.size < 32 {
-                            // Fixos pequenos: só se não houver o vetorial.
-                            1000 + eff.abs_diff(px)
-                        } else if eff >= px {
-                            eff - px
-                        } else {
-                            (px - eff) * 2 + 8
-                        };
+                        let dist = size_distance(d, px, full);
                         if best.as_ref().is_none_or(|(b, _)| dist < *b) {
                             best = Some((dist, f));
                         }
@@ -193,6 +183,34 @@ thread_local! {
 /// Bytes das imagens de tema guardadas (para medir a memória).
 pub fn raster_bytes() -> (usize, usize) {
     RASTER.with(|m| (m.borrow().len(), m.borrow().iter().filter_map(|(_, p)| p.as_ref()).map(|p| p.data().len()).sum()))
+}
+
+/// How far the pictures of the folder `d` are from an icon of `px` pixels (0 = the size
+/// itself; `find_with` takes the nearest). Bigger ones come first (reduced, they stay sharp);
+/// with `full`, the vector drawing first.
+///
+/// A folder for a scale above 1 (`22x22@2`) holds the drawing of a smaller icon (22) in
+/// more pixels (44), with the details of the small one (an icon theme leaves out text and
+/// fine lines below some size). Taken for a 44-pixel icon, it came out as at 22 (in the
+/// Dock between 33 and 44 pixels, the keys of Characters without the letters and the
+/// Calculator without the number): now only when no other folder has the icon.
+fn size_distance(d: &Dir, px: u32, full: bool) -> u32 {
+    let eff = d.size * d.scale;
+    let dist = if d.scalable {
+        if full { 0 } else { 1 }
+    } else if full && d.size < 32 {
+        // Fixos pequenos: só se não houver o vetorial.
+        1000 + eff.abs_diff(px)
+    } else if eff >= px {
+        eff - px
+    } else {
+        (px - eff) * 2 + 8
+    };
+    if d.scale > 1 && !d.scalable {
+        dist + 10_000
+    } else {
+        dist
+    }
 }
 
 fn rasterize(path: &Path, px: u32) -> Option<Pixmap> {
@@ -337,6 +355,29 @@ fn image_with(theme: &str, name: &str, px: u32, full: bool, tint: Option<tiny_sk
 
 #[cfg(test)]
 mod tests {
+    use super::{size_distance, Dir};
+
+    /// The folder `find_with` takes among `dirs` for an icon of `px` pixels.
+    fn nearest(dirs: &[Dir], px: u32, full: bool) -> String {
+        dirs.iter().min_by_key(|d| size_distance(d, px, full)).map(|d| d.path.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn as_pastas_arroba2_nao_servem_para_icones_maiores() {
+        let dir = |size: u32, scale: u32| Dir { path: if scale > 1 { format!("{size}x{size}@{scale}") } else { format!("{size}x{size}") }, size, scale, scalable: false };
+        let dirs: Vec<Dir> = [16, 22, 24, 32, 48, 64, 96, 128].iter().flat_map(|&s| [dir(s, 1), dir(s, 2)]).collect();
+        // 33 to 44 pixels: the 48 reduced, not the 22 drawn in 44.
+        for px in [36, 40, 44] {
+            assert_eq!(nearest(&dirs, px, false), "48x48", "{px}");
+        }
+        assert_eq!(nearest(&dirs, 46, false), "48x48");
+        assert_eq!(nearest(&dirs, 32, false), "32x32");
+        assert_eq!(nearest(&dirs, 64, false), "64x64");
+        assert_eq!(nearest(&dirs, 20, false), "22x22");
+        // A theme with only the @2 folder: it still serves.
+        assert_eq!(nearest(&[dir(22, 2)], 44, false), "22x22@2");
+    }
+
     /// An XPM like the ones programs ship: comments, a color by name, "None", short and
     /// long hex colors, two characters per pixel.
     #[test]
