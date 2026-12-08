@@ -502,6 +502,10 @@ pub enum Cursor {
     Hand,
     /// Barra de texto: campos e textos que se escolhem.
     Text,
+    /// Drags a divider sideways (a list beside a view).
+    ColResize,
+    /// Drags a divider up and down (a list over a view).
+    RowResize,
 }
 
 /// The screen the window is on, as the compositor announces it (`wl_output`): for the app to

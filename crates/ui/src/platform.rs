@@ -2013,6 +2013,8 @@ impl<A: App> Runner<A> {
                 crate::ui::Cursor::Arrow => CursorIcon::Default,
                 crate::ui::Cursor::Hand => CursorIcon::Pointer,
                 crate::ui::Cursor::Text => CursorIcon::Text,
+                crate::ui::Cursor::ColResize => CursorIcon::ColResize,
+                crate::ui::Cursor::RowResize => CursorIcon::RowResize,
             },
         };
         if self.cursor_on == Some(icon) {

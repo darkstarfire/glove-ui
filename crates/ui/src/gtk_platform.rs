@@ -1111,6 +1111,8 @@ impl<A: App> State<A> {
                 crate::ui::Cursor::Arrow => "default",
                 crate::ui::Cursor::Hand => "pointer",
                 crate::ui::Cursor::Text => "text",
+                crate::ui::Cursor::ColResize => "col-resize",
+                crate::ui::Cursor::RowResize => "row-resize",
             }));
             w.cursor_on = Some(want);
         }
