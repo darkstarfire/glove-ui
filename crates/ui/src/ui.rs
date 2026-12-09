@@ -4175,11 +4175,16 @@ impl<'a> Ui<'a> {
                 let (bw, bh) = (tw + 14.0, 20.0);
                 let x = r.x.clamp(4.0, (self.c.w - bw - 4.0).max(4.0));
                 let y = if r.y + r.h + 4.0 + bh <= self.c.h - 2.0 { r.y + r.h + 4.0 } else { (r.y - bh - 4.0).max(2.0) };
+                // Its own colors in each theme: the dark mode's swap lightened the text but
+                // not the pale yellow, and the name came out white on yellow.
+                let (fundo, borda, tinta) = if self.theme.dark { (rgba(58, 58, 62, 250), rgba(255, 255, 255, 60), rgba(236, 236, 238, 255)) } else { (rgba(255, 255, 220, 250), rgba(0, 0, 0, 90), rgba(20, 20, 20, 255)) };
+                let remap = std::mem::replace(&mut self.c.dark_remap, false);
                 self.c.fill(rrect(x + 1.0, y + 2.0, bw, bh, 4.0), &solid(rgba(0, 0, 0, 40)));
-                self.c.fill(rrect(x, y, bw, bh, 4.0), &solid(rgba(255, 255, 220, 250)));
-                self.c.stroke(rrect(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, 4.0), &solid(rgba(0, 0, 0, 90)), 1.0);
+                self.c.fill(rrect(x, y, bw, bh, 4.0), &solid(fundo));
+                self.c.stroke(rrect(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, 4.0), &solid(borda), 1.0);
                 let t = self.fonts.ellipsize(&text, px, false, self.c.w - 16.0);
-                self.fonts.draw(self.c, &t, x + 7.0, y + 14.5, px, false, rgba(20, 20, 20, 255));
+                self.fonts.draw(self.c, &t, x + 7.0, y + 14.5, px, false, tinta);
+                self.c.dark_remap = remap;
             }
         }
         if let Some(mut p) = self.mem.popup.take() {
