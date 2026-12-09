@@ -1691,6 +1691,49 @@ pub fn drain_watch(fd: &std::os::fd::OwnedFd) -> bool {
     hit
 }
 
+/// Fallback for `watch_fd` when inotify is unavailable (the per-user limit of inotify
+/// instances is often full: editors and file managers use many). Poll `changed()` on a
+/// timer; it compares the config file's modification time.
+pub struct ConfigPoll {
+    last: Option<std::time::SystemTime>,
+}
+
+impl ConfigPoll {
+    /// How often callers should poll.
+    pub const EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+    pub fn new() -> Self {
+        ConfigPoll { last: Self::mtime() }
+    }
+
+    fn mtime() -> Option<std::time::SystemTime> {
+        std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+    }
+
+    /// A change counts once the file is this old: the compositor (checking every 250 ms)
+    /// takes its picture of the old theme for the crossfade before the apps redraw.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// True when the config file changed since the last call (and the change settled).
+    pub fn changed(&mut self) -> bool {
+        let now = Self::mtime();
+        if now == self.last {
+            return false;
+        }
+        if now.and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Self::SETTLE) {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
+impl Default for ConfigPoll {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Chamadas mínimas ao inotify sem depender de outras bibliotecas.
 mod libc_inotify {
     use std::os::raw::{c_char, c_int, c_void};

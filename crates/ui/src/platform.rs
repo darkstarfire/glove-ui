@@ -835,6 +835,22 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
                 Ok(PostAction::Continue)
             })
             .map_err(|e| e.to_string())?;
+    } else {
+        // No inotify (the per-user limit is full): check the file's date four times a second,
+        // or a theme change would only reach windows opened afterwards.
+        eprintln!("glove-ui: no inotify for the config; checking it four times a second");
+        let mut poll = glove_config::ConfigPoll::new();
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(glove_config::ConfigPoll::EVERY), move |_, _, st: &mut Runner<A>| {
+                if poll.changed() {
+                    st.theme = theme_from_config();
+                    st.app.config_changed();
+                    st.redraw_all();
+                }
+                TimeoutAction::ToDuration(glove_config::ConfigPoll::EVERY)
+            })
+            .map_err(|e| e.to_string())?;
     }
 
     // Timer só para apps que pedem (ex.: relógio); acorda alinhado ao próximo segundo.

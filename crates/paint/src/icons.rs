@@ -1163,6 +1163,15 @@ pub enum Glyph {
 
 /// Desenha o glifo centrado em (cx, cy), num quadrado de `s` pontos.
 pub fn glyph(pm: &mut Canvas, g: Glyph, cx: f32, cy: f32, s: f32, color: Color) {
+    // A light ink is already the dark mode's (the toolbar arrows in Modern Dark): the dark
+    // remap would turn it into a dark grey, as it does with light backgrounds.
+    let light = color.red() >= 0.78 && color.green() >= 0.78 && color.blue() >= 0.78;
+    let remap = if light { std::mem::replace(&mut pm.dark_remap, false) } else { pm.dark_remap };
+    glyph_ink(pm, g, cx, cy, s, color);
+    pm.dark_remap = remap;
+}
+
+fn glyph_ink(pm: &mut Canvas, g: Glyph, cx: f32, cy: f32, s: f32, color: Color) {
     let ink = solid(color);
     let h = s / 2.0;
     match g {

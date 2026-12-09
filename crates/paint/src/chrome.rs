@@ -1738,6 +1738,8 @@ pub enum Extra {
     Display,
     /// Wi-Fi: ligado e quantas ondas acesas (0 = sem rede).
     Wifi { on: bool, bars: u8 },
+    /// Connected by a network cable: the Ethernet sign, ‹···›.
+    Wired,
     /// Menu de Entrada: a sigla do layout ("BR").
     Input { badge: String },
     /// Relógio: o texto, ou (hora, minuto) no mostrador de ponteiros.
@@ -1794,6 +1796,7 @@ fn extra_width(fonts: &Fonts, e: &Extra) -> f32 {
         Extra::Battery { .. } => 36.0,
         Extra::Display => 30.0,
         Extra::Wifi { .. } => 30.0,
+        Extra::Wired => 30.0,
         Extra::Input { badge } => fonts.measure(badge, 10.0, true) + 22.0,
         Extra::Clock { analog: Some(_), .. } => 28.0,
         Extra::Clock { text, .. } => fonts.measure(text, MENUBAR_PX, false) + 16.0,
@@ -2114,6 +2117,23 @@ fn wifi_glyph(c: &mut Canvas, cx: f32, base: f32, on: bool, bars: u8, color: Col
     c.fill(circle(cx, base - 1.0, 1.6), &solid(if on && bars > 0 { color } else { dim }));
 }
 
+/// The Ethernet sign of the Mac menu bar: two angle brackets with three dots between,
+/// ‹···›, centred on (`cx`, `cy`).
+fn wired_glyph(c: &mut Canvas, cx: f32, cy: f32, color: Color) {
+    let (w, h) = (4.0, 5.0);
+    for side in [-1.0f32, 1.0] {
+        let tip = cx + side * 9.0;
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(tip - side * w, cy - h);
+        pb.line_to(tip, cy);
+        pb.line_to(tip - side * w, cy + h);
+        c.stroke(pb.finish(), &solid(color), 1.6);
+    }
+    for k in -1..=1 {
+        c.fill(circle(cx + k as f32 * 3.4, cy, 1.15), &solid(color));
+    }
+}
+
 /// Balão de conversa (central de avisos); "não perturbe" leva um risco.
 fn notif_glyph(c: &mut Canvas, x: f32, y: f32, quiet: bool, color: Color) {
     c.stroke(rrect(x + 0.6, y + 0.6, 14.0, 10.0, 4.0), &solid(color), 1.2);
@@ -2170,6 +2190,7 @@ fn draw_extras(c: &mut Canvas, fonts: &Fonts, theme: &Theme, extras: &[Extra], r
             }
             Extra::Display => display_glyph(c, a + 7.0, 3.0, col),
             Extra::Wifi { on, bars } => wifi_glyph(c, a + 15.0, 16.0, *on, *bars, col),
+            Extra::Wired => wired_glyph(c, a + 15.0, 11.0, col),
             Extra::Input { badge } => {
                 // Sigla numa plaquinha (como a bandeirinha do 10.4, sem bandeira).
                 let tw = fonts.measure(badge, 10.0, true);

@@ -511,6 +511,21 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
                 }
                 glib::ControlFlow::Continue
             });
+        } else {
+            // No inotify (the per-user limit is full): check the file's date four times a second.
+            let fraco = Rc::downgrade(&c);
+            let mut poll = glove_config::ConfigPoll::new();
+            glib::timeout_add_local(glove_config::ConfigPoll::EVERY, move || {
+                let Some(c) = fraco.upgrade() else { return glib::ControlFlow::Break };
+                if let Ok(mut st) = c.st.try_borrow_mut() {
+                    if poll.changed() {
+                        st.theme = theme_from_config();
+                        st.app.config_changed();
+                        st.redraw_all();
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
         }
         if let Some(fd) = st.app.watch_fd() {
             st.observar(fd);
