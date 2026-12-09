@@ -1210,6 +1210,11 @@ const OLD_PANES: [(&str, &str); 22] = [
     ("busca", "search"),
 ];
 
+/// The command opens the Jangada (the program itself, by name or path).
+fn is_jangada_command(cmd: &str) -> bool {
+    cmd.split_whitespace().next().and_then(|p| p.rsplit('/').next()) == Some("jangada")
+}
+
 pub fn default_dock_apps() -> Vec<DockApp> {
     vec![
         app(tr!("Arquivos"), "files", "glove-files", "glove.Files"),
@@ -1375,7 +1380,8 @@ impl Config {
                 let renamed = c.rename_old_names();
                 let added = c.add_missing_shortcuts();
                 let gel = c.drop_removed_gel();
-                if c.migrate() || added || gel || renamed {
+                let jangada = c.fix_jangada_items();
+                if c.migrate() || added || gel || renamed || jangada {
                     let _ = c.save();
                 }
                 set_reduce_effects(c.appearance.reduce_effects);
@@ -1562,6 +1568,22 @@ impl Config {
         wallpaper(&mut self.wallpaper);
         self.wallpapers.values_mut().for_each(&mut wallpaper);
         self.wallpaper_favorites.iter_mut().for_each(&mut wallpaper);
+        changed
+    }
+
+    /// Since Jangada 2.3.3 its windows are "jangada", not the Browser's (Firefox) id: a Dock
+    /// item that opens it is the Jangada's (and not "Navegador", as an older migration made
+    /// it). Runs on every load; true when something changed.
+    pub fn fix_jangada_items(&mut self) -> bool {
+        let mut changed = false;
+        for a in &mut self.dock_apps {
+            if a.app_id == "glove.Browser" && is_jangada_command(&a.command) {
+                a.app_id = "jangada".into();
+                a.icon = "jangada".into();
+                a.name = "Jangada".into();
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -1914,6 +1936,18 @@ app_id = "meu.app"
         assert!(c.dock_apps.iter().any(|a| a.app_id == "meu.app"));
         assert!(c.dock_apps.iter().any(|a| a.app_id == "glove.Chess"));
         assert!(!c.migrate());
+    }
+
+    #[test]
+    fn jangada_item_is_jangada() {
+        let mut c = Config::default();
+        c.dock_apps.push(app("Navegador", "globe", "/usr/bin/jangada %U", "glove.Browser"));
+        assert!(c.fix_jangada_items());
+        let a = c.dock_apps.last().unwrap();
+        assert_eq!((a.app_id.as_str(), a.icon.as_str(), a.name.as_str()), ("jangada", "jangada", "Jangada"));
+        // The Firefox's Navegador stays as it is.
+        assert!(c.dock_apps.iter().any(|a| a.app_id == "glove.Browser"));
+        assert!(!c.fix_jangada_items());
     }
 }
 
