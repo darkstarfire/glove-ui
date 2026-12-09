@@ -192,6 +192,11 @@ pub(crate) static SCROLL_JUMP: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Estado de uma janela. Um app pode ter várias (ex.: Lembretes); a que está
 /// recebendo o evento ou sendo desenhada fica em `Runner::w` e as outras em
 /// `Runner::others` (trocadas de lugar quando o evento é de outra).
+/// How long a window waits for the compositor's "draw the next one" before taking it as
+/// lost. A frame is shown in 7 to 42 ms; a window minimized to the Dock hears it twice a
+/// second, and drawing it a bit more often then does no harm.
+const FRAME_LOST: std::time::Duration = std::time::Duration::from_millis(300);
+
 struct Win {
     /// Número dado pelo app (0 = a primeira janela).
     id: u32,
@@ -212,6 +217,13 @@ struct Win {
     /// (bordas, tamanho) no próximo commit, mesmo que nenhum pixel mude.
     need_commit: bool,
     frame_pending: bool,
+    /// When the frame now waiting for the compositor's "draw the next one" was sent. A
+    /// window waits for it before drawing again; if it never comes (lost), the window would
+    /// stand still (clicks taken, nothing drawn) until a resize or a move made the
+    /// compositor draw. Past `FRAME_LOST` it draws anyway.
+    frame_sent: Option<std::time::Instant>,
+    /// A check for a lost frame callback is already scheduled.
+    frame_watch: bool,
     /// The outputs the window is on (`surface_enter`/`surface_leave`), from the oldest to the
     /// newest: the last one is the one of `Ui::screen`.
     outputs: Vec<wl_output::WlOutput>,
@@ -481,6 +493,8 @@ impl Shells {
             anim_dirty: false,
             need_commit: false,
             frame_pending: false,
+            frame_sent: None,
+            frame_watch: false,
             outputs: Vec::new(),
             input: Input::default(),
             mem,
@@ -1360,9 +1374,43 @@ impl<A: App> Runner<A> {
 
     fn request_redraw(&mut self, _qh: &QueueHandle<Self>) {
         self.w.dirty = true;
-        if !self.w.frame_pending {
-            self.draw_now();
+        self.draw_now();
+    }
+
+    /// The compositor's "draw the next one" for the last frame has not come in
+    /// `FRAME_LOST`: it is taken as lost (logged once per window), and the window draws.
+    fn frame_lost(&mut self) -> bool {
+        if !self.w.frame_pending || !self.w.frame_sent.is_some_and(|t| t.elapsed() >= FRAME_LOST) {
+            return false;
         }
+        let waited = self.w.frame_sent.map(|t| t.elapsed()).unwrap_or_default();
+        eprintln!("glove-ui [{}]: the compositor did not answer the frame of window {} in {:?}; drawing anyway", self.w.app_id, self.w.id, waited);
+        self.w.frame_pending = false;
+        self.w.frame_sent = None;
+        true
+    }
+
+    /// Something waits to be drawn behind a frame the compositor has not answered yet: a
+    /// look again once `FRAME_LOST` has passed (if the answer comes first, nothing to do).
+    fn watch_frame(&mut self) {
+        if self.w.frame_watch {
+            return;
+        }
+        let Some(sent) = self.w.frame_sent else { return };
+        self.w.frame_watch = true;
+        let win = self.w.id;
+        let left = FRAME_LOST.saturating_sub(sent.elapsed()) + std::time::Duration::from_millis(5);
+        let _ = self.loop_handle.insert_source(Timer::from_duration(left), move |_, _, st: &mut Runner<A>| {
+            if st.focus_id(win) {
+                st.w.frame_watch = false;
+                if (st.w.dirty || st.w.anim_dirty) && st.frame_lost() {
+                    st.draw_now();
+                } else if st.w.frame_pending && (st.w.dirty || st.w.anim_dirty) {
+                    st.watch_frame();
+                }
+            }
+            TimeoutAction::Drop
+        });
     }
 
     /// O app passou a pedir o relógio (`tick`) depois de aberto: liga o timer.
@@ -1405,7 +1453,11 @@ impl<A: App> Runner<A> {
         self.ensure_tick();
         // Espera o compositor mostrar o quadro anterior: nunca desenha mais
         // rápido que a tela (importante quando chega muita saída de uma vez).
-        if !self.w.configured || !(self.w.dirty || self.w.anim_dirty) || self.w.frame_pending {
+        if !self.w.configured || !(self.w.dirty || self.w.anim_dirty) {
+            return;
+        }
+        if self.w.frame_pending && !self.frame_lost() {
+            self.watch_frame();
             return;
         }
         self.step_size_anim();
@@ -1812,6 +1864,7 @@ impl<A: App> Runner<A> {
         });
         if ok {
             self.w.frame_pending = true;
+            self.w.frame_sent = Some(std::time::Instant::now());
             self.w.shown = true;
             self.w.gpu_hist.push_front(damage.to_vec());
             self.w.gpu_hist.truncate(4);
@@ -2652,6 +2705,7 @@ impl<A: App> Runner<A> {
         }
         surface.frame(&self.qh, smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()));
         self.w.frame_pending = true;
+        self.w.frame_sent = Some(std::time::Instant::now());
         if buffer.attach_to(surface).is_ok() {
             self.w.window.commit();
             self.w.shown = true;
@@ -2771,6 +2825,7 @@ impl<A: App> CompositorHandler for Runner<A> {
             return;
         }
         self.w.frame_pending = false;
+        self.w.frame_sent = None;
         self.draw_now();
     }
     fn surface_enter(&mut self, _: &Connection, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
