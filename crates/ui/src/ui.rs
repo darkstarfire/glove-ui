@@ -2619,6 +2619,12 @@ impl<'a> Ui<'a> {
         })
     }
 
+    /// Takes the cursor out of the field that has it, so the next field drawn that takes
+    /// the cursor when nobody has it (a text area just opened) gets it.
+    pub fn drop_focus(&mut self) {
+        self.mem.focus = None;
+    }
+
     /// Algum campo de texto está com o cursor?
     pub fn has_focus(&self) -> bool {
         self.mem.focus.is_some()
