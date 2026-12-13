@@ -1325,8 +1325,24 @@ impl Canvas {
             }
             return;
         }
+        // Being noted: the id stands for the pixels (a picture never changes under its id),
+        // so megabytes of them are not read every frame.
+        if self.rec.is_some() || self.empty {
+            let mut h = Fp::new(9917);
+            for v in dst {
+                h.f(v);
+            }
+            h.u(id);
+            h.u(img.width() as u64);
+            h.u(img.height() as u64);
+            let r = [dst[0].floor() as i32 - 1, dst[1].floor() as i32 - 1, dst[2].ceil() as i32 + 1, dst[3].ceil() as i32 + 1];
+            if self.note(r, h.finish()) {
+                return;
+            }
+        }
         let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-        self.draw_pixmap_t(img, &paint, Transform::from_scale(f, f).post_translate(dst[0], dst[1]));
+        let t = Transform::from_scale(f, f).post_translate(dst[0] - self.off.0 as f32, dst[1] - self.off.1 as f32);
+        self.pm.draw_pixmap(0, 0, img, &paint, t, None);
     }
 
     /// Desenha um pixmap com uma transformação em pixels da imagem inteira.
