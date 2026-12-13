@@ -206,6 +206,52 @@ fn remember_shape(p: &Option<Path>, g: ShapeGeo) {
     }
 }
 
+/// The rectangle `a` (x, y, w, h) cut by the rounded rectangle `c` with corners `rc`: the
+/// rectangle left and its corners, when that is exact — no edge of `a` crosses the curve of
+/// a corner of `c`. An empty result is a rectangle without size.
+pub fn rect_in_rrect(a: [f32; 4], c: [f32; 4], rc: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+    let (x0, y0) = (a[0].max(c[0]), a[1].max(c[1]));
+    let (x1, y1) = ((a[0] + a[2]).min(c[0] + c[2]), (a[1] + a[3]).min(c[1] + c[3]));
+    if x1 <= x0 || y1 <= y0 {
+        return Some(([x0, y0, 0.0, 0.0], [0.0; 4]));
+    }
+    let max = c[2].min(c[3]) / 2.0;
+    // Top-left, top-right, bottom-right, bottom-left: of what is left and of `c`.
+    let mine = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    let theirs = [(c[0], c[1]), (c[0] + c[2], c[1]), (c[0] + c[2], c[1] + c[3]), (c[0], c[1] + c[3])];
+    let mut radii = [0.0f32; 4];
+    for k in 0..4 {
+        let r = rc[k].clamp(0.0, max);
+        // Every corner of `c` is checked against every corner of what is left: an edge
+        // that ends inside the square of a curve would be cut by it.
+        for (j, m) in mine.iter().enumerate() {
+            let (dx, dy) = ((m.0 - theirs[k].0).abs(), (m.1 - theirs[k].1).abs());
+            if dx < 0.01 && dy < 0.01 {
+                if j != k {
+                    return None;
+                }
+                radii[k] = r;
+            } else if dx < r && dy < r {
+                return None;
+            }
+        }
+        // An edge passing through the square without a corner in it (a thin slice).
+        let (zx0, zx1) = (theirs[k].0.min(theirs[k].0 + if k == 0 || k == 3 { r } else { -r }), theirs[k].0.max(theirs[k].0 + if k == 0 || k == 3 { r } else { -r }));
+        let (zy0, zy1) = (theirs[k].1.min(theirs[k].1 + if k < 2 { r } else { -r }), theirs[k].1.max(theirs[k].1 + if k < 2 { r } else { -r }));
+        let overlaps = x0 < zx1 - 0.01 && x1 > zx0 + 0.01 && y0 < zy1 - 0.01 && y1 > zy0 + 0.01;
+        if overlaps && radii[k] == 0.0 && r > 0.0 {
+            return None;
+        }
+    }
+    Some(([x0, y0, x1 - x0, y1 - y0], radii))
+}
+
+thread_local! {
+    /// The small drawings the GPU keeps (`Canvas::gpu_small`): the key of each, its
+    /// picture id and its pixels.
+    static SMALL: std::cell::RefCell<std::collections::HashMap<u64, (u64, crate::gpu::Pic)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn recall_shape(p: &Path) -> Option<ShapeGeo> {
     let key = path_key(p);
     SHAPES.with(|r| r.borrow().0.iter().find(|(k, _)| *k == key).map(|(_, g)| *g))
@@ -1256,6 +1302,61 @@ impl Canvas {
         self.empty
     }
 
+    /// GPU mode: a small free drawing (the stroke of an icon, a little triangle, a shade cut
+    /// by a curve) is painted once into a picture of its own, which the GPU keeps under the
+    /// key of the drawing and places from then on — the same pixels the CPU would paint,
+    /// painted only the first time. `draw` paints it with the transform given. False when
+    /// this is not the case (no GPU, too big, a paint that cannot be told apart): the caller
+    /// paints as before.
+    fn gpu_small(&mut self, tag: u64, p: &Path, paint: &Paint, extra: f32, pad: f32, draw: impl FnOnce(&mut Pixmap, Transform)) -> bool {
+        // Up to a strip as long as a field, or a square the size of a big icon.
+        const MAX: i32 = 1024;
+        const AREA: i32 = 128 * 128;
+        if self.gpu.is_none() || self.empty || paint.blend_mode != tiny_skia::BlendMode::SourceOver {
+            return false;
+        }
+        let b = p.bounds();
+        let r = self.px_box(b.x(), b.y(), b.width(), b.height(), pad);
+        let (w, h) = (r[2] - r[0], r[3] - r[1]);
+        if w <= 0 || h <= 0 || w > MAX || h > MAX || w * h > AREA {
+            return false;
+        }
+        let mut k = Fp::new(0x5ea1 ^ tag);
+        k.path(p);
+        k.f(extra);
+        k.f(self.scale);
+        if !k.paint(paint) {
+            return false;
+        }
+        let key = k.finish();
+        if !self.path_visible(p, pad) {
+            return true;
+        }
+        let kept = SMALL.with(|c| c.borrow().get(&key).cloned());
+        let (id, pic) = match kept {
+            Some(v) => v,
+            None => {
+                let Some(mut pm) = Pixmap::new(w as u32, h as u32) else { return false };
+                draw(&mut pm, Transform::from_scale(self.scale, self.scale).post_translate(-r[0] as f32, -r[1] as f32));
+                let v = (crate::gpu::new_picture_id(), crate::gpu::Pic::Vec(std::rc::Rc::new(pm.take())));
+                SMALL.with(|c| {
+                    let mut c = c.borrow_mut();
+                    // Drawings that move (a key each place) do not pile up for ever.
+                    if c.len() >= 2048 {
+                        c.clear();
+                    }
+                    c.insert(key, v.clone());
+                });
+                v
+            }
+        };
+        let Some(clip) = self.gpu_begin() else { return true };
+        if let Some(g) = &mut self.gpu {
+            g.cmds.push(crate::gpu::GCmd::Cached { x: r[0], y: r[1], w: w as u32, h: h as u32, id, data: pic, clip });
+        }
+        true
+    }
+
     fn note_path(&mut self, tag: u64, p: &Path, paint: &Paint, extra: f32, pad: f32) -> bool {
         if self.rec.is_none() {
             return self.empty;
@@ -1430,6 +1531,9 @@ impl Canvas {
             if rule == FillRule::Winding && self.gpu_shape(&p, paint, 0.0) {
                 return;
             }
+            if self.gpu_small(2 + rule as u64 * 100, &p, paint, 0.0, 1.0, |pm, t| pm.fill_path(&p, paint, rule, t, None)) {
+                return;
+            }
             if self.note_path(2 + rule as u64 * 100, &p, paint, 0.0, 1.0) || !self.path_visible(&p, 1.0) {
                 return;
             }
@@ -1454,6 +1558,9 @@ impl Canvas {
         let paint = mapped.as_ref().unwrap_or(paint);
         if let Some(p) = path {
             if width > 0.0 && self.gpu_shape(&p, paint, width) {
+                return;
+            }
+            if self.gpu_small(3, &p, paint, width, width + 1.0, |pm, t| pm.stroke_path(&p, paint, &Stroke { width, ..Default::default() }, t, None)) {
                 return;
             }
             if self.note_path(3, &p, paint, width, width + 1.0) || !self.path_visible(&p, width + 1.0) {
@@ -1973,8 +2080,28 @@ impl Canvas {
     /// Preenche `path` só dentro de `clip` (recorte com borda suave).
     pub fn fill_clipped(&mut self, path: Option<Path>, paint: &Paint, clip: Option<Path>) {
         let (Some(p), Some(cl)) = (path, clip) else { return };
+        // A plain rectangle inside a rounded one (a segment of a control, a bar inside its
+        // track): what is left is itself a rectangle with some corners rounded, a shape the
+        // GPU fills — no mask painted on the CPU.
+        if let (Some(ShapeGeo::RRect(a, ra)), Some(ShapeGeo::RRect(c, rc))) = (recall_shape(&p), recall_shape(&cl)) {
+            if ra == [0.0; 4] {
+                if let Some((r, radii)) = rect_in_rrect(a, c, rc) {
+                    self.fill(rrect4(r[0], r[1], r[2], r[3], radii), paint);
+                    return;
+                }
+            }
+        }
         let mut k = Fp::new(0);
         k.path(&cl);
+        let masked = |pm: &mut Pixmap, t: Transform| {
+            if let Some(mut mask) = tiny_skia::Mask::new(pm.width(), pm.height()) {
+                mask.fill_path(&cl, FillRule::Winding, true, t);
+                pm.fill_path(&p, paint, FillRule::Winding, t, Some(&mask));
+            }
+        };
+        if self.gpu_small(12 ^ k.finish(), &p, paint, 0.0, 1.0, masked) {
+            return;
+        }
         if self.note_path(12 ^ k.finish(), &p, paint, 0.0, 1.0) || !self.path_visible(&p, 1.0) {
             return;
         }
@@ -1987,6 +2114,9 @@ impl Canvas {
     /// Traço de caneta: pontas e cantos arredondados (desenho à mão livre).
     pub fn stroke_pen(&mut self, path: Option<Path>, paint: &Paint, width: f32) {
         if let Some(p) = path {
+            if self.gpu_small(19, &p, paint, width, width + 1.0, |pm, t| pm.stroke_path(&p, paint, &Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() }, t, None)) {
+                return;
+            }
             if self.note_path(19, &p, paint, width, width + 1.0) || !self.path_visible(&p, width + 1.0) {
                 return;
             }
@@ -1999,6 +2129,9 @@ impl Canvas {
     /// Traço com pontas arredondadas.
     pub fn stroke_round(&mut self, path: Option<Path>, paint: &Paint, width: f32) {
         if let Some(p) = path {
+            if self.gpu_small(13, &p, paint, width, width + 1.0, |pm, t| pm.stroke_path(&p, paint, &Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, t, None)) {
+                return;
+            }
             if self.note_path(13, &p, paint, width, width + 1.0) || !self.path_visible(&p, width + 1.0) {
                 return;
             }
@@ -2671,5 +2804,28 @@ mod tests {
         // Dois retângulos longe um do outro ficam separados; perto, viram um.
         assert_eq!(merge_rects(vec![[0, 0, 10, 10], [1000, 1000, 1010, 1010]], 3).len(), 2);
         assert_eq!(merge_rects(vec![[0, 0, 10, 10], [12, 0, 20, 10]], 3), vec![[0, 0, 20, 10]]);
+    }
+}
+
+#[cfg(test)]
+mod rect_in_rrect_tests {
+    use super::rect_in_rrect;
+
+    #[test]
+    fn a_segment_keeps_the_corners_it_touches() {
+        let c = [10.0, 10.0, 90.0, 22.0];
+        let rc = [5.0; 4];
+        // The first segment: the left corners; the middle one: none; the last: the right.
+        assert_eq!(rect_in_rrect([0.0, 0.0, 40.0, 50.0], c, rc), Some(([10.0, 10.0, 30.0, 22.0], [5.0, 0.0, 0.0, 5.0])));
+        assert_eq!(rect_in_rrect([40.0, 10.0, 30.0, 22.0], c, rc), Some(([40.0, 10.0, 30.0, 22.0], [0.0; 4])));
+        assert_eq!(rect_in_rrect([70.0, 0.0, 60.0, 50.0], c, rc), Some(([70.0, 10.0, 30.0, 22.0], [0.0, 5.0, 5.0, 0.0])));
+        // The whole of it.
+        assert_eq!(rect_in_rrect([0.0, 0.0, 200.0, 200.0], c, rc), Some((c, rc)));
+        // Outside: nothing.
+        assert_eq!(rect_in_rrect([200.0, 0.0, 10.0, 10.0], c, rc).unwrap().0[2], 0.0);
+        // An edge that crosses the curve of a corner is not a rounded rectangle: the mask.
+        assert_eq!(rect_in_rrect([12.0, 0.0, 40.0, 50.0], c, rc), None);
+        assert_eq!(rect_in_rrect([10.0, 12.0, 2.0, 5.0], c, rc), None);
+        assert_eq!(rect_in_rrect([0.0, 0.0, 12.0, 50.0], c, rc), None);
     }
 }

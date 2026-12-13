@@ -895,6 +895,30 @@ fn ink() -> Color {
     if glove_paint::theme::dark() { rgba(232, 232, 236, 255) } else { rgba(20, 20, 20, 255) }
 }
 
+/// One frame of an app drawn off screen on a GPU canvas, for the tests of the apps: `f`
+/// draws with the kit, and what it drew comes back as the list of commands for the GPU
+/// (a `GCmd::Image` in it is something painted on the CPU), in the look `variant`. `None`
+/// without fonts.
+pub fn headless_gpu_frame(variant: glove_paint::Variant, w: f32, h: f32, scale: f32, input: &Input, mem: &mut Memory, f: impl FnOnce(&mut Ui)) -> Option<Vec<glove_paint::gpu::GCmd>> {
+    let fonts = Fonts::load_system()?;
+    glove_paint::chrome::set_chrome_gpu(true);
+    let Some(mut c) = glove_paint::chrome::gpu_canvas(w, h, scale) else {
+        glove_paint::chrome::set_chrome_gpu(false);
+        return None;
+    };
+    let theme = Theme::new(variant);
+    glove_paint::theme::set_style(&theme);
+    c.dark_remap = glove_paint::theme::dark();
+    glove_paint::draw::set_grad_remap((c.dark_remap, glove_paint::theme::modern()));
+    {
+        let mut ui = Ui::new(&mut c, &theme, &fonts, &fonts, true, input, mem);
+        f(&mut ui);
+        let _ = ui.finish();
+    }
+    glove_paint::chrome::set_chrome_gpu(false);
+    Some(c.take_gpu())
+}
+
 impl<'a> Ui<'a> {
     pub(crate) fn new(c: &'a mut Canvas, theme: &'a Theme, fonts: &'a Fonts, doc_fonts: &'a Fonts, resizable: bool, input: &'a Input, mem: &'a mut Memory) -> Self {
         let (w, h) = (c.w, c.h);
@@ -2528,34 +2552,38 @@ impl<'a> Ui<'a> {
         let fonts = self.fonts;
         let width = |s: &str| fonts.measure(s, px, false);
         let tr = Rect::new(r.x + 2.0, r.y + 1.0, r.w - 4.0, r.h - 2.0);
-        let scale = self.c.scale;
-        let mut sc = match self.mem.scratch.remove(&id) {
-            Some(c) if c.w == tr.w && c.h == tr.h && c.scale == scale => c,
-            _ => match Canvas::new(tr.w, tr.h, scale) {
-                Some(c) => c,
-                None => return,
-            },
-        };
-        sc.dark_remap = self.c.dark_remap;
-        self.c.begin_sub(&mut sc, tr.x, tr.y);
-        sc.clear(Color::TRANSPARENT);
-        let x0 = PAD - 2.0 - buf.scroll_x;
-        let base = tr.h / 2.0 + px * 0.36;
+        let _ = id;
+        // Drawn straight on the window, cut to the field: letters and rectangles the GPU
+        // takes as they are (no surface painted on the CPU and copied).
+        let old = self.clip_to(tr);
+        let x0 = tr.x + PAD - 2.0 - buf.scroll_x;
+        let base = tr.y + tr.h / 2.0 + px * 0.36;
         let (sa, sb) = buf.selection();
         if focused && sa != sb {
             let xa = width(&buf.text()[..sa]);
             let xb = width(&buf.text()[..sb]);
-            sc.fill_rect(x0 + xa, (tr.h - px * 1.35) / 2.0, xb - xa, px * 1.35, &solid(with_alpha(self.theme.highlight, 0.45)));
+            self.c.fill_rect(x0 + xa, tr.y + (tr.h - px * 1.35) / 2.0, xb - xa, px * 1.35, &solid(with_alpha(self.theme.highlight, 0.45)));
         }
         let color = self.mem.field_ink.unwrap_or_else(ink);
-        fonts.draw(&mut sc, buf.text(), x0, base, px, false, color);
+        fonts.draw(self.c, buf.text(), x0, base, px, false, color);
         if focused && sa == sb {
             let cx = (x0 + width(&buf.text()[..buf.cursor])).round();
-            sc.fill_rect(cx, (tr.h - px * 1.3) / 2.0, 1.0, px * 1.3, &solid(color));
+            self.c.fill_rect(cx, tr.y + (tr.h - px * 1.3) / 2.0, 1.0, px * 1.3, &solid(color));
         }
-        self.c.end_sub(&mut sc, tr.x, tr.y);
-        self.mem.scratch.insert(id, sc);
-        self.mem.scratch_used.push(id);
+        self.c.set_clip(old);
+    }
+
+    /// Narrows the clip of the window to `r` (inside the clip there is); gives back the
+    /// clip there was, to put back with `set_clip`.
+    fn clip_to(&mut self, r: Rect) -> Option<[i32; 4]> {
+        let s = self.c.scale;
+        let old = self.c.clip();
+        let mut clip = [(r.x * s).round() as i32, (r.y * s).round() as i32, ((r.x + r.w) * s).round() as i32, ((r.y + r.h) * s).round() as i32];
+        if let Some(o) = old {
+            clip = [clip[0].max(o[0]), clip[1].max(o[1]), clip[2].min(o[2]).max(clip[0].max(o[0])), clip[3].min(o[3]).max(clip[1].max(o[1]))];
+        }
+        self.c.set_clip(Some(clip));
+        old
     }
 
     /// Um campo de uma linha sobre um texto do app (`String`): o buffer de edição (cursor,
@@ -4227,18 +4255,11 @@ impl<'a> Ui<'a> {
         }
         buf.scroll_y = buf.scroll_y.clamp(0.0, max_scroll);
 
-        // Desenho numa superfície de rascunho (recorta o que sai da área)
-        let scale = self.c.scale;
-        let mut sc = match self.mem.scratch.remove(&id) {
-            Some(c) if c.w == tr.w && c.h == tr.h && c.scale == scale => c,
-            _ => match Canvas::new(tr.w, tr.h, scale) {
-                Some(c) => c,
-                None => return changed,
-            },
-        };
-        sc.dark_remap = self.c.dark_remap;
-        self.c.begin_sub(&mut sc, tr.x, tr.y);
-        sc.clear(buf.paper.map(|(r, g, b)| rgba(r, g, b, 255)).unwrap_or(Color::WHITE));
+        // Drawn straight on the window, cut to the area: the paper, the selection, the
+        // letters and the cursor are rectangles and letters the GPU takes as they are.
+        let old_clip = self.clip_to(tr);
+        let paper = buf.paper.map(|(r, g, b)| rgba(r, g, b, 255)).unwrap_or(Color::WHITE);
+        self.c.fill_rect(tr.x, tr.y, tr.w, tr.h, &solid(paper));
         let (sel_a, sel_b) = buf.selection();
         let sel_color = if focused { self.theme.highlight } else { rgba(212, 212, 216, 255) };
         let first = (buf.scroll_y / lh).floor() as usize;
@@ -4246,8 +4267,8 @@ impl<'a> Ui<'a> {
         for line in first..(first + count).min(starts.len()) {
             let start = starts[line];
             let end = buf.line_end(start);
-            let y = PAD + line as f32 * lh - buf.scroll_y;
-            let x0 = PAD - buf.scroll_x + off(buf, start);
+            let y = tr.y + PAD + line as f32 * lh - buf.scroll_y;
+            let x0 = tr.x + PAD - buf.scroll_x + off(buf, start);
             if sel_a != sel_b && sel_a <= end && sel_b >= start {
                 let a = sel_a.max(start);
                 let b = sel_b.min(end);
@@ -4256,18 +4277,16 @@ impl<'a> Ui<'a> {
                 if sel_b > end {
                     xb += 6.0;
                 }
-                sc.fill_rect(x0 + xa, y, (xb - xa).max(0.0), lh, &solid(sel_color));
+                self.c.fill_rect(x0 + xa, y, (xb - xa).max(0.0), lh, &solid(sel_color));
             }
             let s = expand(&buf.text()[start..end]);
-            fonts.draw(&mut sc, &s, x0, y + px_size, px_size, false, ink());
+            fonts.draw(self.c, &s, x0, y + px_size, px_size, false, ink());
             if focused && sel_a == sel_b && buf.cursor >= start && buf.cursor <= end {
                 let cx = x0 + width(&buf.text()[start..buf.cursor]);
-                sc.fill_rect(cx.round(), y + 1.0, 1.0, lh - 2.0, &solid(ink()));
+                self.c.fill_rect(cx.round(), y + 1.0, 1.0, lh - 2.0, &solid(ink()));
             }
         }
-        self.c.end_sub(&mut sc, tr.x, tr.y);
-        self.mem.scratch.insert(id, sc);
-        self.mem.scratch_used.push(id);
+        self.c.set_clip(old_clip);
 
         // Moldura
         self.c.hline(r.x, r.y, r.w, rgba(120, 120, 126, 255));
