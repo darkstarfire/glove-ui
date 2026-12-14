@@ -25,6 +25,9 @@ pub enum AlertKind {
     Stop,
 }
 
+/// Height of each further line of a check box or radio label that wraps.
+const TOGGLE_LINE: f32 = 16.0;
+
 /// Quebra `text` em linhas que cabem em `max` (respeitando quebras de linha do texto).
 fn wrap_lines(fonts: &Fonts, text: &str, px: f32, bold: bool, max: f32) -> Vec<String> {
     let mut out = Vec::new();
@@ -2024,10 +2027,27 @@ impl<'a> Ui<'a> {
     // Caixas de seleção e rádio
     // -----------------------------------------------------------------------
 
+    /// The lines and the area of a check box or radio label: one line, or — in a column,
+    /// when the text would go past the edge of its area — as many as it takes.
+    fn toggle_label(&mut self, t: &str) -> (Vec<String>, Rect) {
+        let max = self.available_width() - 20.0;
+        let tw = self.fonts.measure(t, TEXT, false);
+        let column = !self.stack.last().unwrap().horizontal;
+        let lines = if column && tw > max && max >= 60.0 { wrap_lines(self.fonts, t, TEXT, false, max) } else { vec![t.to_string()] };
+        let w = lines.iter().map(|l| self.fonts.measure(l, TEXT, false)).fold(0.0, f32::max);
+        let r = self.alloc(20.0 + w, 18.0 + TOGGLE_LINE * (lines.len() - 1) as f32);
+        (lines, r)
+    }
+
+    fn draw_toggle_label(&mut self, lines: &[String], r: Rect, col: Color) {
+        for (i, l) in lines.iter().enumerate() {
+            self.fonts.draw(self.c, l, r.x + 20.0, r.y + 14.0 + TOGGLE_LINE * i as f32, TEXT, false, col);
+        }
+    }
+
     pub fn checkbox(&mut self, value: &mut bool, t: &str) -> bool {
         let id = self.next_id();
-        let tw = self.fonts.measure(t, TEXT, false);
-        let r = self.alloc(20.0 + tw, 18.0);
+        let (lines, r) = self.toggle_label(t);
         let (_, down, clicked) = self.interact(id, r);
         if clicked {
             *value = !*value;
@@ -2044,14 +2064,13 @@ impl<'a> Ui<'a> {
             self.c.stroke(pb.finish(), &solid(check), 2.0);
         }
         let col = if self.dimmed { rgba(150, 150, 154, 255) } else { ink() };
-        self.fonts.draw(self.c, t, r.x + 20.0, r.y + 14.0, TEXT, false, col);
+        self.draw_toggle_label(&lines, r, col);
         clicked
     }
 
     pub fn radio(&mut self, selected: bool, t: &str) -> bool {
         let id = self.next_id();
-        let tw = self.fonts.measure(t, TEXT, false);
-        let r = self.alloc(20.0 + tw, 18.0);
+        let (lines, r) = self.toggle_label(t);
         let (_, down, clicked) = self.interact(id, r);
         let (cx, cy) = (r.x + 8.0, r.y + 9.0);
         let base = if selected { self.theme.accent } else { rgba(240, 240, 242, 255) };
@@ -2060,7 +2079,7 @@ impl<'a> Ui<'a> {
             let dot = if self.theme.modern { Color::WHITE } else { rgba(20, 30, 60, 230) };
             self.c.fill(circle(cx, cy + if self.theme.modern { 0.0 } else { 0.5 }, 2.8), &solid(dot));
         }
-        self.fonts.draw(self.c, t, r.x + 20.0, r.y + 14.0, TEXT, false, ink());
+        self.draw_toggle_label(&lines, r, ink());
         clicked && !selected
     }
 
@@ -4523,6 +4542,32 @@ mod wheel_tests {
         }
         input.end_frame();
         assert_eq!(input.wheel_steps, (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod toggle_label_tests {
+    use super::Input;
+
+    /// A check box whose text is wider than its area breaks into lines instead of going
+    /// past the edge (Preferences ▸ Keyboard, 0.15.118).
+    #[test]
+    fn a_long_check_box_label_wraps() {
+        let input = Input::default();
+        if let (Some(fonts), Some(mut canvas)) = (glove_paint::Fonts::load_system(), glove_paint::draw::Canvas::new(300.0, 200.0, 1.0)) {
+            let theme = crate::platform::theme_from_config();
+            let mut mem = super::Memory::default();
+            let mut ui = super::Ui::new(&mut canvas, &theme, &fonts, &fonts, false, &input, &mut mem);
+            let max = ui.available_width();
+            let (mut on, y0) = (false, ui.cursor().1);
+            ui.checkbox(&mut on, "Short");
+            let one = ui.cursor().1 - y0;
+            let y1 = ui.cursor().1;
+            ui.checkbox(&mut on, "A very long label that tells at length what this check box turns on or off in the system");
+            assert!(ui.cursor().1 - y1 >= one + super::TOGGLE_LINE, "the long label takes more than one line");
+            let (lines, r) = ui.toggle_label("A very long label that tells at length what this radio button chooses in the system");
+            assert!(lines.len() > 1 && r.w <= max, "{} lines, {} wide in {max}", lines.len(), r.w);
+        }
     }
 }
 
