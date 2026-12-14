@@ -2525,6 +2525,39 @@ pub fn lock_osd(fonts: &Fonts, key: LockKey, word: &str, scale: f32) -> Option<C
     Some(c)
 }
 
+const LAYOUT_OSD_ROW: f32 = 38.0;
+const LAYOUT_OSD_PAD: f32 = 8.0;
+const LAYOUT_OSD_BADGE: f32 = 40.0;
+
+/// Size of the keyboard layout notice: one row for each layout (badge, name).
+pub fn layout_osd_size(fonts: &Fonts, rows: &[(String, String)]) -> (f32, f32) {
+    let text = rows.iter().map(|r| fonts.measure(&r.1, 17.0, false)).fold(0.0, f32::max);
+    ((LAYOUT_OSD_PAD * 2.0 + 10.0 + LAYOUT_OSD_BADGE + 12.0 + text + 16.0).ceil().max(220.0), LAYOUT_OSD_PAD * 2.0 + rows.len().max(1) as f32 * LAYOUT_OSD_ROW)
+}
+
+/// The notice of the keyboard layout changed: the layouts of the Input Menu on black glass,
+/// the chosen one lit.
+pub fn layout_osd(fonts: &Fonts, rows: &[(String, String)], chosen: usize, scale: f32) -> Option<Canvas> {
+    let (w, h) = layout_osd_size(fonts, rows);
+    let mut c = gpu_canvas(w, h, scale)?;
+    c.fill(rrect(0.0, 0.0, w, h, LOCK_OSD_RADIUS), &solid(rgba(0, 0, 0, 150)));
+    for (i, (badge, name)) in rows.iter().enumerate() {
+        let y = LAYOUT_OSD_PAD + i as f32 * LAYOUT_OSD_ROW;
+        let on = i == chosen;
+        if on {
+            c.fill(rrect(LAYOUT_OSD_PAD, y + 1.0, w - LAYOUT_OSD_PAD * 2.0, LAYOUT_OSD_ROW - 2.0, 6.0), &solid(rgba(255, 255, 255, 56)));
+        }
+        let col = if on { rgba(255, 255, 255, 245) } else { rgba(255, 255, 255, 170) };
+        // The badge of the layout ("BR", "US+") in a key.
+        let (bx, by, bw, bh) = (LAYOUT_OSD_PAD + 10.0, y + 8.0, LAYOUT_OSD_BADGE, LAYOUT_OSD_ROW - 16.0);
+        c.stroke(rrect(bx + 0.75, by + 0.75, bw - 1.5, bh - 1.5, 5.0), &solid(col), 1.5);
+        let tw = fonts.measure(badge, 11.0, true);
+        fonts.draw(&mut c, badge, bx + (bw - tw) / 2.0, by + bh / 2.0 + 4.0, 11.0, true, col);
+        fonts.draw(&mut c, name, bx + bw + 12.0, y + LAYOUT_OSD_ROW / 2.0 + 6.0, 17.0, false, col);
+    }
+    Some(c)
+}
+
 // ---------------------------------------------------------------------------
 // Tela bloqueada
 // ---------------------------------------------------------------------------
