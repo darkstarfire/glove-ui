@@ -321,30 +321,49 @@ pub fn apps_for_mime(mime: &str) -> Vec<(String, String)> {
     out
 }
 
-/// App padrão do tipo (mimeapps.list do usuário e do sistema).
+/// The default app of the type: the first installed one among those the `mimeapps.list`
+/// files name for it (the user's, then the system's). Read here, not asked to `xdg-mime`,
+/// so the app the user chose is the one that opens.
 pub fn default_app(mime: &str) -> Option<String> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
-    let mut files = vec![home.join(".config/mimeapps.list"), home.join(".local/share/applications/mimeapps.list")];
-    files.extend(app_dirs().into_iter().flat_map(|d| [d.join("mimeapps.list"), d.join("defaults.list")]));
-    for f in files {
-        let Ok(text) = std::fs::read_to_string(&f) else { continue };
-        let mut section = "";
-        for l in text.lines() {
-            if l.starts_with('[') {
-                section = l;
-                continue;
-            }
-            if section != "[Default Applications]" {
-                continue;
-            }
-            if let Some(v) = l.strip_prefix(mime).and_then(|r| r.strip_prefix('=')) {
-                if let Some(first) = v.split(';').find(|s| !s.is_empty()) {
-                    return Some(first.to_string());
-                }
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
+    let dirs = app_dirs();
+    let mut files = vec![config.join("glove-mimeapps.list"), config.join("mimeapps.list"), PathBuf::from("/etc/xdg/glove-mimeapps.list"), PathBuf::from("/etc/xdg/mimeapps.list")];
+    files.extend(dirs.iter().flat_map(|d| [d.join("glove-mimeapps.list"), d.join("mimeapps.list"), d.join("defaults.list")]));
+    files.into_iter().filter_map(|f| std::fs::read_to_string(f).ok()).find_map(|text| default_in(&text, mime, |id| dirs.iter().any(|d| d.join(id).is_file())))
+}
+
+/// The first app of `mime` in the `[Default Applications]` of a `mimeapps.list` that
+/// `installed` accepts.
+fn default_in(text: &str, mime: &str, installed: impl Fn(&str) -> bool) -> Option<String> {
+    let mut section = "";
+    for l in text.lines().map(str::trim) {
+        if l.starts_with('[') {
+            section = l;
+            continue;
+        }
+        if section != "[Default Applications]" {
+            continue;
+        }
+        if let Some(v) = l.strip_prefix(mime).and_then(|r| r.trim_start().strip_prefix('=')) {
+            if let Some(first) = v.split(';').map(str::trim).find(|s| !s.is_empty() && installed(s)) {
+                return Some(first.to_string());
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod default_app_tests {
+    #[test]
+    fn the_chosen_app_is_the_default() {
+        let text = "[Added Associations]\ntext/plain=mousepad.desktop;\n\n[Default Applications]\ntext/plain=glove-edit.desktop\ntext/x=gone.desktop;zed.desktop;\n";
+        assert_eq!(super::default_in(text, "text/plain", |_| true).as_deref(), Some("glove-edit.desktop"));
+        // An app that was removed does not count; the next one does.
+        assert_eq!(super::default_in(text, "text/x", |id| id != "gone.desktop").as_deref(), Some("zed.desktop"));
+        assert_eq!(super::default_in(text, "text/markdown", |_| true), None);
+    }
 }
 
 /// "Abrir com": o app (id do .desktop) abre os arquivos. Devolve o comando para o shell.
