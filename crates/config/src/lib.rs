@@ -48,6 +48,16 @@ pub struct SearchPrefs {
     pub favorites: Vec<String>,
 }
 
+/// Arranging windows (halves, thirds, quarters…) by shortcut or from the Quick Search.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TilingPrefs {
+    /// Room between the windows and to the edges of the useful area, in points (0 to 64).
+    pub gap: u32,
+    /// The half again goes to a third, then to two thirds.
+    pub cycle: bool,
+}
+
 /// The clipboard history: whether it is kept between sessions and whose copies stay out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1107,6 +1117,30 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("zoom_out", "Zoom: afastar"),
     ("invert_colors", "Inverter as cores"),
     ("quit", "Sair do Glove"),
+    // Arranging the window in use (the ids start with "tile_").
+    ("tile_left_half", "Metade Esquerda"),
+    ("tile_right_half", "Metade Direita"),
+    ("tile_top_half", "Metade de Cima"),
+    ("tile_bottom_half", "Metade de Baixo"),
+    ("tile_top_left", "Quarto de Cima à Esquerda"),
+    ("tile_top_right", "Quarto de Cima à Direita"),
+    ("tile_bottom_left", "Quarto de Baixo à Esquerda"),
+    ("tile_bottom_right", "Quarto de Baixo à Direita"),
+    ("tile_first_third", "Primeiro Terço"),
+    ("tile_center_third", "Terço Central"),
+    ("tile_last_third", "Último Terço"),
+    ("tile_first_two_thirds", "Primeiros Dois Terços"),
+    ("tile_last_two_thirds", "Últimos Dois Terços"),
+    ("tile_maximize", "Maximizar"),
+    ("tile_almost_maximize", "Quase Maximizar"),
+    ("tile_center", "Centralizar"),
+    ("tile_maximize_height", "Maximizar Altura"),
+    ("tile_maximize_width", "Maximizar Largura"),
+    ("tile_larger", "Maior"),
+    ("tile_smaller", "Menor"),
+    ("tile_next_display", "Mover para o Próximo Monitor"),
+    ("tile_prev_display", "Mover para o Monitor Anterior"),
+    ("tile_restore", "Restaurar"),
 ];
 
 pub fn action_label(id: &str) -> &str {
@@ -1165,6 +1199,8 @@ pub struct Config {
     pub clipboard_menu: bool,
     #[serde(default)]
     pub clipboard: ClipboardPrefs,
+    #[serde(default)]
+    pub tiling: TilingPrefs,
     pub keyboard: Keyboard,
     pub pointer: Pointer,
     pub touchpad: Touchpad,
@@ -1298,6 +1334,30 @@ pub fn default_shortcuts() -> Vec<Shortcut> {
         ("zoom_out", "Super+Alt+minus"),
         ("invert_colors", "Ctrl+Super+Alt+8"),
         ("quit", "Ctrl+Alt+BackSpace"),
+        // Arranging windows: only the ones that take no key of another shortcut come set.
+        ("tile_left_half", "Super+Left"),
+        ("tile_right_half", "Super+Right"),
+        ("tile_top_half", ""),
+        ("tile_bottom_half", ""),
+        ("tile_top_left", ""),
+        ("tile_top_right", ""),
+        ("tile_bottom_left", ""),
+        ("tile_bottom_right", ""),
+        ("tile_first_third", ""),
+        ("tile_center_third", ""),
+        ("tile_last_third", ""),
+        ("tile_first_two_thirds", ""),
+        ("tile_last_two_thirds", ""),
+        ("tile_maximize", ""),
+        ("tile_almost_maximize", ""),
+        ("tile_center", ""),
+        ("tile_maximize_height", ""),
+        ("tile_maximize_width", ""),
+        ("tile_larger", ""),
+        ("tile_smaller", ""),
+        ("tile_next_display", ""),
+        ("tile_prev_display", ""),
+        ("tile_restore", "Super+Down"),
     ]
     .into_iter()
     .map(|(a, k)| Shortcut { action: a.into(), keys: k.into() })
@@ -1488,6 +1548,7 @@ impl Default for Config {
             wifi_menu: true,
             clipboard_menu: true,
             clipboard: ClipboardPrefs::default(),
+            tiling: TilingPrefs::default(),
             clock: Clock::default(),
             access: Access::default(),
             saver: Saver::default(),
@@ -1616,7 +1677,10 @@ impl Config {
         }
         for d in default_shortcuts() {
             if !self.shortcuts.iter().any(|s| s.action == d.action) {
-                self.shortcuts.push(d);
+                // A key the person already gave to something else stays theirs: the new
+                // action comes without a shortcut.
+                let taken = !d.keys.is_empty() && self.shortcuts.iter().any(|s| s.keys.eq_ignore_ascii_case(&d.keys));
+                self.shortcuts.push(if taken { Shortcut { action: d.action, keys: String::new() } } else { d });
                 added = true;
             }
         }
