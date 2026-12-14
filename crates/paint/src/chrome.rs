@@ -2475,6 +2475,19 @@ pub fn lock_osd_size(fonts: &Fonts, key: LockKey, word: &str) -> (f32, f32) {
     ((20.0 + LOCK_OSD_ICON + 14.0 + text + 22.0).ceil(), LOCK_OSD_H)
 }
 
+pub fn text_osd_size(fonts: &Fonts, text: &str) -> (f32, f32) {
+    ((fonts.measure(text, 18.0, false) + 48.0).ceil(), 52.0)
+}
+
+/// A short notice in the same black glass as the lock keys' ("Nothing left to paste").
+pub fn text_osd(fonts: &Fonts, text: &str, scale: f32) -> Option<Canvas> {
+    let (w, h) = text_osd_size(fonts, text);
+    let mut c = gpu_canvas(w, h, scale)?;
+    c.fill(rrect(0.0, 0.0, w, h, LOCK_OSD_RADIUS), &solid(rgba(0, 0, 0, 150)));
+    fonts.draw(&mut c, text, 24.0, h / 2.0 + 6.5, 18.0, false, rgba(255, 255, 255, 240));
+    Some(c)
+}
+
 /// The notice of a lock key switched: black glass, white sign and word.
 pub fn lock_osd(fonts: &Fonts, key: LockKey, word: &str, scale: f32) -> Option<Canvas> {
     let (w, h) = lock_osd_size(fonts, key, word);
@@ -2864,6 +2877,11 @@ fn qs_footer(c: &mut Canvas, fonts: &Fonts, actions: &[(String, String)], x: f32
     }
 }
 
+thread_local! {
+    /// Shadows of the modern Quick Search panel, by size.
+    static QSM_SHADOWS: std::cell::RefCell<Vec<((u32, u32, u32), std::rc::Rc<Canvas>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A Busca Rápida do Moderno: um campo grande no centro da tela e os resultados embaixo,
 /// numa peça arredondada com sombra macia (o escuro vem do `PanelStyle`).
 fn quick_search_modern(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) -> Option<Canvas> {
@@ -2873,8 +2891,27 @@ fn quick_search_modern(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) ->
     let m = QSM_SHADOW;
     let mut c = gpu_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
     let _style = PanelStyle::begin(&mut c);
-    let s = ShadowSpec { blur: 22.0, offset_y: 8.0, radius: QSM_R, alpha: 0.30 };
-    if let Some(sh) = Canvas::shadow(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &s, scale) {
+    // The shadow only changes with the size of the panel: it is kept from one key (and one
+    // blink of the caret) to the next, not blurred again each time.
+    let key = (w.to_bits(), h.to_bits(), scale.to_bits());
+    let sh = QSM_SHADOWS.with(|k| {
+        let mut k = k.borrow_mut();
+        if let Some(i) = k.iter().position(|(q, _)| *q == key) {
+            return Some(k[i].1.clone());
+        }
+        let s = ShadowSpec { blur: 22.0, offset_y: 8.0, radius: QSM_R, alpha: 0.30 };
+        let mut sh = Canvas::shadow(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &s, scale)?;
+        // The GPU keeps it: sent once, not blended on the CPU at each key.
+        sh.freeze();
+        let sh = std::rc::Rc::new(sh);
+        // One per number of rows, at most.
+        if k.len() >= 24 {
+            k.remove(0);
+        }
+        k.push((key, sh.clone()));
+        Some(sh)
+    });
+    if let Some(sh) = sh {
         c.draw_canvas(&sh, 0.0, 0.0);
     }
     let (x0, y0) = (m, m);

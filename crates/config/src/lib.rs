@@ -48,6 +48,76 @@ pub struct SearchPrefs {
     pub favorites: Vec<String>,
 }
 
+/// The clipboard history: whether it is kept between sessions and whose copies stay out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardPrefs {
+    /// "memory" (only while the session lasts, the default), or for how long it is kept on
+    /// disk: "1d", "1w", "1m", "3m", "forever".
+    pub keep: String,
+    /// Apps (a piece of their id, such as "keepass") whose copies are never kept.
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for ClipboardPrefs {
+    fn default() -> Self {
+        Self { keep: "memory".into(), excluded_apps: Vec::new() }
+    }
+}
+
+/// The choices of `ClipboardPrefs::keep`, in the order the Preferences show them.
+pub const CLIPBOARD_KEEP: [&str; 6] = ["memory", "1d", "1w", "1m", "3m", "forever"];
+
+impl ClipboardPrefs {
+    /// Whether the history goes to disk.
+    pub fn on_disk(&self) -> bool {
+        self.keep != "memory" && CLIPBOARD_KEEP.contains(&self.keep.as_str())
+    }
+
+    /// For how many seconds a copy is kept (None: no limit, or only in memory).
+    pub fn keep_secs(&self) -> Option<u64> {
+        const DAY: u64 = 86_400;
+        match self.keep.as_str() {
+            "1d" => Some(DAY),
+            "1w" => Some(7 * DAY),
+            "1m" => Some(30 * DAY),
+            "3m" => Some(90 * DAY),
+            _ => None,
+        }
+    }
+
+    /// Whether the copies of the app are left out.
+    pub fn excludes(&self, app_id: &str) -> bool {
+        let app = app_id.to_lowercase();
+        !app.is_empty() && self.excluded_apps.iter().map(|e| e.trim().to_lowercase()).any(|e| !e.is_empty() && app.contains(&e))
+    }
+}
+
+#[cfg(test)]
+mod clipboard_prefs_tests {
+    use super::*;
+
+    #[test]
+    fn the_history_stays_in_memory_unless_chosen() {
+        let c = Config::default();
+        assert!(!c.clipboard.on_disk() && c.clipboard.keep_secs().is_none());
+        let week = ClipboardPrefs { keep: "1w".into(), ..Default::default() };
+        assert!(week.on_disk());
+        assert_eq!(week.keep_secs(), Some(604_800));
+        let ever = ClipboardPrefs { keep: "forever".into(), ..Default::default() };
+        assert!(ever.on_disk() && ever.keep_secs().is_none());
+        // An unknown word is the default: memory only.
+        assert!(!ClipboardPrefs { keep: "x".into(), ..Default::default() }.on_disk());
+    }
+
+    #[test]
+    fn excluded_apps_by_a_piece_of_the_id() {
+        let c = ClipboardPrefs { excluded_apps: vec!["KeePass".into(), " ".into()], ..Default::default() };
+        assert!(c.excludes("org.keepassxc.KeePassXC"));
+        assert!(!c.excludes("org.mozilla.firefox") && !c.excludes(""));
+    }
+}
+
 /// A named entry of the Quick Search (a web shortcut, a command, a nickname).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1024,6 +1094,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("screenshot", "Captura de tela"),
     ("screenshot_area", "Captura de uma área"),
     ("clipboard_history", "Histórico da área de transferência"),
+    ("paste_sequence", "Colar em sequência"),
     ("record_screen", "Gravar a tela"),
     ("record_area", "Gravar uma área"),
     ("record_toggle", "Gravação de tela: abrir ou parar"),
@@ -1092,6 +1163,8 @@ pub struct Config {
     /// The clipboard history in the menu bar.
     #[serde(default = "yes")]
     pub clipboard_menu: bool,
+    #[serde(default)]
+    pub clipboard: ClipboardPrefs,
     pub keyboard: Keyboard,
     pub pointer: Pointer,
     pub touchpad: Touchpad,
@@ -1212,6 +1285,7 @@ pub fn default_shortcuts() -> Vec<Shortcut> {
         ("screenshot", "Shift+Super+3"),
         ("screenshot_area", "Shift+Super+4"),
         ("clipboard_history", "Shift+Super+V"),
+        ("paste_sequence", ""),
         ("record_screen", "Alt+Shift+Super+3"),
         ("record_area", "Alt+Shift+Super+4"),
         ("record_toggle", "Shift+Super+5"),
@@ -1413,6 +1487,7 @@ impl Default for Config {
             sound: Sound::default(),
             wifi_menu: true,
             clipboard_menu: true,
+            clipboard: ClipboardPrefs::default(),
             clock: Clock::default(),
             access: Access::default(),
             saver: Saver::default(),
