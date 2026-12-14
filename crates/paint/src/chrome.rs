@@ -3608,22 +3608,23 @@ const FAN_LABEL: f32 = 230.0;
 pub const FAN_MAX: usize = 12;
 
 /// O quanto o leque se curva (sem nada no caminho; perto da borda da tela, menos).
-pub const FAN_BEND: f32 = 1.25;
+pub const FAN_BEND: f32 = 0.45;
 
 /// Quanto o leque se curva para a direita na posição `s` (0 = junto do Dock).
 fn fan_dx(s: f32, bend: f32) -> f32 {
     bend * s.max(0.0).powf(2.0)
 }
 
-/// Espaço em cima do painel para os nomes do alto, quase em pé.
-const FAN_TILT_PAD: f32 = 230.0;
+/// Room above the panel for the names at the top, which lean a little.
+const FAN_TILT_PAD: f32 = 64.0;
 
-/// A inclinação (graus, no sentido do relógio) do item na posição `s` de `slots` (o ícone
-/// e o nome juntos, como uma peça só): gira em volta do centro do ícone como os raios de uma roleta, quase deitado junto do Dock e cada vez mais
-/// em pé para o alto (uns 69° no último), acelerando no fim. Sem curva, deitado.
+/// The lean (degrees, clockwise) of the item at position `s` (icon and name as one piece,
+/// turning on the centre of the icon): each item follows the curve of the fan at its place —
+/// lying beside the Dock and leaning gently towards the top (about 11° at the twelfth), as the
+/// fan it was modelled on. No curve, no lean.
 pub fn fan_label_tilt(s: f32, slots: usize, bend: f32) -> f32 {
-    let f = (s.max(0.0) / slots.max(1) as f32).min(1.0);
-    (35.0 * f + 34.0 * f.powi(6)) * (bend / FAN_BEND).clamp(0.0, 1.0)
+    let s = s.max(0.0).min(slots.max(1) as f32);
+    (2.0 * bend.max(0.0) * s / FAN_STEP).atan().to_degrees()
 }
 
 /// O centro do ícone na posição `s` (o eixo em que o item gira).
@@ -3743,7 +3744,7 @@ pub fn stack_fan_size(slots: usize, bend: f32) -> (f32, f32) {
 }
 
 /// O leque: os itens um sobre o outro, do Dock para cima, numa curva leve para a
-/// direita, cada um com o nome numa etiqueta escura à esquerda (azul sob o mouse), e
+/// direita, cada um com o nome numa etiqueta à esquerda (branca; preta no moderno escuro; azul sob o mouse), e
 /// no alto "Abrir no Arquivos" (ou "Mais N no Arquivos"). `off` é o primeiro item à
 /// vista, com fração enquanto rola (os itens deslizam pela curva e somem nas pontas);
 /// `t` (0 a 1) abre o leque a partir do ícone. The pieces of the frame, bottom first: the
@@ -3766,12 +3767,20 @@ pub fn fan_pieces(fonts: &Fonts, items: &[StackEntry], slots: usize, bend: f32, 
         let (px, py) = fan_pivot(slots, bend, s);
         let (t_lbl, lw) = fan_label(fonts, label);
         const PAD: f32 = 3.0;
-        let lkey = format!("L\u{1}{t_lbl}\u{1}{on}");
+        // The label: white with black text; black with white text only in the modern dark
+        // look (blue with white text under the mouse, in every look).
+        let night = crate::theme::modern() && crate::theme::dark();
+        let lkey = format!("L\u{1}{t_lbl}\u{1}{on}\u{1}{night}");
         let nome = fan_piece(&lkey, k, lw + 2.0 * PAD, 20.0 + 2.0 * PAD, &|it: &mut Canvas| {
-            // A etiqueta: escura e translúcida (azul sob o mouse), com uma sombra leve.
-            it.fill(rrect(PAD, PAD + 1.0, lw, 20.0, 10.0), &solid(rgba(0, 0, 0, 50)));
-            it.fill(rrect(PAD, PAD, lw, 20.0, 10.0), &solid(if on { rgba(38, 112, 232, 240) } else { rgba(32, 32, 34, 205) }));
-            fonts.draw(it, &t_lbl, PAD + 9.0, PAD + 14.5, 12.0, false, Color::WHITE);
+            let (back, ink) = match (on, night) {
+                (true, _) => (rgba(38, 112, 232, 240), Color::WHITE),
+                (false, true) => (rgba(24, 24, 26, 225), Color::WHITE),
+                (false, false) => (rgba(250, 250, 252, 238), rgba(20, 20, 22, 255)),
+            };
+            // A light shadow under it.
+            it.fill(rrect(PAD, PAD + 1.0, lw, 20.0, 10.0), &solid(rgba(0, 0, 0, if night { 50 } else { 38 })));
+            it.fill(rrect(PAD, PAD, lw, 20.0, 10.0), &solid(back));
+            fonts.draw(it, &t_lbl, PAD + 9.0, PAD + 14.5, 12.0, false, ink);
         });
         let ikey = format!("I\u{1}{key}");
         let pic = fan_piece(&ikey, k, FAN_ICON + 2.0 * PAD, FAN_ICON + 2.0 * PAD, &|it: &mut Canvas| icon(it, PAD, PAD));
@@ -3924,12 +3933,19 @@ mod fan_tilt_tests {
         let n = 12;
         assert!(fan_label_tilt(0.0, n, FAN_BEND).abs() < 0.5);
         let mid = fan_label_tilt(6.0, n, FAN_BEND);
-        assert!((15.0..=24.0).contains(&mid), "meio: {mid}°");
+        assert!((4.0..=8.0).contains(&mid), "middle: {mid}°");
         let top = fan_label_tilt(12.0, n, FAN_BEND);
-        assert!((64.0..=72.0).contains(&top), "topo: {top}°");
-        // Cada um mais em pé que o de baixo, e mais depressa no alto.
-        let d = |a: f32, b: f32| fan_label_tilt(b, n, FAN_BEND) - fan_label_tilt(a, n, FAN_BEND);
-        assert!(d(10.0, 11.0) > d(1.0, 2.0));
+        assert!((9.0..=13.0).contains(&top), "top: {top}°");
+        // Each one leans a little more than the one below, never jumping.
+        for k in 0..12 {
+            let d = fan_label_tilt(k as f32 + 1.0, n, FAN_BEND) - fan_label_tilt(k as f32, n, FAN_BEND);
+            assert!(d > 0.0 && d < 1.5, "step {k}: {d}°");
+        }
+        // The fan goes little to the side: about an icon and a half at the top.
+        assert!((50.0..=80.0).contains(&fan_dx(12.0, FAN_BEND)));
+        // Squeezed against the edge of the screen it leans less; straight, not at all.
+        assert!(fan_label_tilt(12.0, n, 0.2) < top);
+        assert_eq!(fan_label_tilt(12.0, n, 0.0), 0.0);
     }
 
     #[test]
