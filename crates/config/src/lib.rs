@@ -655,11 +655,14 @@ pub struct Keyboard {
     pub repeat_delay: u32,
     /// Repetições por segundo.
     pub repeat_rate: u32,
+    /// A notice on the screen when Caps Lock, Num Lock or Scroll Lock is switched.
+    #[serde(default = "yes")]
+    pub lock_notice: bool,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { layout: "br".into(), variant: String::new(), input_menu: vec!["br".into(), "us".into()], extra_layouts: Vec::new(), show_input_menu: false, repeat_delay: 300, repeat_rate: 30 }
+        Self { layout: "br".into(), variant: String::new(), input_menu: vec!["br".into(), "us".into()], extra_layouts: Vec::new(), show_input_menu: false, repeat_delay: 300, repeat_rate: 30, lock_notice: true }
     }
 }
 

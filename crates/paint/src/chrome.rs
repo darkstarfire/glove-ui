@@ -2444,6 +2444,87 @@ pub fn osd(kind: OsdKind, level: f32, muted: bool, alpha: f32, scale: f32) -> Op
     Some(c)
 }
 
+/// A lock key of the keyboard (the notice on the screen when one is switched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockKey {
+    Caps,
+    Num,
+    Scroll,
+}
+
+impl LockKey {
+    /// The name printed on the key (the same in every language).
+    pub fn label(self) -> &'static str {
+        match self {
+            LockKey::Caps => "Caps Lock",
+            LockKey::Num => "Num Lock",
+            LockKey::Scroll => "Scroll Lock",
+        }
+    }
+}
+
+pub const LOCK_OSD_H: f32 = 72.0;
+/// The corners of the notice: the same radius as a window of the modern look.
+pub const LOCK_OSD_RADIUS: f32 = 10.0;
+const LOCK_OSD_ICON: f32 = 40.0;
+const LOCK_OSD_WORD: f32 = 34.0;
+
+/// Size of the lock key notice with `word` ("ON", "OFF") beside the key's sign.
+pub fn lock_osd_size(fonts: &Fonts, key: LockKey, word: &str) -> (f32, f32) {
+    let text = fonts.measure(word, LOCK_OSD_WORD, false).max(fonts.measure(key.label(), 12.0, false));
+    ((20.0 + LOCK_OSD_ICON + 14.0 + text + 22.0).ceil(), LOCK_OSD_H)
+}
+
+/// The notice of a lock key switched: black glass, white sign and word.
+pub fn lock_osd(fonts: &Fonts, key: LockKey, word: &str, scale: f32) -> Option<Canvas> {
+    let (w, h) = lock_osd_size(fonts, key, word);
+    let mut c = gpu_canvas(w, h, scale)?;
+    c.fill(rrect(0.0, 0.0, w, h, LOCK_OSD_RADIUS), &solid(rgba(0, 0, 0, 150)));
+    let white = rgba(255, 255, 255, 240);
+    let s = LOCK_OSD_ICON;
+    let (x, y) = (20.0, (h - s) / 2.0);
+    match key {
+        LockKey::Caps => {
+            // An arrow pointing up over a bar, in outline.
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(x + s * 0.5, y + 1.5);
+            pb.line_to(x + s - 2.0, y + s * 0.48);
+            pb.line_to(x + s * 0.72, y + s * 0.48);
+            pb.line_to(x + s * 0.72, y + s * 0.70);
+            pb.line_to(x + s * 0.28, y + s * 0.70);
+            pb.line_to(x + s * 0.28, y + s * 0.48);
+            pb.line_to(x + 2.0, y + s * 0.48);
+            pb.close();
+            c.stroke_round(pb.finish(), &solid(white), 3.0);
+            c.stroke(rrect(x + s * 0.28, y + s * 0.82, s * 0.44, s * 0.16, 1.0), &solid(white), 3.0);
+        }
+        LockKey::Num => {
+            // A key with the 1 of the number pad.
+            c.stroke(rrect(x + 2.0, y + 2.0, s - 4.0, s - 4.0, 7.0), &solid(white), 3.0);
+            let tw = fonts.measure("1", 24.0, true);
+            fonts.draw(&mut c, "1", x + (s - tw) / 2.0, y + s * 0.5 + 8.5, 24.0, true, white);
+        }
+        LockKey::Scroll => {
+            // A key with an arrow going down to a line.
+            c.stroke(rrect(x + 2.0, y + 2.0, s - 4.0, s - 4.0, 7.0), &solid(white), 3.0);
+            let mut pb = tiny_skia::PathBuilder::new();
+            let cx = x + s / 2.0;
+            pb.move_to(cx, y + s * 0.24);
+            pb.line_to(cx, y + s * 0.60);
+            pb.move_to(cx - s * 0.15, y + s * 0.46);
+            pb.line_to(cx, y + s * 0.61);
+            pb.line_to(cx + s * 0.15, y + s * 0.46);
+            pb.move_to(cx - s * 0.18, y + s * 0.75);
+            pb.line_to(cx + s * 0.18, y + s * 0.75);
+            c.stroke_round(pb.finish(), &solid(white), 3.0);
+        }
+    }
+    let tx = x + s + 14.0;
+    fonts.draw(&mut c, key.label(), tx + 1.0, 23.0, 12.0, false, rgba(255, 255, 255, 190));
+    fonts.draw(&mut c, word, tx, h - 15.0, LOCK_OSD_WORD, false, white);
+    Some(c)
+}
+
 // ---------------------------------------------------------------------------
 // Tela bloqueada
 // ---------------------------------------------------------------------------
