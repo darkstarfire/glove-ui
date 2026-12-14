@@ -658,11 +658,14 @@ pub struct Keyboard {
     /// A notice on the screen when Caps Lock, Num Lock or Scroll Lock is switched.
     #[serde(default = "yes")]
     pub lock_notice: bool,
+    /// Num Lock on when the session starts.
+    #[serde(default)]
+    pub num_lock: bool,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self { layout: "br".into(), variant: String::new(), input_menu: vec!["br".into(), "us".into()], extra_layouts: Vec::new(), show_input_menu: false, repeat_delay: 300, repeat_rate: 30, lock_notice: true }
+        Self { layout: "br".into(), variant: String::new(), input_menu: vec!["br".into(), "us".into()], extra_layouts: Vec::new(), show_input_menu: false, repeat_delay: 300, repeat_rate: 30, lock_notice: true, num_lock: false }
     }
 }
 
