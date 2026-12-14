@@ -32,13 +32,74 @@ pub struct SearchPrefs {
     pub apps: bool,
     pub prefs: bool,
     pub files: bool,
+    /// Sums and conversions typed in the search line.
+    pub calculator: bool,
+    /// System actions (lock, sleep, volume…) found by name.
+    pub system: bool,
     /// Pastas que a busca não olha (Privacidade).
     pub excluded: Vec<String>,
+    /// Web shortcuts: a name and an address, with `{texto}` where what is typed goes.
+    pub links: Vec<SearchEntry>,
+    /// Commands of the user: a name and a shell line, with `{texto}` for what is typed.
+    pub commands: Vec<SearchEntry>,
+    /// Nicknames of results: (`name`, the id of the result in `value`).
+    pub aliases: Vec<SearchEntry>,
+    /// Ids of the results shown while nothing is typed.
+    pub favorites: Vec<String>,
+}
+
+/// A named entry of the Quick Search (a web shortcut, a command, a nickname).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchEntry {
+    pub name: String,
+    pub value: String,
 }
 
 impl Default for SearchPrefs {
     fn default() -> Self {
-        Self { apps: true, prefs: true, files: true, excluded: Vec::new() }
+        Self { apps: true, prefs: true, files: true, calculator: true, system: true, excluded: Vec::new(), links: Vec::new(), commands: Vec::new(), aliases: Vec::new(), favorites: Vec::new() }
+    }
+}
+
+/// `template` with what was typed in the place of `{texto}` (or `{text}`), each piece
+/// passed through `quote`; a template without the mark stays as it is.
+pub fn fill_search_template(template: &str, typed: &str, quote: impl Fn(&str) -> String) -> String {
+    template.replace("{texto}", &quote(typed)).replace("{text}", &quote(typed))
+}
+
+/// Percent-encoding for an address (what `{texto}` becomes in a web shortcut).
+pub fn url_quote(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Single quotes for the shell (what `{texto}` becomes in a command of the user).
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod search_template_tests {
+    use super::*;
+
+    #[test]
+    fn what_is_typed_goes_into_the_template() {
+        assert_eq!(fill_search_template("https://pt.wikipedia.org/wiki/{texto}", "tigre branco", url_quote), "https://pt.wikipedia.org/wiki/tigre%20branco");
+        assert_eq!(fill_search_template("https://a.example/?q={text}", "a&b=ç", url_quote), "https://a.example/?q=a%26b%3D%C3%A7");
+        assert_eq!(fill_search_template("notify-send {texto}", "it's; rm -rf ~", shell_quote), "notify-send 'it'\\''s; rm -rf ~'");
+        assert_eq!(fill_search_template("uptime", "x", shell_quote), "uptime");
+    }
+
+    #[test]
+    fn the_lists_of_the_search_are_kept() {
+        let mut c = Config::default();
+        c.search.links.push(SearchEntry { name: "wiki".into(), value: "https://pt.wikipedia.org/wiki/{texto}".into() });
+        c.search.favorites.push("sys:lock".into());
+        let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.search, c.search);
+        // A file from before these lists: the defaults.
+        let old: Config = toml::from_str("[search]\napps = false\n").unwrap();
+        assert!(!old.search.apps && old.search.system && old.search.links.is_empty());
     }
 }
 

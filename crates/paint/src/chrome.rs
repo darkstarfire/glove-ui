@@ -2769,6 +2769,28 @@ pub struct QsRow {
     pub section: Option<String>,
     pub icon: Icon,
     pub name: String,
+    /// A note at the right end of the row, in grey (the folder of a file, the answer of a
+    /// sum, the shortcut of an action).
+    pub detail: Option<String>,
+}
+
+/// What the Quick Search panel shows: the field, the rows of the screen in use and the
+/// strip of actions at the bottom.
+pub struct QsPanel<'a> {
+    pub query: &'a str,
+    /// The name of the screen: the title of the classic panel and the hint of the empty
+    /// field in the Modern one.
+    pub title: &'a str,
+    pub caret: bool,
+    pub rows: &'a [QsRow],
+    pub selected: Option<usize>,
+    pub searching: bool,
+    /// Rows (or the "nothing found" line) under the field; off for the bare field.
+    pub listed: bool,
+    /// The line shown when there are no rows.
+    pub empty: &'a str,
+    /// The actions of the chosen row: (keys, what they do). Empty: no strip.
+    pub footer: &'a [(String, String)],
 }
 
 pub const QS_W: f32 = 430.0;
@@ -2776,6 +2798,7 @@ const QS_HEADER: f32 = 38.0;
 const QS_ROW_H: f32 = 21.0;
 const QS_LABEL_W: f32 = 118.0;
 const QS_PAD: f32 = 6.0;
+const QS_FOOTER: f32 = 22.0;
 
 /// Busca Rápida no Moderno: no centro da tela, campo grande e cantos arredondados.
 const QSM_W: f32 = 640.0;
@@ -2784,6 +2807,7 @@ const QSM_ROW_H: f32 = 28.0;
 const QSM_PAD: f32 = 8.0;
 const QSM_SHADOW: f32 = 30.0;
 const QSM_R: f32 = 12.0;
+const QSM_FOOTER: f32 = 30.0;
 
 /// (cabeçalho, linha, margem) da aparência atual.
 fn qs_metrics() -> (f32, f32, f32) {
@@ -2800,16 +2824,12 @@ pub fn quick_search_margin() -> (f32, f32) {
     if crate::theme::modern() { (QSM_SHADOW, QSM_SHADOW) } else { (MENU_SHADOW as f32, 0.0) }
 }
 
-/// Altura do conteúdo do painel.
-pub fn quick_search_height(rows: usize, query_empty: bool, none: bool) -> f32 {
+/// Altura do conteúdo do painel: `listed` rows under the field (one line when there are
+/// none) and the strip of actions when `footer`.
+pub fn quick_search_height(rows: usize, listed: bool, footer: bool) -> f32 {
     let (head, row, pad) = qs_metrics();
-    if query_empty {
-        head
-    } else if none {
-        head + 2.0 * pad + row
-    } else {
-        head + 2.0 * pad + rows as f32 * row
-    }
+    let foot = if footer { if crate::theme::modern() { QSM_FOOTER } else { QS_FOOTER } } else { 0.0 };
+    if listed { head + 2.0 * pad + rows.max(1) as f32 * row + foot } else { head + foot }
 }
 
 /// Linha sob o y do conteúdo.
@@ -2819,12 +2839,37 @@ pub fn quick_search_row_at(rows: usize, y: f32) -> Option<usize> {
     (i >= 0.0 && (i as usize) < rows).then_some(i as usize)
 }
 
+/// The strip of actions: "↩ Abrir   Ctrl+↩ Mostrar no Arquivos", from the right end.
+fn qs_footer(c: &mut Canvas, fonts: &Fonts, actions: &[(String, String)], x: f32, y: f32, w: f32, h: f32, px: f32, ink: Color, key_bg: Color) {
+    // The first ones are the ones that matter: when not all fit, the last ones go.
+    let width = |(keys, what): &(String, String)| fonts.measure(keys, px - 1.0, true) + 10.0 + 6.0 + fonts.measure(what, px, false) + 14.0;
+    let mut fit = 0;
+    let mut used = 0.0;
+    for a in actions {
+        used += width(a);
+        if used - 14.0 > w - 20.0 {
+            break;
+        }
+        fit += 1;
+    }
+    let mut right = x + w - 12.0;
+    for (keys, what) in actions[..fit].iter().rev() {
+        let (kw, ww) = (fonts.measure(keys, px - 1.0, true) + 10.0, fonts.measure(what, px, false));
+        let base = y + h / 2.0 + px * 0.36;
+        fonts.draw(c, what, right - ww, base, px, false, ink);
+        let kx = right - ww - 6.0 - kw;
+        c.fill(rrect(kx, y + h / 2.0 - (px + 5.0) / 2.0, kw, px + 5.0, 4.0), &solid(key_bg));
+        fonts.draw(c, keys, kx + 5.0, base - 0.5, px - 1.0, true, ink);
+        right = kx - 14.0;
+    }
+}
+
 /// A Busca Rápida do Moderno: um campo grande no centro da tela e os resultados embaixo,
 /// numa peça arredondada com sombra macia (o escuro vem do `PanelStyle`).
-#[allow(clippy::too_many_arguments)]
-fn quick_search_modern(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, rows: &[QsRow], selected: Option<usize>, searching: bool, scale: f32) -> Option<Canvas> {
+fn quick_search_modern(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) -> Option<Canvas> {
+    let (query, rows) = (p.query, p.rows);
     let none = rows.is_empty();
-    let (w, h) = (QSM_W, quick_search_height(rows.len(), query.is_empty(), none).ceil());
+    let (w, h) = (QSM_W, quick_search_height(rows.len(), p.listed, !p.footer.is_empty()).ceil());
     let m = QSM_SHADOW;
     let mut c = gpu_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
     let _style = PanelStyle::begin(&mut c);
@@ -2836,31 +2881,32 @@ fn quick_search_modern(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, r
     c.fill(rrect(x0, y0, w, h, QSM_R), &solid(rgba(246, 246, 248, 250)));
     // O campo: a lupa e o texto grandes, sem moldura (o painel é o campo).
     let ink = rgba(25, 25, 28, 255);
+    let grey = rgba(130, 130, 136, 255);
     magnifier_glyph(&mut c, x0 + 18.0, y0 + 15.0, 22.0, rgba(120, 120, 126, 255));
     let tx = x0 + 54.0;
     let px = 22.0;
     let fw = w - 54.0 - 46.0;
     if query.is_empty() {
-        fonts.draw(&mut c, tr!("Busca Rápida"), tx, y0 + 34.0, px, false, rgba(160, 160, 166, 255));
+        fonts.draw(&mut c, p.title, tx, y0 + 34.0, px, false, rgba(160, 160, 166, 255));
     }
     let mut shown = query.to_string();
     while fonts.measure(&shown, px, false) > fw && !shown.is_empty() {
         shown.remove(0);
     }
     fonts.draw(&mut c, &shown, tx, y0 + 34.0, px, false, ink);
-    if caret {
+    if p.caret {
         let cx = tx + fonts.measure(&shown, px, false) + 1.0;
         c.fill_rect(cx, y0 + 14.0, 1.5, 25.0, &solid(theme.accent));
     }
-    if searching {
+    if p.searching {
         spinner(&mut c, x0 + w - 26.0, y0 + QSM_HEADER / 2.0, 8.0, 0.0, rgba(120, 120, 126, 255));
     }
-    if !query.is_empty() {
+    if p.listed {
         c.hline(x0, y0 + QSM_HEADER - 0.5, w, rgba(218, 218, 222, 255));
         let label_w = rows.iter().filter_map(|r| r.section.as_ref()).map(|t| fonts.measure(t, 11.0, true) + 30.0).fold(QS_LABEL_W, f32::max);
         let top = y0 + QSM_HEADER + QSM_PAD;
         if none {
-            fonts.draw(&mut c, tr!("Nenhum resultado"), x0 + label_w + 28.0, top + 19.0, 14.0, false, rgba(130, 130, 136, 255));
+            fonts.draw(&mut c, p.empty, x0 + label_w + 28.0, top + 19.0, 14.0, false, grey);
         }
         for (i, r) in rows.iter().enumerate() {
             let y = top + i as f32 * QSM_ROW_H;
@@ -2869,29 +2915,40 @@ fn quick_search_modern(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, r
                     c.hline(x0 + 14.0, y - 0.5, w - 28.0, rgba(228, 228, 232, 255));
                 }
                 let sw = fonts.measure(sec, 11.0, true);
-                fonts.draw(&mut c, sec, x0 + label_w - 16.0 - sw, y + 18.0, 11.0, true, rgba(130, 130, 136, 255));
+                fonts.draw(&mut c, sec, x0 + label_w - 16.0 - sw, y + 18.0, 11.0, true, grey);
             }
-            let sel = selected == Some(i);
+            let sel = p.selected == Some(i);
             if sel {
                 c.fill(rrect(x0 + label_w - 8.0, y + 1.0, w - label_w + 8.0 - 10.0, QSM_ROW_H - 2.0, 6.0), &solid(theme.accent));
             }
             icons::draw_bare(&mut c, fonts, r.icon, x0 + label_w, y + 4.0, 20.0, None);
-            let max = w - label_w - 44.0;
+            let mut max = w - label_w - 44.0;
+            if let Some(d) = &r.detail {
+                let d = fonts.ellipsize(d, 12.0, false, max * 0.5);
+                let dw = fonts.measure(&d, 12.0, false);
+                fonts.draw(&mut c, &d, x0 + w - 20.0 - dw, y + 18.5, 12.0, false, if sel { rgba(255, 255, 255, 215) } else { grey });
+                max -= dw + 14.0;
+            }
             let name = fonts.ellipsize(&r.name, 14.0, false, max);
             fonts.draw(&mut c, &name, x0 + label_w + 28.0, y + 19.0, 14.0, false, if sel { Color::WHITE } else { ink });
         }
+    }
+    if !p.footer.is_empty() {
+        let fy = y0 + h - QSM_FOOTER;
+        c.hline(x0, fy - 0.5, w, rgba(218, 218, 222, 255));
+        qs_footer(&mut c, fonts, p.footer, x0, fy, w, QSM_FOOTER, 12.0, rgba(100, 100, 106, 255), rgba(0, 0, 0, 20));
     }
     Some(c)
 }
 
 /// Painel da Busca Rápida com margem de sombra de menu (conteúdo em MENU_SHADOW, 0).
-#[allow(clippy::too_many_arguments)]
-pub fn quick_search(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, rows: &[QsRow], selected: Option<usize>, searching: bool, scale: f32) -> Option<Canvas> {
+pub fn quick_search(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) -> Option<Canvas> {
     if theme.modern {
-        return quick_search_modern(fonts, theme, query, caret, rows, selected, searching, scale);
+        return quick_search_modern(fonts, theme, p, scale);
     }
+    let (query, rows) = (p.query, p.rows);
     let none = rows.is_empty();
-    let (w, h) = (QS_W, quick_search_height(rows.len(), query.is_empty(), none).ceil());
+    let (w, h) = (QS_W, quick_search_height(rows.len(), p.listed, !p.footer.is_empty()).ceil());
     let m = MENU_SHADOW as f32;
     let mut c = gpu_canvas(w + 2.0 * m, h + m, scale)?;
     let _style = PanelStyle::begin(&mut c);
@@ -2908,34 +2965,39 @@ pub fn quick_search(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, rows
     let a = theme.accent;
     c.fill_rect(x0, 0.0, w, QS_HEADER, &vgrad(0.0, QS_HEADER, &[(0.0, lighten(a, 0.35)), (1.0, lighten(a, 0.05))]));
     c.hline(x0, QS_HEADER - 1.0, w, darken(a, 0.25));
-    fonts.draw(&mut c, tr!("Busca Rápida"), x0 + 12.0, 24.0, 13.0, true, Color::WHITE);
-    let (fx, fy, fw, fh) = (x0 + label_w, 8.0, w - label_w - 10.0, 22.0);
+    // The field starts after the title, whatever its length ("Buscar Arquivos").
+    let title = fonts.ellipsize(p.title, 13.0, true, w * 0.4);
+    fonts.draw(&mut c, &title, x0 + 12.0, 24.0, 13.0, true, Color::WHITE);
+    let fx = (x0 + 12.0 + fonts.measure(&title, 13.0, true) + 12.0).max(x0 + label_w);
+    let (fy, fw, fh) = (8.0, x0 + w - 10.0 - fx, 22.0);
     c.fill(rrect(fx, fy, fw, fh, fh / 2.0), &solid(Color::WHITE));
     c.stroke(rrect(fx + 0.5, fy + 0.5, fw - 1.0, fh - 1.0, fh / 2.0), &solid(darken(a, 0.35)), 1.0);
     magnifier_glyph(&mut c, fx + 7.0, fy + 5.0, 12.0, rgba(110, 110, 110, 255));
     let tx = fx + 25.0;
     let ink = rgba(20, 20, 20, 255);
+    let grey = rgba(110, 112, 118, 255);
     // Texto longo: mostra o fim (onde se digita).
     let mut shown = query.to_string();
     while fonts.measure(&shown, 13.0, false) > fw - 40.0 && !shown.is_empty() {
         shown.remove(0);
     }
     fonts.draw(&mut c, &shown, tx, fy + 15.5, 13.0, false, ink);
-    if caret {
+    if p.caret {
         let cx = tx + fonts.measure(&shown, 13.0, false) + 1.0;
         c.fill_rect(cx, fy + 4.0, 1.0, fh - 8.0, &solid(ink));
     }
-    if searching {
+    if p.searching {
         spinner(&mut c, fx + fw - 12.0, fy + fh / 2.0, 6.5, 0.0, rgba(110, 110, 110, 255));
     }
 
-    if !query.is_empty() {
+    let foot = if p.footer.is_empty() { 0.0 } else { QS_FOOTER };
+    if p.listed {
         let y0 = QS_HEADER + QS_PAD;
         if none {
-            fonts.draw(&mut c, tr!("Nenhum resultado"), x0 + label_w + 26.0, y0 + 15.0, 13.0, false, rgba(120, 120, 120, 255));
+            fonts.draw(&mut c, p.empty, x0 + label_w + 26.0, y0 + 15.0, 13.0, false, rgba(120, 120, 120, 255));
         }
         // Coluna das seções em cinza claro.
-        c.fill_rect(x0, QS_HEADER, label_w - 8.0, h - QS_HEADER, &solid(rgba(238, 240, 243, 255)));
+        c.fill_rect(x0, QS_HEADER, label_w - 8.0, h - QS_HEADER - foot, &solid(rgba(238, 240, 243, 255)));
         for (i, r) in rows.iter().enumerate() {
             let y = y0 + i as f32 * QS_ROW_H;
             if let Some(sec) = &r.section {
@@ -2943,23 +3005,29 @@ pub fn quick_search(fonts: &Fonts, theme: &Theme, query: &str, caret: bool, rows
                     c.hline(x0, y - 0.5, w, rgba(222, 224, 228, 255));
                 }
                 let sw = fonts.measure(sec, 11.0, true);
-                fonts.draw(&mut c, sec, x0 + label_w - 16.0 - sw, y + 14.5, 11.0, true, rgba(110, 112, 118, 255));
+                fonts.draw(&mut c, sec, x0 + label_w - 16.0 - sw, y + 14.5, 11.0, true, grey);
             }
-            let sel = selected == Some(i);
+            let sel = p.selected == Some(i);
             if sel {
                 c.fill_rect(x0 + label_w - 8.0, y, w - label_w + 8.0, QS_ROW_H, &solid(theme.menu_hot));
             }
             icons::draw_bare(&mut c, fonts, r.icon, x0 + label_w, y + 2.5, 16.0, None);
-            let mut name = r.name.clone();
-            let max = w - label_w - 34.0;
-            if fonts.measure(&name, 13.0, false) > max {
-                while fonts.measure(&format!("{name}…"), 13.0, false) > max && !name.is_empty() {
-                    name.pop();
-                }
-                name.push('…');
+            let mut max = w - label_w - 34.0;
+            if let Some(d) = &r.detail {
+                let d = fonts.ellipsize(d, 11.0, false, max * 0.5);
+                let dw = fonts.measure(&d, 11.0, false);
+                fonts.draw(&mut c, &d, x0 + w - 10.0 - dw, y + 14.5, 11.0, false, if sel { rgba(255, 255, 255, 215) } else { grey });
+                max -= dw + 12.0;
             }
+            let name = fonts.ellipsize(&r.name, 13.0, false, max);
             fonts.draw(&mut c, &name, x0 + label_w + 22.0, y + 15.0, 13.0, false, if sel { Color::WHITE } else { ink });
         }
+    }
+    if !p.footer.is_empty() {
+        let fy = h - QS_FOOTER;
+        c.fill_rect(x0, fy, w, QS_FOOTER, &solid(rgba(232, 234, 238, 255)));
+        c.hline(x0, fy, w, rgba(205, 208, 214, 255));
+        qs_footer(&mut c, fonts, p.footer, x0, fy, w, QS_FOOTER, 11.0, rgba(70, 72, 78, 255), rgba(0, 0, 0, 24));
     }
     c.stroke(rrect(x0, 0.0, w, h, 0.0), &solid(rgba(0, 0, 0, 70)), 1.0 / scale);
     Some(c)
