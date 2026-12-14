@@ -412,7 +412,7 @@ mod tests {
                     &|| crate::chrome::menubar(&f, &theme, 400.0, &titles, &[], "", Some(1), None, false, scale).map(|m| m.0),
                     &|| menu(&f, &theme, &items, Some(1), scale),
                     &|| menu_with_pointer(&f, &theme, &items, Some(2), 40.0, scale),
-                    &|| quick_search(&f, &theme, &crate::chrome::QsPanel { query: "glo", title: "", caret: true, rows: &[], selected: None, searching: false, listed: true, empty: "", footer: &[] }, scale),
+                    &|| quick_search(&f, &theme, &crate::chrome::QsPanel { query: "glo", title: "", caret: true, rows: &[], selected: None, searching: false, listed: true, empty: "", footer: &[], grid: None }, scale),
                 ];
                 for (k, piece) in pieces.iter().enumerate() {
                     set_chrome_gpu(false);

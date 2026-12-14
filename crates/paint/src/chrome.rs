@@ -2804,6 +2804,100 @@ pub struct QsPanel<'a> {
     pub empty: &'a str,
     /// The actions of the chosen row: (keys, what they do). Empty: no strip.
     pub footer: &'a [(String, String)],
+    /// A grid of characters in place of the rows (the "Emoji and Symbols" screen).
+    pub grid: Option<QsGrid<'a>>,
+}
+
+/// One cell of the grid: an emoji (the colour picture of the emoji font) or a symbol (a
+/// glyph of the text font).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QsCell {
+    pub text: String,
+    pub emoji: bool,
+}
+
+/// The grid of the Quick Search panel: the cells in sight (`qs_grid_cols()` per line, at
+/// most `QS_GRID_ROWS` lines), the chosen one and its name under the grid.
+pub struct QsGrid<'a> {
+    pub cells: &'a [QsCell],
+    pub selected: Option<usize>,
+    pub caption: &'a str,
+}
+
+/// Lines of the grid in sight.
+pub const QS_GRID_ROWS: usize = 6;
+const QS_GRID_CAPTION: f32 = 22.0;
+
+/// (side of a cell, margin at the sides) of the grid in the look in use.
+fn qs_grid_metrics() -> (f32, f32) {
+    if crate::theme::modern() { (44.0, 12.0) } else { (36.0, 8.0) }
+}
+
+/// Cells per line of the grid.
+pub fn qs_grid_cols() -> usize {
+    let (cell, margin) = qs_grid_metrics();
+    ((qs_w() - 2.0 * margin) / cell).floor() as usize
+}
+
+/// Height of the panel with a grid of `cells` cells in sight.
+pub fn quick_search_grid_height(cells: usize, footer: bool) -> f32 {
+    let (head, _, pad) = qs_metrics();
+    let (cell, _) = qs_grid_metrics();
+    let lines = cells.div_ceil(qs_grid_cols()).clamp(1, QS_GRID_ROWS);
+    let foot = if footer { if crate::theme::modern() { QSM_FOOTER } else { QS_FOOTER } } else { 0.0 };
+    head + 2.0 * pad + lines as f32 * cell + QS_GRID_CAPTION + foot
+}
+
+/// The cell of the grid under a point of the panel.
+pub fn quick_search_cell_at(cells: usize, x: f32, y: f32) -> Option<usize> {
+    let (head, _, pad) = qs_metrics();
+    let (cell, margin) = qs_grid_metrics();
+    let (col, line) = (((x - margin) / cell).floor(), ((y - head - pad) / cell).floor());
+    if col < 0.0 || line < 0.0 || col as usize >= qs_grid_cols() {
+        return None;
+    }
+    let i = line as usize * qs_grid_cols() + col as usize;
+    (i < cells).then_some(i)
+}
+
+fn qs_panel_height(p: &QsPanel) -> f32 {
+    match &p.grid {
+        Some(g) => quick_search_grid_height(g.cells.len(), !p.footer.is_empty()),
+        None => quick_search_height(p.rows.len(), p.listed, !p.footer.is_empty()),
+    }
+}
+
+/// The grid and the name of the chosen cell, from (`x0`, `top`).
+fn qs_grid(c: &mut Canvas, fonts: &Fonts, g: &QsGrid, empty: &str, x0: f32, top: f32, hot: Color, ink: Color, grey: Color) {
+    let (cell, margin) = qs_grid_metrics();
+    let cols = qs_grid_cols();
+    let scale = c.scale;
+    if g.cells.is_empty() {
+        fonts.draw(c, empty, x0 + margin + 8.0, top + 20.0, 13.0, false, grey);
+        return;
+    }
+    for (i, k) in g.cells.iter().enumerate().take(cols * QS_GRID_ROWS) {
+        let (x, y) = (x0 + margin + (i % cols) as f32 * cell, top + (i / cols) as f32 * cell);
+        let sel = g.selected == Some(i);
+        if sel {
+            c.fill(rrect(x + 1.0, y + 1.0, cell - 2.0, cell - 2.0, 6.0), &solid(hot));
+        }
+        let side = cell - 12.0;
+        // An emoji whose picture is not made yet stays empty until the next painting.
+        match k.emoji.then(|| crate::emoji::picture(&k.text, side, scale)) {
+            Some(Some(pic)) => c.draw_canvas(&pic, x + 6.0, y + 6.0),
+            Some(None) => {}
+            None => {
+                let px = cell * 0.5;
+                let tw = fonts.measure(&k.text, px, false);
+                fonts.draw(c, &k.text, x + (cell - tw) / 2.0, y + cell / 2.0 + px * 0.36, px, false, if sel { Color::WHITE } else { ink });
+            }
+        }
+    }
+    let lines = g.cells.len().div_ceil(cols).clamp(1, QS_GRID_ROWS);
+    let cy = top + lines as f32 * cell;
+    let caption = fonts.ellipsize(g.caption, 12.0, false, cols as f32 * cell - 16.0);
+    fonts.draw(c, &caption, x0 + margin + 8.0, cy + 16.0, 12.0, false, grey);
 }
 
 pub const QS_W: f32 = 430.0;
@@ -2887,7 +2981,7 @@ thread_local! {
 fn quick_search_modern(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) -> Option<Canvas> {
     let (query, rows) = (p.query, p.rows);
     let none = rows.is_empty();
-    let (w, h) = (QSM_W, quick_search_height(rows.len(), p.listed, !p.footer.is_empty()).ceil());
+    let (w, h) = (QSM_W, qs_panel_height(p).ceil());
     let m = QSM_SHADOW;
     let mut c = gpu_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
     let _style = PanelStyle::begin(&mut c);
@@ -2938,7 +3032,10 @@ fn quick_search_modern(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) ->
     if p.searching {
         spinner(&mut c, x0 + w - 26.0, y0 + QSM_HEADER / 2.0, 8.0, 0.0, rgba(120, 120, 126, 255));
     }
-    if p.listed {
+    if let Some(g) = &p.grid {
+        c.hline(x0, y0 + QSM_HEADER - 0.5, w, rgba(218, 218, 222, 255));
+        qs_grid(&mut c, fonts, g, p.empty, x0, y0 + QSM_HEADER + QSM_PAD, theme.accent, ink, grey);
+    } else if p.listed {
         c.hline(x0, y0 + QSM_HEADER - 0.5, w, rgba(218, 218, 222, 255));
         let label_w = rows.iter().filter_map(|r| r.section.as_ref()).map(|t| fonts.measure(t, 11.0, true) + 30.0).fold(QS_LABEL_W, f32::max);
         let top = y0 + QSM_HEADER + QSM_PAD;
@@ -2985,7 +3082,7 @@ pub fn quick_search(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) -> Op
     }
     let (query, rows) = (p.query, p.rows);
     let none = rows.is_empty();
-    let (w, h) = (QS_W, quick_search_height(rows.len(), p.listed, !p.footer.is_empty()).ceil());
+    let (w, h) = (QS_W, qs_panel_height(p).ceil());
     let m = MENU_SHADOW as f32;
     let mut c = gpu_canvas(w + 2.0 * m, h + m, scale)?;
     let _style = PanelStyle::begin(&mut c);
@@ -3028,7 +3125,9 @@ pub fn quick_search(fonts: &Fonts, theme: &Theme, p: &QsPanel, scale: f32) -> Op
     }
 
     let foot = if p.footer.is_empty() { 0.0 } else { QS_FOOTER };
-    if p.listed {
+    if let Some(g) = &p.grid {
+        qs_grid(&mut c, fonts, g, p.empty, x0, QS_HEADER + QS_PAD, theme.menu_hot, ink, grey);
+    } else if p.listed {
         let y0 = QS_HEADER + QS_PAD;
         if none {
             fonts.draw(&mut c, p.empty, x0 + label_w + 26.0, y0 + 15.0, 13.0, false, rgba(120, 120, 120, 255));

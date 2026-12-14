@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub mod arquivos;
+pub mod snippets;
 pub mod audio;
 pub mod comando;
 pub mod discos;
@@ -1105,6 +1106,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("screenshot_area", "Captura de uma área"),
     ("clipboard_history", "Histórico da área de transferência"),
     ("paste_sequence", "Colar em sequência"),
+    ("emoji_picker", "Emoji e Símbolos"),
+    ("snippets", "Buscar Trechos"),
     ("record_screen", "Gravar a tela"),
     ("record_area", "Gravar uma área"),
     ("record_toggle", "Gravação de tela: abrir ou parar"),
@@ -1322,6 +1325,9 @@ pub fn default_shortcuts() -> Vec<Shortcut> {
         ("screenshot_area", "Shift+Super+4"),
         ("clipboard_history", "Shift+Super+V"),
         ("paste_sequence", ""),
+        // As on the Mac (Control+Command+Space).
+        ("emoji_picker", "Ctrl+Super+space"),
+        ("snippets", ""),
         ("record_screen", "Alt+Shift+Super+3"),
         ("record_area", "Alt+Shift+Super+4"),
         ("record_toggle", "Shift+Super+5"),

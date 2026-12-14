@@ -7,6 +7,7 @@
 pub mod chrome;
 pub mod cursors;
 pub mod draw;
+pub mod emoji;
 pub mod font;
 pub mod gl;
 pub mod gpu;

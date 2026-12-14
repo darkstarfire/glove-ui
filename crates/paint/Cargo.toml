@@ -7,6 +7,9 @@ edition.workspace = true
 [dependencies]
 glove-i18n = { path = "../i18n" }
 ab_glyph = "0.2.32"
+# The same one ab_glyph reads the fonts with: here for the colour pictures of the emoji
+# font and its ligatures (flags, skin tones), which ab_glyph does not give.
+ttf-parser = "0.25"
 tiny-skia = "0.12"
 libc = "0.2"
 resvg = { version = "0.45", default-features = false }
