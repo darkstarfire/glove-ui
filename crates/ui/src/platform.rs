@@ -1007,7 +1007,13 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     }
 
     while !runner.exit {
-        event_loop.dispatch(None::<Duration>, &mut runner)?;
+        if let Err(e) = event_loop.dispatch(None::<Duration>, &mut runner) {
+            // The compositor closed the connection (a protocol error, say). Leave right away:
+            // letting go of the windows calls EGL, and the NVIDIA driver hangs on a dead
+            // connection while a thread of it writes the error to the log without end.
+            eprintln!("glove-ui [{}]: lost the connection to the compositor ({e}); closing", runner.w.app_id);
+            unsafe { libc::_exit(1) };
+        }
         if runner.app.events_dispatched() {
             runner.redraw_all();
         }
@@ -1229,6 +1235,27 @@ impl<A: App> Runner<A> {
             }
         }
         for p in &places {
+            // With the NVIDIA driver, a tile painted by the GPU that changed size (the window
+            // grew, as when maximized) gets a surface of its own again: there the first buffer
+            // after the EGL window changes size is still of the old size, and the viewport's
+            // source, already at the new size, falls outside it — a protocol error, and the
+            // compositor closes the app.
+            let resized = match (w.tiles.get(&p.tid), w.mem.layers.get(&p.tid)) {
+                (Some(t), Some(layer)) => {
+                    t.version != p.version
+                        && t.egl.as_ref().is_some_and(|e| e.size() != (layer.canvas.px_width() as i32, layer.canvas.px_height() as i32))
+                        && crate::gpu::with(display, |g| g.is_some_and(|g| g.is_nvidia()))
+                }
+                _ => false,
+            };
+            if resized {
+                if let Some(t) = w.tiles.remove(&p.tid) {
+                    t.surface.attach(None, 0, 0);
+                    t.surface.commit();
+                    w.retired.push(t);
+                    changed = true;
+                }
+            }
             if !w.tiles.contains_key(&p.tid) {
                 let (sub, surface) = subc.create_subsurface(parent.clone(), qh);
                 sub.place_below(&parent);

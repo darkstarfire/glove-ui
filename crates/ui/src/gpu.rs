@@ -17,6 +17,7 @@ type EglContext = *mut c_void;
 type EglSurface = *mut c_void;
 
 const EGL_NONE: i32 = 0x3038;
+const EGL_VENDOR: i32 = 0x3053;
 const EGL_RED_SIZE: i32 = 0x3024;
 const EGL_GREEN_SIZE: i32 = 0x3023;
 const EGL_BLUE_SIZE: i32 = 0x3022;
@@ -65,6 +66,7 @@ api!(Egl {
     eglSwapInterval: fn(EglDisplay, i32) -> u32;
     eglCreatePbufferSurface: fn(EglDisplay, EglConfig, *const i32) -> EglSurface;
     eglQuerySurface: fn(EglDisplay, EglSurface, i32, *mut i32) -> u32;
+    eglQueryString: fn(EglDisplay, i32) -> *const c_char;
 });
 
 api!(WlEgl {
@@ -75,9 +77,18 @@ api!(WlEgl {
 
 /// The EGL window of one tile surface.
 pub struct EglTile {
+    /// The `wl_surface` it paints on.
+    surface: *mut c_void,
     win: *mut c_void,
     surf: EglSurface,
     size: (i32, i32),
+}
+
+impl EglTile {
+    /// The size of its EGL window, in pixels.
+    pub(crate) fn size(&self) -> (i32, i32) {
+        self.size
+    }
 }
 
 pub struct Gpu {
@@ -90,6 +101,10 @@ pub struct Gpu {
     painter: Painter,
     /// Could not paint (no program, or the GPU is emulated): every window paints on the CPU.
     broken: bool,
+    /// The NVIDIA driver (egl-wayland): after `wl_egl_window_resize` it still sends a buffer
+    /// of the old size, and the buffer age it gives does not start again. A window that
+    /// changes size gets a new EGL window there instead.
+    nvidia: bool,
     /// `eglSwapBuffersWithDamage` (only the areas that changed go to the compositor).
     swap_damage: Option<unsafe extern "C" fn(EglDisplay, EglSurface, *const i32, i32) -> u32>,
 }
@@ -178,7 +193,9 @@ impl Gpu {
             if ctx.is_null() {
                 return None;
             }
-            Some(Self { _libs: (le, lw), egl, wl, dpy, cfg, ctx, painter, broken: false, swap_damage })
+            let vendor = (egl.eglQueryString)(dpy, EGL_VENDOR);
+            let nvidia = !vendor.is_null() && std::ffi::CStr::from_ptr(vendor).to_string_lossy().to_ascii_lowercase().contains("nvidia");
+            Some(Self { _libs: (le, lw), egl, wl, dpy, cfg, ctx, painter, broken: false, nvidia, swap_damage })
         }
     }
 
@@ -198,11 +215,38 @@ impl Gpu {
             if (self.egl.eglMakeCurrent)(self.dpy, surf, surf, self.ctx) != 0 {
                 (self.egl.eglSwapInterval)(self.dpy, 0);
             }
-            Some(EglTile { win, surf, size: (w, h) })
+            Some(EglTile { surface, win, surf, size: (w, h) })
         }
     }
 
+    /// Is it the NVIDIA driver? (A tile that changes size gets a surface of its own again:
+    /// see `nvidia`.)
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.nvidia
+    }
+
+    /// The EGL window of `t` at `w`×`h` pixels. `Some(true)`: the size changed (the buffer
+    /// has nothing of the last frames); `None`: no new EGL window could be made.
+    fn fit(&mut self, t: &mut EglTile, w: i32, h: i32) -> Option<bool> {
+        if t.size == (w, h) {
+            return Some(false);
+        }
+        if self.nvidia {
+            // The old one goes first (one EGL window on a surface at a time).
+            let old = std::mem::replace(t, EglTile { surface: t.surface, win: std::ptr::null_mut(), surf: std::ptr::null_mut(), size: (0, 0) });
+            self.drop_tile(old);
+            *t = self.new_tile(t.surface, w, h)?;
+        } else {
+            unsafe { (self.wl.wl_egl_window_resize)(t.win, w, h, 0, 0) };
+            t.size = (w, h);
+        }
+        Some(true)
+    }
+
     pub(crate) fn drop_tile(&mut self, t: EglTile) {
+        if t.win.is_null() {
+            return;
+        }
         unsafe {
             (self.egl.eglMakeCurrent)(self.dpy, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
             (self.egl.eglDestroySurface)(self.dpy, t.surf);
@@ -213,25 +257,23 @@ impl Gpu {
     /// Paints a tile (`w`×`h` pixels) from its list and sends it (the surface commits;
     /// with synchronized subsurfaces it shows when the window commits). `false`: failed.
     pub(crate) fn paint(&mut self, t: &mut EglTile, w: i32, h: i32, cmds: &[GCmd]) -> bool {
-        unsafe {
-            if t.size != (w, h) {
-                (self.wl.wl_egl_window_resize)(t.win, w, h, 0, 0);
-                t.size = (w, h);
-            }
-            self.paint_on(t.surf, w, h, cmds, true, None)
+        if self.fit(t, w, h).is_none() {
+            return false;
         }
+        unsafe { self.paint_on(t.surf, w, h, cmds, true, None) }
     }
 
     /// The window: how many frames old the buffer it paints next is (0 = unknown, paint all).
-    /// The EGL window follows the size first.
+    /// The EGL window follows the size first; a new size paints all (the NVIDIA driver
+    /// still gives the age of the buffers of the old size).
     pub(crate) fn window_age(&mut self, t: &mut EglTile, w: i32, h: i32) -> Option<i32> {
+        let resized = self.fit(t, w, h)?;
         unsafe {
-            if t.size != (w, h) {
-                (self.wl.wl_egl_window_resize)(t.win, w, h, 0, 0);
-                t.size = (w, h);
-            }
             if (self.egl.eglMakeCurrent)(self.dpy, t.surf, t.surf, self.ctx) == 0 {
                 return None;
+            }
+            if resized {
+                return Some(0);
             }
             let mut age = 0;
             if (self.egl.eglQuerySurface)(self.dpy, t.surf, EGL_BUFFER_AGE_EXT, &mut age) == 0 {
