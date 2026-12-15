@@ -3420,7 +3420,9 @@ impl<'a> Ui<'a> {
         let h = size / 2.0 + 1.0;
         let ms = if glove_config::reduce_effects() { 250 } else { 1000 / 12 };
         self.wake_after_in(std::time::Duration::from_millis(ms), Rect::new(cx - h, cy - h, h * 2.0, h * 2.0));
-        spinner(self.c, cx, cy, size / 2.0, anim_phase(1000), rgba(60, 60, 64, 255));
+        // Light spokes on a dark theme (the colour is not remapped here).
+        let ink = if self.theme.dark { rgba(215, 215, 220, 255) } else { rgba(60, 60, 64, 255) };
+        spinner(self.c, cx, cy, size / 2.0, anim_phase(1000), ink);
     }
 
     // -----------------------------------------------------------------------
@@ -3686,6 +3688,19 @@ impl<'a> Ui<'a> {
     /// the selected row): `tags[i]` goes with `rows[i]`. The texts start together, after
     /// the widest tag.
     pub fn list_tagged(&mut self, selected: &mut Option<usize>, rows: &[String], tags: &[Option<(String, Color)>], width: f32, height: f32) -> bool {
+        self.list_rows(selected, rows, tags, &[], width, height)
+    }
+
+    /// `list` with headings among the rows (a source list): `headings[i]` makes `rows[i]`
+    /// the name of a group, in bold grey, which cannot be chosen; the rows under it are
+    /// indented. The Help topics by subject, for instance.
+    pub fn list_grouped(&mut self, selected: &mut Option<usize>, rows: &[String], headings: &[bool], width: f32, height: f32) -> bool {
+        self.list_rows(selected, rows, &[], headings, width, height)
+    }
+
+    fn list_rows(&mut self, selected: &mut Option<usize>, rows: &[String], tags: &[Option<(String, Color)>], headings: &[bool], width: f32, height: f32) -> bool {
+        let heading = |i: usize| headings.get(i).copied().unwrap_or(false);
+        let grouped = headings.iter().any(|h| *h);
         let tag_w = tags.iter().flatten().map(|(t, _)| self.fonts.measure(t, 12.0, true)).fold(0.0f32, f32::max);
         let text_x = if tag_w > 0.0 { 8.0 + tag_w.ceil() + 8.0 } else { 8.0 };
         let id = self.next_id();
@@ -3707,7 +3722,7 @@ impl<'a> Ui<'a> {
         let hover = self.hovered(r);
         if hover && self.input.pressed {
             let idx = ((self.pos().1 - r.y - 1.0 + off) / row_h).floor() as isize;
-            if idx >= 0 && (idx as usize) < rows.len() && *selected != Some(idx as usize) {
+            if idx >= 0 && (idx as usize) < rows.len() && !heading(idx as usize) && *selected != Some(idx as usize) {
                 *selected = Some(idx as usize);
                 changed = true;
             }
@@ -3726,16 +3741,24 @@ impl<'a> Ui<'a> {
             if bot <= top {
                 continue;
             }
+            if heading(i) {
+                if y >= r.y && y + row_h <= r.y + r.h + 4.0 {
+                    let t = self.fonts.ellipsize(&rows[i], 11.0, true, r.w - 16.0);
+                    self.fonts.draw(self.c, &t, r.x + 8.0, y + 14.0, 11.0, true, rgba(120, 122, 130, 255));
+                }
+                continue;
+            }
             let sel = *selected == Some(i);
             if sel {
                 self.c.fill_rect(r.x + 1.0, top, r.w - 2.0, bot - top, &vgrad(y, y + row_h, &[(0.0, lighten(self.theme.accent, 0.15)), (1.0, darken(self.theme.accent, 0.1))]));
-            } else if i % 2 == 1 {
+            } else if i % 2 == 1 && !grouped {
                 self.c.fill_rect(r.x + 1.0, top, r.w - 2.0, bot - top, &solid(rgba(237, 243, 254, 255)));
             }
             if y >= r.y && y + row_h <= r.y + r.h + 4.0 {
                 if let Some(Some((tag, color))) = tags.get(i) {
                     self.fonts.draw(self.c, tag, r.x + 8.0, y + 14.0, 12.0, true, if sel { Color::WHITE } else { *color });
                 }
+                let text_x = if grouped { text_x + 8.0 } else { text_x };
                 let t = self.fonts.ellipsize(&rows[i], 12.0, false, r.w - text_x - 8.0);
                 self.fonts.draw(self.c, &t, r.x + text_x, y + 14.0, 12.0, false, if sel { Color::WHITE } else { ink() });
             }

@@ -6,6 +6,7 @@
 //! Um app implementa [`App`] (no mínimo `ui`, que desenha a janela a cada
 //! quadro) e chama [`run`]. Veja `docs/GUIA.md` e os exemplos em `examples/`.
 
+pub mod admin;
 pub mod clipfiles;
 pub mod filebrowser;
 pub mod image;
