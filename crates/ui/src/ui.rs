@@ -3711,7 +3711,11 @@ impl<'a> Ui<'a> {
         // Moderno: uma área funda, de cantos redondos e borda suave; clássico: a moldura cinza.
         let frame = r;
         let modern = self.theme.modern;
-        if !modern {
+        if modern {
+            // The sunken area goes under the scroll bar: painted after it, it covered the bar
+            // (the lists of the Modern look had none).
+            self.well_fill(frame);
+        } else {
             self.c.fill_rect(r.x, r.y, r.w, r.h, &solid(rgba(130, 130, 135, 255)));
         }
         let inner = self.scroll_area(Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), &mut off, content, row_h);
@@ -3728,9 +3732,7 @@ impl<'a> Ui<'a> {
             }
         }
 
-        if modern {
-            self.well_fill(frame);
-        } else {
+        if !modern {
             self.c.fill_rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, &solid(Color::WHITE));
         }
         let first = (off / row_h).floor() as usize;
@@ -3767,6 +3769,26 @@ impl<'a> Ui<'a> {
             self.well_edge(frame);
         }
         changed
+    }
+
+    /// A sunken area like the lists' (for a panel the app fills itself, as the page of the
+    /// Help): the background now, before the content. Modern: the rounded well; classic:
+    /// the grey frame with white inside. Call [`Ui::sunken_edge`] after the content.
+    pub fn sunken(&mut self, r: Rect) {
+        if self.theme.modern {
+            self.well_fill(r);
+        } else {
+            self.c.fill_rect(r.x, r.y, r.w, r.h, &solid(rgba(130, 130, 135, 255)));
+            self.c.fill_rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, &solid(Color::WHITE));
+        }
+    }
+
+    /// The edge of a [`Ui::sunken`] area, after its content (the soft shade and rim of the
+    /// Modern look; nothing more in the classic one).
+    pub fn sunken_edge(&mut self, r: Rect) {
+        if self.theme.modern {
+            self.well_edge(r);
+        }
     }
 
     /// O fundo de uma área funda (Moderno): um pouco mais escuro que a janela no escuro,
