@@ -2478,6 +2478,10 @@ pub fn app_icon_name(dock: &[DockApp], app_id: &str) -> String {
     if app_id == "glove.Auth" {
         return "keychain".into();
     }
+    // The first-use assistant (and Drivers, Codecs and Tools).
+    if app_id == "glove.Welcome" {
+        return "info".into();
+    }
     match known_app(dock, app_id) {
         Some(a) if a.icon != "window" && a.icon != "generic" && !a.icon.is_empty() => a.icon,
         _ => desktop_icon(app_id).unwrap_or_else(|| "window".into()),
