@@ -1574,7 +1574,11 @@ impl<A: App> Runner<A> {
             }
         }
         // Até 3 passadas seguidas se a interface pedir (ex.: pop-up que acabou de abrir).
+        let clock = crate::transition::FrameClock::start();
         for pass in 0..3 {
+            if pass > 0 {
+                clock.again();
+            }
             self.w.dirty = false;
             self.w.mem.anim_rects.clear();
             self.w.mem.anim_full = false;
@@ -1704,7 +1708,12 @@ impl<A: App> Runner<A> {
         let mut ops = Vec::new();
         let mut passes = 0;
         let mut first_events = false;
+        // One clock for the noting pass and the painting ones (see FrameClock).
+        let clock = crate::transition::FrameClock::start();
         for pass in 0..3 {
+            if pass > 0 {
+                clock.again();
+            }
             self.w.dirty = false;
             self.w.mem.anim_rects.clear();
             self.w.mem.anim_full = false;

@@ -5,7 +5,44 @@
 //! Com as animações desligadas (Preferências ▸ Aparência, ou "Reduzir efeitos"),
 //! o andamento é sempre 1: tudo aparece de uma vez.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// The instant of the frame being drawn (see [`FrameClock`]).
+    static FRAME_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The clock of a frame: set when the frame begins (the pass that notes what changed) and
+/// kept by the passes that paint it, so a transition is at the same point in all of them.
+/// Before, each pass read the clock again: a transition that ended between the noting pass
+/// and the painting one (the item sliding in one, at rest in the other) painted something
+/// other than what was noted, and the damage sent to the compositor missed part of it,
+/// leaving pieces of the motion on the screen. Dropped, the frame is over.
+pub(crate) struct FrameClock;
+
+impl FrameClock {
+    /// The frame (or a new noting pass of it) starts now.
+    pub(crate) fn start() -> Self {
+        FRAME_NOW.with(|f| f.set(Some(Instant::now())));
+        FrameClock
+    }
+    /// Another noting pass of the same frame: the clock moves on (the app sees it all again).
+    pub(crate) fn again(&self) {
+        FRAME_NOW.with(|f| f.set(Some(Instant::now())));
+    }
+}
+
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        FRAME_NOW.with(|f| f.set(None));
+    }
+}
+
+/// Now, for the transitions: the instant of the frame being drawn, or the clock outside one.
+pub fn now() -> Instant {
+    FRAME_NOW.with(|f| f.get()).unwrap_or_else(Instant::now)
+}
 
 /// Uma transição em andamento (ou parada).
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,7 +82,7 @@ impl Transition {
     pub fn begin(&mut self, dur: Duration, dir: f32) {
         self.dir = dir;
         self.dur = dur.mul_f32(slow_factor());
-        self.start = glove_config::window_animations().then(Instant::now);
+        self.start = glove_config::window_animations().then(now);
         self.last = None;
     }
 
@@ -58,7 +95,7 @@ impl Transition {
     }
 
     pub fn progress(&self) -> f32 {
-        self.progress_at(Instant::now())
+        self.progress_at(now())
     }
 
     /// Ainda correndo?
@@ -76,7 +113,7 @@ impl Transition {
         // A late frame (the first one of a new view, a busy moment) does not make the motion
         // jump: the clock moves on at most a frame and a half per frame drawn, so the items
         // slow down for a moment instead of skipping part of the way.
-        let now = Instant::now();
+        let now = now();
         if let (Some(s), Some(last)) = (self.start.as_mut(), self.last) {
             let gap = now.saturating_duration_since(last);
             if gap > MAX_STEP {
@@ -97,6 +134,26 @@ impl Transition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_sees_one_instant() {
+        glove_config::set_reduce_effects(false);
+        glove_config::set_window_animations(true);
+        let mut t = Transition::default();
+        t.begin(Duration::from_millis(30), 0.0);
+        {
+            let clock = FrameClock::start();
+            let (a, k) = (t.running(), t.progress());
+            std::thread::sleep(Duration::from_millis(40));
+            // The painting pass of the same frame: the transition is where the noting one saw it.
+            assert_eq!((t.running(), t.progress()), (a, k));
+            assert!(a);
+            clock.again();
+            assert!(!t.running());
+        }
+        // Outside a frame, the clock.
+        assert!(now() <= Instant::now());
+    }
 
     #[test]
     fn idle_is_done() {
