@@ -803,7 +803,11 @@ fn dock_layout_room(items: &[DockItem], hover_x: Option<f32>, zoom: f32, base: f
         x += base + DOCK_GAP;
     }
 
-    let range = base * 2.6;
+    // The magnification grows each icon in its place (from the middle of its foot): the
+    // Dock and the other icons do not move. Before, the icons pushed each other aside and
+    // the whole Dock was centred again on their sum, which changed as the mouse went
+    // between two icons: the Dock stretched and the icons far away wobbled.
+    let range = base * 1.6;
     let sizes: Vec<f32> = base_centers
         .iter()
         .map(|c| match hover_x {
@@ -814,18 +818,10 @@ fn dock_layout_room(items: &[DockItem], hover_x: Option<f32>, zoom: f32, base: f
             _ => base,
         })
         .collect();
-    let total: f32 = sizes.iter().sum::<f32>() + DOCK_GAP * (n - 1.0).max(0.0) + seps * DOCK_SEP;
+    let total = base_w;
 
     let bottom = height as f32 - DOCK_PAD_Y - 6.0 - dock_bottom_extra();
-    let mut out = Vec::with_capacity(items.len());
-    let mut x = center - total / 2.0;
-    for (it, s) in items.iter().zip(&sizes) {
-        if it.separator_before {
-            x += DOCK_SEP;
-        }
-        out.push((x, bottom - s, *s));
-        x += s + DOCK_GAP;
-    }
+    let out: Vec<(f32, f32, f32)> = base_centers.iter().zip(&sizes).map(|(c, s)| (c - s / 2.0, bottom - s, *s)).collect();
     // A prateleira envolve os ícones no tamanho normal; ampliados, eles saem por cima.
     // Folga em cima: o ícone não encosta na borda da prateleira (como no Tiger).
     let shelf_h = dock_shelf_thickness(base);
@@ -837,16 +833,26 @@ fn dock_layout_room(items: &[DockItem], hover_x: Option<f32>, zoom: f32, base: f
 pub fn dock_item_at(layout: &DockLayout, x: f32, y: f32) -> Option<usize> {
     if layout.side.vertical() {
         let (sx, _, sw, _) = layout.shelf;
-        return layout.items.iter().position(|(ix, iy, s)| {
-            let across = if layout.side == DockSide::Left { x >= 0.0 && x < (ix + s).max(sx + sw) } else { x >= ix.min(sx) && x < layout.width as f32 };
-            across && y >= *iy - DOCK_GAP / 2.0 && y < iy + s + DOCK_GAP / 2.0
-        });
+        return layout
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (ix, iy, s))| {
+                let across = if layout.side == DockSide::Left { x >= 0.0 && x < (ix + s).max(sx + sw) } else { x >= ix.min(sx) && x < layout.width as f32 };
+                across && y >= *iy - DOCK_GAP / 2.0 && y < iy + s + DOCK_GAP / 2.0
+            })
+            .min_by(|a, b| (y - a.1 .1 - a.1 .2 / 2.0).abs().total_cmp(&(y - b.1 .1 - b.1 .2 / 2.0).abs()))
+            .map(|(i, _)| i);
     }
     let sy = layout.shelf.1;
+    // Magnified icons overlap their neighbours: the one whose middle is nearest.
     layout
         .items
         .iter()
-        .position(|(ix, iy, s)| x >= *ix - DOCK_GAP / 2.0 && x < ix + s + DOCK_GAP / 2.0 && y >= iy.min(sy) && y < layout.height as f32)
+        .enumerate()
+        .filter(|(_, (ix, iy, s))| x >= *ix - DOCK_GAP / 2.0 && x < ix + s + DOCK_GAP / 2.0 && y >= iy.min(sy) && y < layout.height as f32)
+        .min_by(|a, b| (x - a.1 .0 - a.1 .2 / 2.0).abs().total_cmp(&(x - b.1 .0 - b.1 .2 / 2.0).abs()))
+        .map(|(i, _)| i)
 }
 
 /// O mouse está sobre o Dock (prateleira ou ícones)?
@@ -1010,6 +1016,8 @@ pub fn dock_scene(fonts: &Fonts, items: &[DockItem], layout: &DockLayout, hover:
             sc.label = Some((i, lx - DOCK_LABEL_PAD, ly - DOCK_LABEL_PX - DOCK_LABEL_PAD));
         }
     }
+    // Drawn from the smallest to the biggest: a magnified icon goes over its neighbours.
+    sc.icons.sort_by(|a, b| a.3.total_cmp(&b.3));
     sc
 }
 
@@ -1492,6 +1500,26 @@ pub fn cursor_resize(angle: f32, scale: f32) -> Option<Canvas> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn magnification_moves_no_other_icon() {
+        let items: Vec<DockItem> = (0..10)
+            .map(|i| DockItem { icon: Icon::from_name("folder"), label: format!("{i}"), letter: None, running: false, separator_before: i == 8, bounce: 0.0, thumbnail: false })
+            .collect();
+        let still = dock_layout(&items, None, 1.0, DOCK_BASE, DOCK_MAX);
+        let mid = |l: &DockLayout, i: usize| l.items[i].0 + l.items[i].2 / 2.0;
+        for hx in [300.0, 317.0, 333.0, 351.0] {
+            let l = dock_layout(&items, Some(hx), 1.0, DOCK_BASE, DOCK_MAX);
+            assert_eq!(l.shelf, still.shelf, "the Dock does not stretch");
+            for i in 0..items.len() {
+                assert!((mid(&l, i) - mid(&still, i)).abs() < 0.01, "icon {i} stays where it was");
+                assert_eq!(l.items[i].1 + l.items[i].2, still.items[i].1 + still.items[i].2, "on the same floor");
+            }
+            // The icon under the mouse is the big one, and the one hovered.
+            let big = (0..items.len()).max_by(|a, b| l.items[*a].2.total_cmp(&l.items[*b].2)).unwrap();
+            assert_eq!(dock_item_at(&l, hx, l.height as f32 - 20.0), Some(big));
+        }
+    }
 
     #[test]
     fn atalhos_em_duas_partes() {

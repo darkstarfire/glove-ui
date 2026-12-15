@@ -1922,6 +1922,25 @@ impl Config {
 /// Os ícones de cada aparência quando ela vale em todo o sistema: as modernas usam os do
 /// Mide (o Moderno Claro, os "mide"; o Moderno Escuro, os "mide-dark"), as clássicas os
 /// do Glove (vazio: o padrão). Quem chama confere se o tema de ícones está instalado.
+/// The minimize effect that goes with an appearance: the magic lamp ("genie") on the
+/// modern ones, the scale on the classic ones.
+pub fn minimize_effect_of(theme: &str) -> &'static str {
+    if theme.starts_with("modern") { "genie" } else { "scale" }
+}
+
+impl Config {
+    /// Switches the appearance. Going from a classic to a modern one (or back) also
+    /// switches the minimize effect to the one of the family (the magic lamp on the
+    /// modern ones); between two of the same family, the effect chosen stays.
+    pub fn set_appearance(&mut self, theme: &str) {
+        let modern = |t: &str| t.starts_with("modern");
+        if modern(theme) != modern(&self.theme) {
+            self.dock.minimize_effect = minimize_effect_of(theme).into();
+        }
+        self.theme = theme.into();
+    }
+}
+
 pub fn icones_da_aparencia(tema: &str) -> &'static str {
     match tema {
         "modern" => "mide",
@@ -2485,5 +2504,27 @@ pub fn app_icon_name(dock: &[DockApp], app_id: &str) -> String {
     match known_app(dock, app_id) {
         Some(a) if a.icon != "window" && a.icon != "generic" && !a.icon.is_empty() => a.icon,
         _ => desktop_icon(app_id).unwrap_or_else(|| "window".into()),
+    }
+}
+
+#[cfg(test)]
+mod appearance_effect_tests {
+    #[test]
+    fn modern_appearances_bring_the_magic_lamp() {
+        let mut c = super::Config::default();
+        c.theme = "light".into();
+        c.dock.minimize_effect = "scale".into();
+        c.set_appearance("modern");
+        assert_eq!(c.dock.minimize_effect, "genie");
+        // Within the family the choice stays.
+        c.dock.minimize_effect = "scale".into();
+        c.set_appearance("modern-dark");
+        assert_eq!(c.dock.minimize_effect, "scale");
+        c.set_appearance("pinstripe");
+        assert_eq!((c.theme.as_str(), c.dock.minimize_effect.as_str()), ("pinstripe", "scale"));
+        c.dock.minimize_effect = "genie".into();
+        c.set_appearance("graphite");
+        assert_eq!(c.dock.minimize_effect, "genie");
+        assert_eq!(super::minimize_effect_of("modern-dark"), "genie");
     }
 }
