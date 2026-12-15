@@ -803,29 +803,45 @@ fn dock_layout_room(items: &[DockItem], hover_x: Option<f32>, zoom: f32, base: f
         x += base + DOCK_GAP;
     }
 
-    // The magnification grows each icon in its place (from the middle of its foot): the
-    // Dock and the other icons do not move. Before, the icons pushed each other aside and
-    // the whole Dock was centred again on their sum, which changed as the mouse went
-    // between two icons: the Dock stretched and the icons far away wobbled.
-    let range = base * 1.6;
-    let sizes: Vec<f32> = base_centers
-        .iter()
-        .map(|c| match hover_x {
-            Some(hx) if max > base => {
-                let d = ((hx - c).abs() / range).min(1.0);
-                base + (max - base) * zoom.clamp(0.0, 1.0) * 0.5 * (1.0 + (std::f32::consts::PI * d).cos())
-            }
-            _ => base,
-        })
-        .collect();
-    let total = base_w;
+    // The magnification as a continuous stretch of the Dock around the mouse: a point at
+    // `u` (in the Dock at rest) goes to `X(u) = u - E/2 + G(u)`, where `G` is the growth
+    // gathered up to `u` (a cosine bump of reach `range` around the mouse) and `E` all of
+    // it. `E` does not depend on where the mouse is, so the icons away from it never move
+    // (the left ones sit E/2 to the left, the right ones E/2 to the right) and the point
+    // under the mouse stays under it (X(hx) = hx). Before, each icon grew by its distance
+    // to the mouse and the Dock was centred again on the sum of the sizes, which changed
+    // as the mouse went between two icons: the whole Dock stretched and the far icons
+    // wobbled.
+    let range = base * 2.6;
+    let z = match hover_x {
+        Some(_) if max > base => zoom.clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let hx = hover_x.unwrap_or(center);
+    let pi = std::f32::consts::PI;
+    // Growth per unit of length at the peak: an icon centred on the mouse reaches `max`.
+    let k = (max - base).max(0.0) / (base / 2.0 + range / pi * (pi * base / (2.0 * range)).sin());
+    let grown = |u: f32| {
+        let s = ((u - hx) / range).clamp(-1.0, 1.0);
+        k * range * (0.5 * (s + 1.0) + (pi * s).sin() / (2.0 * pi))
+    };
+    let all = k * range * z;
+    let at = |u: f32| u - all / 2.0 + z * grown(u);
 
     let bottom = height as f32 - DOCK_PAD_Y - 6.0 - dock_bottom_extra();
-    let out: Vec<(f32, f32, f32)> = base_centers.iter().zip(&sizes).map(|(c, s)| (c - s / 2.0, bottom - s, *s)).collect();
+    let out: Vec<(f32, f32, f32)> = base_centers
+        .iter()
+        .map(|c| {
+            let (x0, x1) = (at(c - base / 2.0), at(c + base / 2.0));
+            (x0, bottom - (x1 - x0), x1 - x0)
+        })
+        .collect();
+    let left = at(center - base_w / 2.0);
+    let total = at(center + base_w / 2.0) - left;
     // A prateleira envolve os ícones no tamanho normal; ampliados, eles saem por cima.
     // Folga em cima: o ícone não encosta na borda da prateleira (como no Tiger).
     let shelf_h = dock_shelf_thickness(base);
-    let shelf = (center - total / 2.0 - dock_pad_x(), height as f32 - shelf_h, total + 2.0 * dock_pad_x(), shelf_h);
+    let shelf = (left - dock_pad_x(), height as f32 - shelf_h, total + 2.0 * dock_pad_x(), shelf_h);
     DockLayout { width, height, items: out, shelf, side: DockSide::Bottom }
 }
 
@@ -839,18 +855,19 @@ pub fn dock_item_at(layout: &DockLayout, x: f32, y: f32) -> Option<usize> {
             .enumerate()
             .filter(|(_, (ix, iy, s))| {
                 let across = if layout.side == DockSide::Left { x >= 0.0 && x < (ix + s).max(sx + sw) } else { x >= ix.min(sx) && x < layout.width as f32 };
-                across && y >= *iy - DOCK_GAP / 2.0 && y < iy + s + DOCK_GAP / 2.0
+                across && y >= *iy - DOCK_GAP && y < iy + s + DOCK_GAP
             })
             .min_by(|a, b| (y - a.1 .1 - a.1 .2 / 2.0).abs().total_cmp(&(y - b.1 .1 - b.1 .2 / 2.0).abs()))
             .map(|(i, _)| i);
     }
     let sy = layout.shelf.1;
-    // Magnified icons overlap their neighbours: the one whose middle is nearest.
+    // The gaps grow with the magnification: the icon whose middle is nearest, so no gap
+    // is left where no icon answers.
     layout
         .items
         .iter()
         .enumerate()
-        .filter(|(_, (ix, iy, s))| x >= *ix - DOCK_GAP / 2.0 && x < ix + s + DOCK_GAP / 2.0 && y >= iy.min(sy) && y < layout.height as f32)
+        .filter(|(_, (ix, iy, s))| x >= *ix - DOCK_GAP && x < ix + s + DOCK_GAP && y >= iy.min(sy) && y < layout.height as f32)
         .min_by(|a, b| (x - a.1 .0 - a.1 .2 / 2.0).abs().total_cmp(&(x - b.1 .0 - b.1 .2 / 2.0).abs()))
         .map(|(i, _)| i)
 }
@@ -1502,23 +1519,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn magnification_moves_no_other_icon() {
-        let items: Vec<DockItem> = (0..10)
-            .map(|i| DockItem { icon: Icon::from_name("folder"), label: format!("{i}"), letter: None, running: false, separator_before: i == 8, bounce: 0.0, thumbnail: false })
+    fn magnification_does_not_wobble() {
+        let items: Vec<DockItem> = (0..16)
+            .map(|i| DockItem { icon: Icon::from_name("folder"), label: format!("{i}"), letter: None, running: false, separator_before: i == 14, bounce: 0.0, thumbnail: false })
             .collect();
-        let still = dock_layout(&items, None, 1.0, DOCK_BASE, DOCK_MAX);
-        let mid = |l: &DockLayout, i: usize| l.items[i].0 + l.items[i].2 / 2.0;
-        for hx in [300.0, 317.0, 333.0, 351.0] {
+        let first = dock_layout(&items, Some(500.0), 1.0, DOCK_BASE, DOCK_MAX);
+        let mut big = 0.0f32;
+        // The mouse sweeping across a few icons, a pixel at a time.
+        for step in 0..120 {
+            let hx = 500.0 + step as f32;
             let l = dock_layout(&items, Some(hx), 1.0, DOCK_BASE, DOCK_MAX);
-            assert_eq!(l.shelf, still.shelf, "the Dock does not stretch");
-            for i in 0..items.len() {
-                assert!((mid(&l, i) - mid(&still, i)).abs() < 0.01, "icon {i} stays where it was");
-                assert_eq!(l.items[i].1 + l.items[i].2, still.items[i].1 + still.items[i].2, "on the same floor");
+            assert!((l.shelf.2 - first.shelf.2).abs() < 0.01 && (l.shelf.0 - first.shelf.0).abs() < 0.01, "the Dock does not stretch");
+            // The first and the last icons, far from the mouse, stay put.
+            for i in [0, 1, 14, 15] {
+                assert!((l.items[i].0 - first.items[i].0).abs() < 0.01, "icon {i} moved at {hx}");
+                assert!((l.items[i].2 - DOCK_BASE).abs() < 0.01);
             }
-            // The icon under the mouse is the big one, and the one hovered.
-            let big = (0..items.len()).max_by(|a, b| l.items[*a].2.total_cmp(&l.items[*b].2)).unwrap();
-            assert_eq!(dock_item_at(&l, hx, l.height as f32 - 20.0), Some(big));
+            // The icon under the mouse is under it, and the biggest one.
+            let i = dock_item_at(&l, hx, l.height as f32 - 20.0).expect("an icon under the mouse");
+            assert!(l.items[i].0 <= hx + DOCK_GAP && hx <= l.items[i].0 + l.items[i].2 + DOCK_GAP);
+            big = big.max(l.items[i].2);
+            // Neighbours never overlap.
+            for w in l.items.windows(2) {
+                assert!(w[0].0 + w[0].2 <= w[1].0 + 0.01);
+            }
         }
+        assert!(big > DOCK_MAX - 1.0 && big <= DOCK_MAX + 0.01, "{big}");
+        // At rest, the icons as they always were.
+        let still = dock_layout(&items, None, 1.0, DOCK_BASE, DOCK_MAX);
+        assert!(still.items.iter().all(|i| (i.2 - DOCK_BASE).abs() < 0.01));
     }
 
     #[test]
