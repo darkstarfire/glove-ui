@@ -335,24 +335,35 @@ fn image_with(theme: &str, name: &str, px: u32, full: bool, tint: Option<tiny_sk
 
 fn keyed_with(theme: &str, name: &str, px: u32, full: bool, tint: Option<tiny_skia::Color>) -> Option<(std::rc::Rc<Pixmap>, u64)> {
     let px = px.clamp(8, 512);
+    let tint = tint.map(|c| c.to_color_u8()).map(|c| [c.red(), c.green(), c.blue(), c.alpha()]);
+    // A painting with a time limit (`budget`) never waits for the disk: an icon not known
+    // yet is found and drawn off the frame, and comes in a next painting.
+    let off_frame = crate::budget::on();
+    if off_frame && !name.starts_with('/') {
+        let key = (theme.to_string(), name.to_string(), if full { px | 1 << 31 } else { px });
+        // Busy: the one off the frame is looking for a file right now.
+        let known = lookup().try_lock().is_ok_and(|l| l.found.contains_key(&key));
+        if !known {
+            make_off_frame(theme, name, px, full, tint);
+            return None;
+        }
+    }
     let path = find_with(theme, name, px, full)?;
-    let tag = tint.map(|c| c.to_color_u8()).map(|c| format!("#{:02x}{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue(), c.alpha())).unwrap_or_default();
-    let key = (PathBuf::from(format!("{}{tag}", path.display())), px);
+    let key = raster_key(&path, px, tint);
     if let Some(hit) = RASTER.with(|r| r.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
         return hit;
     }
-    let img = rasterize(&path, px).map(|mut pm| {
-        if let Some(c) = tint {
-            // Pré-multiplicado: cada pixel vira a cor pedida com o alfa dele.
-            let c = c.to_color_u8();
-            for p in pm.pixels_mut() {
-                let a = p.alpha() as u32 * c.alpha() as u32 / 255;
-                let k = |v: u8| (v as u32 * a / 255) as u8;
-                *p = tiny_skia::PremultipliedColorU8::from_rgba(k(c.red()), k(c.green()), k(c.blue()), a as u8).unwrap_or(*p);
-            }
-        }
-        (std::rc::Rc::new(pm), crate::gpu::new_picture_id())
-    });
+    let img = if off_frame {
+        let made = off_frame_work().lock().ok().and_then(|mut w| w.ready.remove(&key));
+        let Some(made) = made else {
+            make_off_frame(theme, name, px, full, tint);
+            return None;
+        };
+        made
+    } else {
+        rasterize_tinted(&path, px, tint)
+    };
+    let img = img.map(|pm| (std::rc::Rc::new(pm), crate::gpu::new_picture_id()));
     RASTER.with(|r| {
         let mut r = r.borrow_mut();
         if r.len() >= 160 {
@@ -363,6 +374,77 @@ fn keyed_with(theme: &str, name: &str, px: u32, full: bool, tint: Option<tiny_sk
     img
 }
 
+fn raster_key(path: &Path, px: u32, tint: Option<[u8; 4]>) -> (PathBuf, u32) {
+    let tag = tint.map(|c| format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3])).unwrap_or_default();
+    (PathBuf::from(format!("{}{tag}", path.display())), px)
+}
+
+/// The icon drawn at `px`, in one colour when `tint` is given.
+fn rasterize_tinted(path: &Path, px: u32, tint: Option<[u8; 4]>) -> Option<Pixmap> {
+    let mut pm = rasterize(path, px)?;
+    if let Some(c) = tint {
+        // Pré-multiplicado: cada pixel vira a cor pedida com o alfa dele.
+        for p in pm.pixels_mut() {
+            let a = p.alpha() as u32 * c[3] as u32 / 255;
+            let k = |v: u8| (v as u32 * a / 255) as u8;
+            *p = tiny_skia::PremultipliedColorU8::from_rgba(k(c[0]), k(c[1]), k(c[2]), a as u8).unwrap_or(*p);
+        }
+    }
+    Some(pm)
+}
+
+type OffFrameJob = (String, String, u32, bool, Option<[u8; 4]>);
+
+/// Icons found and drawn off the frame, for the paintings with a time limit.
+struct OffFrame {
+    /// Asked and not finished yet.
+    pending: std::collections::HashSet<OffFrameJob>,
+    /// Finished, waiting for the painting that takes them (by the key of `RASTER`).
+    ready: HashMap<(PathBuf, u32), Option<Pixmap>>,
+    queue: Option<std::sync::mpsc::Sender<OffFrameJob>>,
+}
+
+fn off_frame_work() -> &'static Mutex<OffFrame> {
+    static W: OnceLock<Mutex<OffFrame>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(OffFrame { pending: Default::default(), ready: HashMap::new(), queue: None }))
+}
+
+/// Asks for the icon off the frame (once) and notes it as left for a next painting.
+fn make_off_frame(theme: &str, name: &str, px: u32, full: bool, tint: Option<[u8; 4]>) {
+    crate::budget::leave();
+    let Ok(mut w) = off_frame_work().lock() else { return };
+    let job: OffFrameJob = (theme.to_string(), name.to_string(), px, full, tint);
+    if !w.pending.insert(job.clone()) {
+        return;
+    }
+    if w.queue.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<OffFrameJob>();
+        let started = std::thread::Builder::new().name("glove-icons".into()).spawn(move || {
+            for job in rx {
+                let (theme, name, px, full, tint) = &job;
+                let made = find_with(theme, name, *px, *full).map(|path| (raster_key(&path, *px, *tint), rasterize_tinted(&path, *px, *tint)));
+                if let Ok(mut w) = off_frame_work().lock() {
+                    w.pending.remove(&job);
+                    if let Some((key, img)) = made {
+                        // Never taken (the painter went away): the old ones go.
+                        if w.ready.len() >= 64 {
+                            w.ready.clear();
+                        }
+                        w.ready.insert(key, img);
+                    }
+                }
+            }
+        });
+        if started.is_ok() {
+            w.queue = Some(tx);
+        }
+    }
+    let sent = w.queue.as_ref().is_some_and(|q| q.send(job.clone()).is_ok());
+    if !sent {
+        w.pending.remove(&job);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{size_distance, Dir};
@@ -370,6 +452,37 @@ mod tests {
     /// The folder `find_with` takes among `dirs` for an icon of `px` pixels.
     fn nearest(dirs: &[Dir], px: u32, full: bool) -> String {
         dirs.iter().min_by_key(|d| size_distance(d, px, full)).map(|d| d.path.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn with_a_time_limit_the_icon_comes_from_off_the_frame() {
+        // An icon file of its own (no theme of the system needed).
+        let dir = std::env::temp_dir().join(format!("glove-sysicons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dot.svg");
+        std::fs::write(&file, r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#f00"/></svg>"##).unwrap();
+        let name = file.to_str().unwrap();
+        crate::budget::start(std::time::Duration::from_secs(60));
+        // The first painting does not wait for it...
+        assert!(super::keyed_with("hicolor", name, 16, false, None).is_none());
+        assert!(crate::budget::end());
+        // ...and one of the next ones has it.
+        let mut got = None;
+        for _ in 0..500 {
+            crate::budget::start(std::time::Duration::from_secs(60));
+            got = super::keyed_with("hicolor", name, 16, false, None);
+            let left = crate::budget::end();
+            if got.is_some() {
+                assert!(!left);
+                break;
+            }
+            assert!(left);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(got.map(|(pm, _)| pm.width()), Some(16));
+        // Without a limit it is made on the spot.
+        assert!(super::keyed_with("hicolor", name, 24, false, None).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

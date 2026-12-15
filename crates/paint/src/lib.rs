@@ -4,6 +4,7 @@
 //! sem nenhuma imagem externa. Os resultados são `Pixmap`s RGBA
 //! pré-multiplicados, prontos para virar textura no compositor.
 
+pub mod budget;
 pub mod chrome;
 pub mod cursors;
 pub mod draw;

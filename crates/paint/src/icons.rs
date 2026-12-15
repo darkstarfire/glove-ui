@@ -480,7 +480,10 @@ fn draw_themed(pm: &mut Canvas, theme: &str, name: &str, x: f32, y: f32, s: f32)
     let k = pm.scale;
     let px = (s * k).round() as u32;
     let img = crate::sysicons::image_keyed(theme, name, px, theme.starts_with("mide"));
-    let Some((img, id)) = img else { return false };
+    // With pictures left for the next painting (the time limit of this one is over),
+    // nothing is drawn now: not the drawing that stands for an icon the theme does not
+    // have, which would show for one frame in the place of the real one.
+    let Some((img, id)) = img else { return crate::budget::left() };
     // Placed whole on the pixel: on the GPU only a reference (the GPU keeps the picture).
     let (w, h) = (img.width(), img.height());
     pm.draw_frozen(id, &crate::gpu::Pic::Pixmap(img), w, h, (x * k).round() / k, (y * k).round() / k);

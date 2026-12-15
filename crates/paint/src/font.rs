@@ -266,7 +266,7 @@ impl Fonts {
         }
     }
 
-    pub fn measure(&self, text: &str, px: f32, bold: bool) -> f32 {
+    fn measure_plain(&self, text: &str, px: f32, bold: bool) -> f32 {
         let f = self.font(bold);
         let sf = f.as_scaled(self.scale(f, px));
         let mut w = 0.0;
@@ -284,7 +284,7 @@ impl Fonts {
 
     /// Where in `text` (in bytes) a click at `x` puts the cursor: before the first
     /// character whose middle is past `x`, or at the end. One pass over the text.
-    pub fn index_at(&self, text: &str, px: f32, bold: bool, x: f32) -> usize {
+    fn index_at_plain(&self, text: &str, px: f32, bold: bool, x: f32) -> usize {
         let f = self.font(bold);
         let sf = f.as_scaled(self.scale(f, px));
         let mut w = 0.0;
@@ -311,7 +311,7 @@ impl Fonts {
     /// One pass over the text. It used to measure the whole text again for every character
     /// taken off, which made a long one (an address with thousands of characters in a list
     /// drawn every frame) cost a second or more.
-    pub fn ellipsize(&self, text: &str, px: f32, bold: bool, max_w: f32) -> String {
+    fn ellipsize_plain(&self, text: &str, px: f32, bold: bool, max_w: f32) -> String {
         const ELLIPSIS: char = '…';
         let f = self.font(bold);
         let sf = f.as_scaled(self.scale(f, px));
@@ -370,8 +370,89 @@ impl Fonts {
         Glyph { left: b.min.x as i32, top: b.min.y as i32, w, h, cov }
     }
 
-    /// Desenha `text` (coordenadas lógicas) com a linha de base em `baseline`.
+    /// The pieces of a text that has emoji in it (None: it has none, the usual case).
+    fn emoji_runs(&self, text: &str, bold: bool) -> Option<Vec<(usize, usize, bool)>> {
+        crate::emoji::runs(text, |ch| self.font(bold).glyph_id(ch).0 != 0)
+    }
+
+    /// (side of the picture, room it takes in the line) of an emoji in a text of `px`.
+    fn emoji_size(px: f32) -> (f32, f32) {
+        let side = (px * 1.18).round();
+        (side, side + (px * 0.08).round().max(1.0))
+    }
+
+    /// Width of `text`. An emoji (one character or a sequence) takes the room of its
+    /// colour picture.
+    pub fn measure(&self, text: &str, px: f32, bold: bool) -> f32 {
+        match self.emoji_runs(text, bold) {
+            None => self.measure_plain(text, px, bold),
+            Some(runs) => runs.iter().map(|(a, b, emoji)| if *emoji { Self::emoji_size(px).1 } else { self.measure_plain(&text[*a..*b], px, bold) }).sum(),
+        }
+    }
+
+    /// Where in `text` (in bytes) a click at `x` puts the cursor (never inside an emoji).
+    pub fn index_at(&self, text: &str, px: f32, bold: bool, x: f32) -> usize {
+        let Some(runs) = self.emoji_runs(text, bold) else { return self.index_at_plain(text, px, bold, x) };
+        let mut left = 0.0;
+        for (a, b, emoji) in runs {
+            let w = if emoji { Self::emoji_size(px).1 } else { self.measure_plain(&text[a..b], px, bold) };
+            if x < left + w {
+                return if emoji {
+                    if x < left + w / 2.0 { a } else { b }
+                } else {
+                    a + self.index_at_plain(&text[a..b], px, bold, x - left)
+                };
+            }
+            left += w;
+        }
+        text.len()
+    }
+
+    /// Cuts the text with "…" to fit in `max_w` (the whole text when it fits); an emoji is
+    /// never cut in the middle.
+    pub fn ellipsize(&self, text: &str, px: f32, bold: bool, max_w: f32) -> String {
+        let Some(runs) = self.emoji_runs(text, bold) else { return self.ellipsize_plain(text, px, bold, max_w) };
+        if self.measure(text, px, bold) <= max_w {
+            return text.to_string();
+        }
+        let room = max_w - self.measure_plain("…", px, bold);
+        let mut left = 0.0;
+        for (a, b, emoji) in runs {
+            let w = if emoji { Self::emoji_size(px).1 } else { self.measure_plain(&text[a..b], px, bold) };
+            if left + w > room {
+                if emoji {
+                    return format!("{}…", &text[..a]);
+                }
+                // The part of this piece that still fits (its own "…" goes at the end).
+                let part = self.ellipsize_plain(&text[a..b], px, bold, max_w - left);
+                return format!("{}{}", &text[..a], if part.is_empty() { "…".to_string() } else { part });
+            }
+            left += w;
+        }
+        text.to_string()
+    }
+
+    /// Desenha `text` (coordenadas lógicas) com a linha de base em `baseline`. Emoji come
+    /// as the colour pictures of the emoji font of the system.
     pub fn draw(&self, c: &mut Canvas, text: &str, x: f32, baseline: f32, px: f32, bold: bool, color: Color) {
+        let Some(runs) = self.emoji_runs(text, bold) else { return self.draw_plain(c, text, x, baseline, px, bold, color) };
+        let (side, room) = Self::emoji_size(px);
+        let scale = c.scale;
+        let mut pen = x;
+        for (a, b, emoji) in runs {
+            if emoji {
+                if let Some(pic) = crate::emoji::picture(&text[a..b], side, scale) {
+                    c.draw_canvas(&pic, pen + (room - side) / 2.0, (baseline - side * 0.84).round());
+                }
+                pen += room;
+            } else {
+                self.draw_plain(c, &text[a..b], pen, baseline, px, bold, color);
+                pen += self.measure_plain(&text[a..b], px, bold);
+            }
+        }
+    }
+
+    fn draw_plain(&self, c: &mut Canvas, text: &str, x: f32, baseline: f32, px: f32, bold: bool, color: Color) {
         if text.is_empty() {
             return;
         }
@@ -386,7 +467,7 @@ impl Fonts {
             k.u(bold as u64);
             k.color(color);
             // Caixa com folga para as letras que passam da medida (itálico, acentos).
-            let w = self.measure(text, px, bold);
+            let w = self.measure_plain(text, px, bold);
             let r = c.px_box(x - px * 0.5, baseline - px * 1.4, w + px, px * 2.0, 1.0);
             if c.note(r, k.finish()) {
                 return;

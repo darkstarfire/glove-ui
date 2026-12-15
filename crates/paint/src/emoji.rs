@@ -15,12 +15,10 @@ use crate::draw::Canvas;
 static FONT_DATA: std::sync::OnceLock<Option<&'static [u8]>> = std::sync::OnceLock::new();
 
 thread_local! {
-    /// Until when pictures not made yet may still be made in this painting (None: always).
-    static BUDGET: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
-    /// A picture was left for the next painting.
-    static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The emoji font (None: the system has none with colour pictures).
     static FONT: std::cell::OnceCell<Option<Face<'static>>> = const { std::cell::OnceCell::new() };
+    /// Whether the font has each sequence asked about (`has`).
+    static KNOWN: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     /// The pictures already made: (the emoji, the side in pixels).
     static PICTURES: RefCell<HashMap<(String, u32), Option<Rc<Canvas>>>> = RefCell::new(HashMap::new());
 }
@@ -90,11 +88,135 @@ fn glyph(face: &Face, text: &str) -> Option<GlyphId> {
 
 /// Whether the font draws this emoji as one colour picture.
 pub fn has(text: &str) -> bool {
-    with_font(|f| {
+    if let Some(known) = KNOWN.with(|k| k.borrow().get(text).copied()) {
+        return known;
+    }
+    let has = with_font(|f| {
         let g = glyph(f, text)?;
         f.glyph_raster_image(g, 64).map(|_| ())
     })
-    .is_some()
+    .is_some();
+    KNOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() > 8000 {
+            k.clear();
+        }
+        k.insert(text.to_string(), has);
+    });
+    has
+}
+
+fn is_modifier(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+fn is_flag_letter(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+/// Where (in bytes) the emoji sequence that starts at the beginning of `text` ends: the
+/// character, then what joins to it (the colour selector, a skin tone, a joined emoji, the
+/// second letter of a flag, the letters of a region, the key cap).
+fn sequence_end(text: &str) -> usize {
+    let mut it = text.char_indices().peekable();
+    let Some((_, first)) = it.next() else { return 0 };
+    let mut end = first.len_utf8();
+    if is_flag_letter(first) {
+        if let Some((i, c)) = it.peek().copied().filter(|(_, c)| is_flag_letter(*c)) {
+            end = i + c.len_utf8();
+        }
+        return end;
+    }
+    while let Some((i, c)) = it.peek().copied() {
+        match c {
+            '\u{FE0F}' | '\u{20E3}' | '\u{E0020}'..='\u{E007F}' => {}
+            c if is_modifier(c) => {}
+            // A joiner takes the character after it too.
+            '\u{200D}' => {
+                it.next();
+                match it.peek().copied() {
+                    Some((j, next)) => {
+                        end = j + next.len_utf8();
+                        it.next();
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+        end = i + c.len_utf8();
+        it.next();
+    }
+    end
+}
+
+/// Where the caret goes from `pos` one step forward: after the next character, or after the
+/// whole emoji when one starts there (a flag, a skin tone, a family are one step).
+pub fn next_stop(text: &str, pos: usize) -> usize {
+    match text.get(pos..) {
+        Some(rest) if !rest.is_empty() => pos + sequence_end(rest),
+        _ => pos.min(text.len()),
+    }
+}
+
+/// Where the caret goes from `pos` one step back: before the previous character, or before
+/// the whole emoji that ends there.
+pub fn prev_stop(text: &str, pos: usize) -> usize {
+    let Some(before) = text.get(..pos) else { return pos.min(text.len()) };
+    let mut starts = before.char_indices().rev();
+    let Some((last, c)) = starts.next() else { return 0 };
+    // Plain text: nothing joins to it.
+    if c < '\u{200D}' {
+        return last;
+    }
+    // The longest sequence (of a sensible length) that ends exactly here.
+    let mut best = last;
+    for (s, _) in starts.take(24) {
+        if s + sequence_end(&text[s..]) == pos {
+            best = s;
+        }
+    }
+    best
+}
+
+/// The text cut into the pieces drawn with the text font and the emoji drawn as colour
+/// pictures: (start, end, is an emoji), in bytes. None when there is no emoji in it (the
+/// usual case, found without looking at the font). `in_text_font` says whether the text
+/// font has a character: a symbol it has (©, →, ✓) stays text unless the colour selector
+/// follows it.
+pub fn runs(text: &str, in_text_font: impl Fn(char) -> bool) -> Option<Vec<(usize, usize, bool)>> {
+    // Every emoji is at U+203C or after: three bytes or more, the first one E2 or higher.
+    if !text.bytes().any(|b| b >= 0xE2) {
+        return None;
+    }
+    let mut out: Vec<(usize, usize, bool)> = Vec::new();
+    let mut any = false;
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i..].chars().next()?;
+        let mut len = c.len_utf8();
+        let mut emoji = false;
+        if c >= '\u{203C}' && !is_modifier(c) {
+            let end = sequence_end(&text[i..]);
+            let asked_colour = text[i + c.len_utf8()..].starts_with('\u{FE0F}');
+            if c >= '\u{1F000}' || asked_colour || !in_text_font(c) {
+                // The whole sequence when the font has it; otherwise the first one alone.
+                if has(&text[i..i + end]) {
+                    (len, emoji) = (end, true);
+                } else if end > c.len_utf8() && has(&text[i..i + c.len_utf8()]) {
+                    emoji = true;
+                }
+            }
+        }
+        match out.last_mut() {
+            Some(last) if !emoji && !last.2 => last.1 = i + len,
+            _ => out.push((i, i + len, emoji)),
+        }
+        any |= emoji;
+        i += len;
+    }
+    any.then_some(out)
 }
 
 /// A picture made smaller by averaging the pixels each new one covers (the glyphs come at
@@ -141,20 +263,6 @@ fn shrink(src: &Pixmap, side: u32) -> Option<Pixmap> {
     Some(out)
 }
 
-/// From now on, for `time`, the pictures not made yet are made; after that they are left
-/// for the next painting (`end_budget` says whether any was): a page of new emoji never
-/// costs a long frame.
-pub fn start_budget(time: std::time::Duration) {
-    BUDGET.with(|b| b.set(Some(std::time::Instant::now() + time)));
-    PENDING.with(|p| p.set(false));
-}
-
-/// Ends the limit of `start_budget`; true when a picture was left for the next painting.
-pub fn end_budget() -> bool {
-    BUDGET.with(|b| b.set(None));
-    PENDING.with(|p| p.replace(false))
-}
-
 /// The picture of an emoji in a square of `side` points at `scale`, ready to be drawn with
 /// `Canvas::draw_canvas` (in GPU mode it is sent once and kept). None: no emoji font, or
 /// the font does not have this one.
@@ -164,8 +272,8 @@ pub fn picture(text: &str, side: f32, scale: f32) -> Option<Rc<Canvas>> {
     if let Some(known) = PICTURES.with(|p| p.borrow().get(&key).cloned()) {
         return known;
     }
-    if BUDGET.with(|b| b.get()).is_some_and(|until| std::time::Instant::now() > until) {
-        PENDING.with(|p| p.set(true));
+    // Past the time limit of this painting (`budget`): left for the next one.
+    if crate::budget::over() {
         return None;
     }
     let made = with_font(|face| {
@@ -231,14 +339,57 @@ mod tests {
             return;
         }
         let known = picture("\u{1F600}", 20.0, 1.0).unwrap();
-        start_budget(std::time::Duration::ZERO);
+        crate::budget::start(std::time::Duration::ZERO);
         std::thread::sleep(std::time::Duration::from_millis(2));
         // The one already made still comes; a new one does not, and it is not forgotten.
         assert!(Rc::ptr_eq(&known, &picture("\u{1F600}", 20.0, 1.0).unwrap()));
         assert!(picture("\u{1F60D}", 20.0, 1.0).is_none());
-        assert!(end_budget());
+        assert!(crate::budget::end());
         assert!(picture("\u{1F60D}", 20.0, 1.0).is_some());
-        assert!(!end_budget());
+        assert!(!crate::budget::end());
+    }
+
+    #[test]
+    fn the_caret_steps_over_a_whole_emoji() {
+        let t = "e 👨\u{200D}👩\u{200D}👧 f 🇧🇷🇵🇹 👋🏽 1\u{FE0F}\u{20E3} ok";
+        // Forward, from the start: every stop, as text.
+        let mut stops = vec![0];
+        while *stops.last().unwrap() < t.len() {
+            stops.push(next_stop(t, *stops.last().unwrap()));
+        }
+        let pieces: Vec<&str> = stops.windows(2).map(|w| &t[w[0]..w[1]]).collect();
+        assert_eq!(pieces, ["e", " ", "👨\u{200D}👩\u{200D}👧", " ", "f", " ", "🇧🇷", "🇵🇹", " ", "👋🏽", " ", "1\u{FE0F}\u{20E3}", " ", "o", "k"]);
+        // Back, from the end: the same stops.
+        let mut back = vec![t.len()];
+        while *back.last().unwrap() > 0 {
+            back.push(prev_stop(t, *back.last().unwrap()));
+        }
+        back.reverse();
+        assert_eq!(back, stops);
+        assert_eq!(prev_stop("ação", "ação".len()), "açã".len());
+        assert_eq!(next_stop("ok", 2), 2);
+        assert_eq!(prev_stop("ok", 0), 0);
+    }
+
+    #[test]
+    fn a_text_is_cut_into_text_and_emoji() {
+        // No emoji: nothing to cut, whatever the font.
+        assert_eq!(runs("Olá, ação — “aspas” €", |_| true), None);
+        assert_eq!(sequence_end("\u{1F44B}\u{1F3FD}!"), 8);
+        assert_eq!(sequence_end("\u{1F1E7}\u{1F1F7}\u{1F1E7}"), 8);
+        assert_eq!(sequence_end("\u{1F9D1}\u{200D}\u{1F680} x"), 11);
+        assert_eq!(sequence_end("\u{2764}\u{FE0F}a"), 6);
+        assert_eq!(sequence_end("a\u{1F680}"), 1);
+        if !font() {
+            return;
+        }
+        let text = "oi \u{1F680} e \u{1F44B}\u{1F3FD}\u{1F1E7}\u{1F1F7} fim";
+        let cut: Vec<(&str, bool)> = runs(text, |_| false).unwrap().into_iter().map(|(a, b, e)| (&text[a..b], e)).collect();
+        assert_eq!(cut, [("oi ", false), ("\u{1F680}", true), (" e ", false), ("\u{1F44B}\u{1F3FD}", true), ("\u{1F1E7}\u{1F1F7}", true), (" fim", false)]);
+        // A symbol the text font has stays text; with the colour selector it is an emoji.
+        assert_eq!(runs("a \u{2764} b", |_| true), None);
+        assert_eq!(runs("a \u{2764}\u{FE0F} b", |_| true).unwrap()[1], (2, 8, true));
+        assert_eq!(runs("\u{2192} seta", |_| true), None);
     }
 
     #[test]

@@ -145,11 +145,11 @@ impl TextBuffer {
     }
 
     fn prev_char(&self, pos: usize) -> usize {
-        self.text[..pos].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+        glove_paint::emoji::prev_stop(&self.text, pos)
     }
 
     fn next_char(&self, pos: usize) -> usize {
-        self.text[pos..].chars().next().map(|c| pos + c.len_utf8()).unwrap_or(pos)
+        glove_paint::emoji::next_stop(&self.text, pos)
     }
 
     pub fn left(&mut self, extend: bool, word: bool) {
