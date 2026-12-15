@@ -1789,6 +1789,8 @@ pub enum Extra {
     Control,
     /// The clipboard history (what was copied, to copy again).
     Clipboard,
+    /// Caps Lock is on (shown only while it is).
+    CapsLock,
     /// Ícone de um app na bandeja (StatusNotifierItem: Telegram, Discord, Steam…); sem
     /// imagem, a inicial do nome numa plaquinha.
     Tray { icon: Option<TrayIcon>, title: String },
@@ -1841,6 +1843,7 @@ fn extra_width(fonts: &Fonts, e: &Extra) -> f32 {
         Extra::Recording { tempo, .. } => 22.0 + fonts.measure(tempo, MENUBAR_PX, false),
         Extra::Control => 30.0,
         Extra::Clipboard => 28.0,
+        Extra::CapsLock => 26.0,
         Extra::Tray { .. } => TRAY_ICON + 10.0,
     }
 }
@@ -1856,6 +1859,21 @@ fn clipboard_glyph(c: &mut Canvas, x: f32, y: f32, color: Color) {
     c.fill(rrect(x + 3.2, y, 5.8, 3.6, 1.2), &solid(color));
     c.fill_rect(x + 3.2, y + 7.0, 5.8, 1.2, &solid(color));
     c.fill_rect(x + 3.2, y + 10.0, 4.2, 1.2, &solid(color));
+}
+
+/// The sign of the Caps Lock key (⇪): an arrow pointing up, in outline, on a bar.
+fn caps_lock_glyph(c: &mut Canvas, x: f32, y: f32, color: Color) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(x + 7.0, y + 0.8);
+    pb.line_to(x + 13.4, y + 7.4);
+    pb.line_to(x + 9.8, y + 7.4);
+    pb.line_to(x + 9.8, y + 11.2);
+    pb.line_to(x + 4.2, y + 11.2);
+    pb.line_to(x + 4.2, y + 7.4);
+    pb.line_to(x + 0.6, y + 7.4);
+    pb.close();
+    c.stroke(pb.finish(), &solid(color), 1.2);
+    c.fill(rrect(x + 3.6, y + 13.0, 6.8, 2.2, 0.8), &solid(color));
 }
 
 fn control_glyph(c: &mut Canvas, x: f32, y: f32, color: Color) {
@@ -2240,6 +2258,7 @@ fn draw_extras(c: &mut Canvas, fonts: &Fonts, theme: &Theme, extras: &[Extra], r
             Extra::User { name } => fonts.draw(c, name, a + 8.0, 16.0, MENUBAR_PX, true, col),
             Extra::Control => control_glyph(c, a + 7.0, 3.0, col),
             Extra::Clipboard => clipboard_glyph(c, a + 8.0, 3.0, col),
+            Extra::CapsLock => caps_lock_glyph(c, a + 6.0, 3.0, col),
             Extra::Tray { icon, title } => tray_glyph(c, fonts, icon.as_ref(), title, a + 5.0, (MENUBAR_H as f32 - TRAY_ICON) / 2.0, col),
             Extra::Recording { tempo, aceso } => {
                 // Bolinha vermelha (piscando) e o tempo decorrido ao lado.
@@ -4177,5 +4196,45 @@ mod fan_tilt_tests {
         let (sn, cs) = deg.to_radians().sin_cos();
         let (x, y) = (cx - d * cs, cy - d * sn);
         assert_eq!(fan_hit(&fonts, &names, slots, FAN_BEND, 0.0, x, y), Some(StackPart::Item(i)));
+    }
+}
+
+#[cfg(test)]
+mod quick_search_gpu_tests {
+    use super::*;
+    use crate::gpu::GCmd;
+
+    /// Pixels painted on the CPU and sent as a new picture in one painting of the panel
+    /// (what the GPU keeps — shadow, icons, emoji — does not count: it is sent once).
+    fn cpu_pixels(cmds: &[GCmd]) -> usize {
+        cmds.iter().map(|c| match c { GCmd::Image { w, h, .. } => (*w * *h) as usize, _ => 0 }).sum()
+    }
+
+    /// The panel is the GPU's in every look, with rows and with the emoji grid: a key
+    /// typed never sends a picture of the panel painted on the CPU.
+    #[test]
+    fn the_panel_is_drawn_by_the_gpu_in_every_look() {
+        let Some(fonts) = crate::Fonts::load_system() else { return };
+        let rows: Vec<QsRow> = (0..12)
+            .map(|i| QsRow { section: (i % 4 == 0).then(|| "Aplicativos".to_string()), icon: Icon::Search, name: format!("Resultado {i}"), detail: Some("~/Documentos".into()) })
+            .collect();
+        let cells: Vec<QsCell> = ["😀", "🚀", "🇧🇷", "👋🏽", "→", "✓"].iter().cycle().take(84).map(|t| QsCell { text: t.to_string(), emoji: crate::emoji::has(t) }).collect();
+        let footer = vec![("↩".to_string(), "Abrir".to_string()), ("Ctrl+K".to_string(), "Ações".to_string())];
+        set_chrome_gpu(true);
+        for variant in [Variant::Claro, Variant::Listras, Variant::Grafite, Variant::Moderno, Variant::ModernoEscuro] {
+            let theme = Theme::new(variant);
+            for grid in [false, true] {
+                let grid = grid.then(|| QsGrid { cells: &cells, selected: Some(3), caption: "foguete" });
+                let panel = QsPanel { query: "fog", title: "Busca Rápida", caret: true, rows: &rows, selected: Some(1), searching: false, listed: true, empty: "", footer: &footer, grid };
+                // Twice: the first painting makes what is kept (shadow, pictures).
+                let _ = quick_search(&fonts, &theme, &panel, 1.0).map(|mut c| c.take_gpu());
+                let mut c = quick_search(&fonts, &theme, &panel, 1.0).expect("the panel");
+                assert!(c.gpu_on(), "{variant:?}: not recorded for the GPU");
+                let cmds = c.take_gpu();
+                let (cpu, all) = (cpu_pixels(&cmds), (c.px_width() * c.px_height()) as usize);
+                assert!(cpu * 50 < all, "{variant:?} (grid {}): {cpu} of {all} pixels painted on the CPU", panel.grid.is_some());
+            }
+        }
+        set_chrome_gpu(false);
     }
 }
