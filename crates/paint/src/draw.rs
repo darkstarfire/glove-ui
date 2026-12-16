@@ -806,7 +806,12 @@ impl Canvas {
         let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
         let [px0, py0, px1, py1] = [(x0 - PAD).max(ox), (y0 - PAD).max(oy), (x1 + PAD).min(ox + pw), (y1 + PAD).min(oy + ph)];
         let Some(mut sub) = Pixmap::new((px1 - px0) as u32, (py1 - py0) as u32) else { return false };
-        copy_px(&self.pm, px0 - ox, py0 - oy, &mut sub, 0, 0, px1 - px0, py1 - py0);
+        // In GPU mode the pixels are only what the CPU paints between two GPU commands, cut
+        // out (and cleared) by `gpu_flush` before each one: the surface is clear, and copying
+        // it was 32 MB twice for each region of a 4K window.
+        if self.gpu.is_none() {
+            copy_px(&self.pm, px0 - ox, py0 - oy, &mut sub, 0, 0, px1 - px0, py1 - py0);
+        }
         self.saved.push((std::mem::replace(&mut self.pm, sub), self.off, self.inner));
         self.off = (px0, py0);
         self.inner = [x0, y0, x1, y1];
@@ -815,9 +820,18 @@ impl Canvas {
 
     /// Sai da superfície recortada: o miolo dela volta para a de fora.
     fn pop(&mut self) {
+        if self.saved.is_empty() {
+            return;
+        }
+        if self.gpu.is_some() {
+            // What the CPU painted here goes to the list first (the surface is clear then).
+            self.gpu_flush();
+        }
         let Some((mut pm, off, inner)) = self.saved.pop() else { return };
         let [x0, y0, x1, y1] = self.inner;
-        copy_px(&self.pm, x0 - self.off.0, y0 - self.off.1, &mut pm, x0 - off.0, y0 - off.1, x1 - x0, y1 - y0);
+        if self.gpu.is_none() {
+            copy_px(&self.pm, x0 - self.off.0, y0 - self.off.1, &mut pm, x0 - off.0, y0 - off.1, x1 - x0, y1 - y0);
+        }
         self.pm = pm;
         self.off = off;
         self.inner = inner;
@@ -949,6 +963,21 @@ impl Canvas {
         }
         self.gpu_flush();
         Some(self.inner)
+    }
+
+    /// GPU mode: the list of a scratch canvas (`take_gpu`) painted with its top left at
+    /// (`x`, `y`) points, cropped to its `w`×`h` points and to what shows here.
+    pub fn embed_gpu(&mut self, cmds: Vec<crate::gpu::GCmd>, x: f32, y: f32, w: f32, h: f32) {
+        let Some(clip) = self.gpu_begin() else { return };
+        let s = self.scale;
+        let (ox, oy) = ((x * s).round() as i32, (y * s).round() as i32);
+        let clip = inter(clip, [ox, oy, ox + (w * s).round() as i32, oy + (h * s).round() as i32]);
+        if is_empty(clip) {
+            return;
+        }
+        if let Some(g) = &mut self.gpu {
+            g.cmds.extend(cmds.into_iter().filter_map(|c| crate::gpu::moved(c, ox, oy, clip)));
+        }
     }
 
     pub fn gpu_push_all(&mut self, v: Vec<crate::gpu::GCmd>) {
@@ -1281,10 +1310,23 @@ impl Canvas {
             let full = [0, 0, self.px_width() as i32, self.px_height() as i32];
             let clip = self.user_clip.map_or(full, |c| inter(c, full));
             let b = inter(r, clip);
-            if let Some(g) = &mut self.gpu {
+            if self.gpu.is_some() {
                 // GPU mode: this drawing is painted on the CPU, here.
                 if !self.empty {
-                    g.touch(b);
+                    // Far from what was painted on the CPU before (a thin line at the top of
+                    // a window, another at the bottom): that goes in the list first, on its
+                    // own. One box around both was most of a 4K window sent as a picture.
+                    let wasteful = self.gpu.as_ref().and_then(|g| g.seg).is_some_and(|s| {
+                        let area = |r: [i32; 4]| (r[2] - r[0]).max(0) as i64 * (r[3] - r[1]).max(0) as i64;
+                        let u = [s[0].min(b[0]), s[1].min(b[1]), s[2].max(b[2]), s[3].max(b[3])];
+                        area(u) > 2 * (area(s) + area(b)) + 64 * 64
+                    });
+                    if wasteful {
+                        self.gpu_flush();
+                    }
+                    if let Some(g) = &mut self.gpu {
+                        g.touch(b);
+                    }
                 }
                 return self.empty;
             }
@@ -2829,3 +2871,4 @@ mod rect_in_rrect_tests {
         assert_eq!(rect_in_rrect([0.0, 0.0, 12.0, 50.0], c, rc), None);
     }
 }
+

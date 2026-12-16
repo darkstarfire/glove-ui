@@ -256,11 +256,14 @@ impl Gpu {
 
     /// Paints a tile (`w`×`h` pixels) from its list and sends it (the surface commits;
     /// with synchronized subsurfaces it shows when the window commits). `false`: failed.
+    /// The list is painted at the top left of the buffer, which may be larger (`tile_buffer`):
+    /// the viewport of the tile shows only its part.
     pub(crate) fn paint(&mut self, t: &mut EglTile, w: i32, h: i32, cmds: &[GCmd]) -> bool {
-        if self.fit(t, w, h).is_none() {
+        let (bw, bh) = if self.nvidia { tile_buffer(t.size, (w, h)) } else { (w, h) };
+        if self.fit(t, bw, bh).is_none() {
             return false;
         }
-        unsafe { self.paint_on(t.surf, w, h, cmds, true, None) }
+        unsafe { self.paint_on(t.surf, bw, bh, cmds, true, None) }
     }
 
     /// The window: how many frames old the buffer it paints next is (0 = unknown, paint all).
@@ -314,6 +317,21 @@ impl Gpu {
             }
         }
     }
+}
+
+/// The buffer of a tile that needs `need` pixels, with the NVIDIA driver: the one it has
+/// (`cur`) while the tile fits in it without wasting much, else a new one with room to grow.
+/// There a new size costs a new EGL window (see `fit`), tens of milliseconds a frame while a
+/// tile grows or shrinks along an animation (a folder changing its view).
+pub(crate) fn tile_buffer(cur: (i32, i32), need: (i32, i32)) -> (i32, i32) {
+    let (w, h) = (need.0.max(1), need.1.max(1));
+    let fits = cur.0 >= w && cur.1 >= h;
+    let wasteful = cur.0 as i64 * cur.1 as i64 > 2 * (w as i64 * h as i64) + 256 * 256;
+    if fits && !wasteful {
+        return cur;
+    }
+    let up = |v: i32, step: i32| (v + step - 1) / step * step;
+    (up(w, 64).min(16384).max(w), up(h + h / 4, 256).min(16384).max(h))
 }
 
 /// Measures painting a list on the real GPU, off screen (no window, nothing shown): the

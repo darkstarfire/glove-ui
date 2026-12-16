@@ -1706,6 +1706,18 @@ impl<'a> Ui<'a> {
             },
         };
         sc.dark_remap = self.c.dark_remap;
+        if self.c.gpu_on() {
+            // Painted by the GPU: what it draws goes into the window's list (moved and
+            // cropped), not painted on the CPU and sent as a picture of all of `r` every
+            // frame (the Icons view of Files: 7 million pixels a frame at 4K).
+            sc.start_gpu();
+            f(&mut sc, self.fonts);
+            let cmds = sc.take_gpu();
+            self.c.embed_gpu(cmds, r.x, r.y, r.w, r.h);
+            self.mem.scratch.insert(id, sc);
+            self.mem.scratch_used.push(id);
+            return;
+        }
         self.c.begin_sub(&mut sc, r.x, r.y);
         sc.clear(Color::TRANSPARENT);
         f(&mut sc, self.fonts);

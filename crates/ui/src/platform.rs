@@ -1250,15 +1250,19 @@ impl<A: App> Runner<A> {
             }
         }
         for p in &places {
-            // With the NVIDIA driver, a tile painted by the GPU that changed size (the window
-            // grew, as when maximized) gets a surface of its own again: there the first buffer
+            // With the NVIDIA driver, a tile painted by the GPU whose buffer changes size (it
+            // grew past its room, as when maximized: `gpu::tile_buffer`) gets a surface of its
+            // own again: there the first buffer
             // after the EGL window changes size is still of the old size, and the viewport's
             // source, already at the new size, falls outside it — a protocol error, and the
             // compositor closes the app.
             let resized = match (w.tiles.get(&p.tid), w.mem.layers.get(&p.tid)) {
                 (Some(t), Some(layer)) => {
                     t.version != p.version
-                        && t.egl.as_ref().is_some_and(|e| e.size() != (layer.canvas.px_width() as i32, layer.canvas.px_height() as i32))
+                        && t.egl.as_ref().is_some_and(|e| {
+                            let need = (layer.canvas.px_width() as i32, layer.canvas.px_height() as i32);
+                            crate::gpu::tile_buffer(e.size(), need) != e.size()
+                        })
                         && crate::gpu::with(display, |g| g.is_some_and(|g| g.is_nvidia()))
                 }
                 _ => false,
@@ -1337,7 +1341,8 @@ impl<A: App> Runner<A> {
                     let ok = crate::gpu::with(display, |g| {
                         let Some(g) = g else { return false };
                         if t.egl.is_none() {
-                            t.egl = g.new_tile(surf, pw, ph);
+                            let (bw, bh) = if g.is_nvidia() { crate::gpu::tile_buffer((0, 0), (pw, ph)) } else { (pw, ph) };
+                            t.egl = g.new_tile(surf, bw, bh);
                         }
                         match &mut t.egl {
                             Some(e) => g.paint(e, pw, ph, cmds),
@@ -1350,7 +1355,8 @@ impl<A: App> Runner<A> {
                     }
                     t.buffer = None;
                     t.version = p.version;
-                    t.shown = (pw, ph);
+                    // The buffer may be larger than the tile (NVIDIA: room to grow).
+                    t.shown = t.egl.as_ref().map_or((pw, ph), |e| e.size());
                     changed = true;
                     sent += 1;
                     continue;
@@ -3621,6 +3627,23 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: App + 'static> Runner<A>);
 mod tests {
     /// A tile's source past its buffer (the window grew, the buffer is the old one) is cut
     /// to the buffer: the error of the NVIDIA case (3549 of 999 px) can't happen.
+    #[test]
+    fn a_tile_buffer_keeps_its_size_while_the_tile_fits() {
+        use crate::gpu::tile_buffer;
+        let first = tile_buffer((0, 0), (3840, 600));
+        assert!(first.0 >= 3840 && first.1 >= 750);
+        // Growing and shrinking a little along an animation: the same buffer.
+        for h in [600, 640, 700, 750, 520, 400] {
+            assert_eq!(tile_buffer(first, (3840, h)), first);
+        }
+        // Past its room: a larger one.
+        let grown = tile_buffer(first, (3840, 900));
+        assert!(grown.1 >= 900 && grown != first);
+        // Much smaller: it does not keep wasting memory.
+        let small = tile_buffer(grown, (3840, 100));
+        assert!(small.1 < 900 && small.1 >= 100);
+    }
+
     #[test]
     fn source_stays_inside_the_buffer() {
         use super::source_inside;

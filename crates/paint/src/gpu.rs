@@ -198,6 +198,71 @@ fn paint_shape(pm: &mut tiny_skia::Pixmap, sh: &ShapeCmd) {
     }
 }
 
+/// A command listed on a canvas of its own, moved by (`dx`, `dy`) pixels and cropped to
+/// `clip` (pixels of the canvas it goes into): what a scratch canvas painted (`Ui::clipped`)
+/// goes into the window's list as it is, for the GPU. `Clear` goes away: a scratch canvas
+/// made clear shows what is under it, as when it was copied over on the CPU. `None`: nothing
+/// shows.
+pub fn moved(cmd: GCmd, dx: i32, dy: i32, clip: [i32; 4]) -> Option<GCmd> {
+    let meet = |a: [i32; 4], b: [i32; 4]| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    let shift = |r: [i32; 4]| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy];
+    let empty = |r: [i32; 4]| r[0] >= r[2] || r[1] >= r[3];
+    match cmd {
+        GCmd::Rect { r, color } => {
+            let r = meet(shift(r), clip);
+            (!empty(r)).then_some(GCmd::Rect { r, color })
+        }
+        GCmd::Glyph { x, y, key, bits, clip: c, color } => {
+            let c = meet(shift(c), clip);
+            (!empty(c)).then_some(GCmd::Glyph { x: x + dx, y: y + dy, key, bits, clip: c, color })
+        }
+        GCmd::Image { x, y, w, h, data } => {
+            let (x, y) = (x + dx, y + dy);
+            let r = meet([x, y, x + w as i32, y + h as i32], clip);
+            if empty(r) {
+                return None;
+            }
+            if r == [x, y, x + w as i32, y + h as i32] {
+                return Some(GCmd::Image { x, y, w, h, data });
+            }
+            // Only the part inside.
+            let (cw, ch) = ((r[2] - r[0]) as usize, (r[3] - r[1]) as usize);
+            let mut out = Vec::with_capacity(cw * ch * 4);
+            for row in 0..ch {
+                let at = ((r[1] - y) as usize + row) * w as usize * 4 + (r[0] - x) as usize * 4;
+                out.extend_from_slice(&data[at..at + cw * 4]);
+            }
+            Some(GCmd::Image { x: r[0], y: r[1], w: cw as u32, h: ch as u32, data: out })
+        }
+        GCmd::Cached { x, y, w, h, id, data, clip: c } => {
+            let c = meet(shift(c), clip);
+            (!empty(c)).then_some(GCmd::Cached { x: x + dx, y: y + dy, w, h, id, data, clip: c })
+        }
+        GCmd::Sprite { dst, w, h, id, data, clip: c } => {
+            let c = meet(shift(c), clip);
+            let (fx, fy) = (dx as f32, dy as f32);
+            (!empty(c)).then_some(GCmd::Sprite { dst: [dst[0] + fx, dst[1] + fy, dst[2] + fx, dst[3] + fy], w, h, id, data, clip: c })
+        }
+        GCmd::Shape(mut sh) => {
+            let c = meet(shift(sh.clip), clip);
+            if empty(c) {
+                return None;
+            }
+            let (fx, fy) = (dx as f32, dy as f32);
+            sh.clip = c;
+            sh.rect = [sh.rect[0] + fx, sh.rect[1] + fy, sh.rect[2] + fx, sh.rect[3] + fy];
+            sh.path = sh.path.clone().transform(tiny_skia::Transform::from_translate(fx, fy))?;
+            if let Some(m) = &sh.mesh {
+                let quads: Vec<[f32; 8]> = m.iter().map(|q| [q[0] + fx, q[1] + fy, q[2] + fx, q[3] + fy, q[4] + fx, q[5] + fy, q[6] + fx, q[7] + fy]).collect();
+                sh.mesh = Some(Rc::new(quads));
+            }
+            Some(GCmd::Shape(sh))
+        }
+        GCmd::Clear { .. } => None,
+        GCmd::Mask { x, y, w, h, cov } => Some(GCmd::Mask { x: x + dx, y: y + dy, w, h, cov }),
+    }
+}
+
 pub fn replay(cmds: &[GCmd], pm: &mut tiny_skia::Pixmap) {
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let over = |data: &mut [u8], i: usize, c: [f32; 4], k: f32| {
@@ -345,6 +410,29 @@ pub fn replay(cmds: &[GCmd], pm: &mut tiny_skia::Pixmap) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scratch_command_moves_and_stays_inside() {
+        use super::{moved, GCmd};
+        let clip = [10, 10, 60, 60];
+        match moved(GCmd::Rect { r: [0, 0, 100, 20], color: [1.0; 4] }, 5, 5, clip) {
+            Some(GCmd::Rect { r, .. }) => assert_eq!(r, [10, 10, 60, 25]),
+            _ => panic!("a rectangle in view stays"),
+        }
+        assert!(moved(GCmd::Rect { r: [0, 0, 4, 4], color: [1.0; 4] }, 0, 0, clip).is_none());
+        // A scratch canvas made clear shows what is under it: no hole in the window.
+        assert!(moved(GCmd::Clear { r: [0, 0, 100, 100] }, 0, 0, clip).is_none());
+        // A picture half outside: only its part inside, the right pixels.
+        let data: Vec<u8> = (0..20 * 20).flat_map(|i| [(i % 20) as u8, (i / 20) as u8, 0, 255]).collect();
+        match moved(GCmd::Image { x: 0, y: 0, w: 20, h: 20, data }, 50, 50, clip) {
+            Some(GCmd::Image { x, y, w, h, data }) => {
+                assert_eq!((x, y, w, h), (50, 50, 10, 10));
+                assert_eq!(&data[..4], &[0, 0, 0, 255]);
+                assert_eq!(&data[(9 * 10 + 9) * 4..][..2], &[9, 9]);
+            }
+            _ => panic!("the part of the picture inside stays"),
+        }
+    }
+
     use super::*;
     use crate::draw::{rgba, rrect, solid, Canvas};
 
