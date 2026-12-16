@@ -72,6 +72,20 @@ pub struct ShapeCmd {
     /// bottom-left, bottom-right) that the GPU fills whole with `fill` (no smoothed edge);
     /// `rect` is then only its bounds. The CPU paints `path`.
     pub mesh: Option<Rc<Vec<[f32; 8]>>>,
+    /// Only what falls inside this other shape shows (`Canvas::fill_clipped`: a gradient
+    /// inside a rounded box, a ring inside a field): the GPU multiplies the two coverages.
+    pub within: Option<Rc<Within>>,
+}
+
+/// The shape a `ShapeCmd` is cut to: a rounded rectangle or an oval, by its distance.
+pub struct Within {
+    /// x0, y0, x1, y1 in pixels.
+    pub rect: [f32; 4],
+    /// The corners (top-left, top-right, bottom-right, bottom-left), pixels.
+    pub radii: [f32; 4],
+    pub oval: bool,
+    /// Its path in points (played on the CPU: the mask).
+    pub path: tiny_skia::Path,
 }
 
 pub enum GCmd {
@@ -87,8 +101,8 @@ pub enum GCmd {
     /// A picture that does not change, kept by the GPU by `id` (sent once) and drawn scaled
     /// to `dst` (pixels, not rounded) with smoothing: what moves in an animation (the items
     /// of a view changing in Files) is moved by the GPU, not painted again on the CPU and
-    /// sent as a new picture every frame. Cropped to `clip`.
-    Sprite { dst: [f32; 4], w: u32, h: u32, id: u64, data: Pic, clip: [i32; 4] },
+    /// sent as a new picture every frame. Cropped to `clip`, times `alpha` (a fading picture).
+    Sprite { dst: [f32; 4], w: u32, h: u32, id: u64, data: Pic, clip: [i32; 4], alpha: f32 },
     /// A rounded rectangle or an oval, filled or outlined (see `ShapeCmd`).
     Shape(Box<ShapeCmd>),
     /// Makes a rectangle transparent (what is under the window shows there).
@@ -190,6 +204,20 @@ fn paint_shape(pm: &mut tiny_skia::Pixmap, sh: &ShapeCmd) {
         m
     };
     let t = tiny_skia::Transform::from_scale(sh.scale, sh.scale);
+    let mask = match &sh.within {
+        Some(w) => {
+            let mut m = mask.or_else(|| {
+                let mut m = tiny_skia::Mask::new(pm.width(), pm.height())?;
+                m.data_mut().fill(255);
+                Some(m)
+            });
+            if let Some(m) = m.as_mut() {
+                m.intersect_path(&w.path, tiny_skia::FillRule::Winding, true, t);
+            }
+            m
+        }
+        None => mask,
+    };
     if sh.stroke > 0.0 {
         let s = tiny_skia::Stroke { width: sh.stroke / sh.scale, ..Default::default() };
         pm.stroke_path(&sh.path, &sh.paint, &s, t, mask.as_ref());
@@ -238,10 +266,10 @@ pub fn moved(cmd: GCmd, dx: i32, dy: i32, clip: [i32; 4]) -> Option<GCmd> {
             let c = meet(shift(c), clip);
             (!empty(c)).then_some(GCmd::Cached { x: x + dx, y: y + dy, w, h, id, data, clip: c })
         }
-        GCmd::Sprite { dst, w, h, id, data, clip: c } => {
+        GCmd::Sprite { dst, w, h, id, data, clip: c, alpha } => {
             let c = meet(shift(c), clip);
             let (fx, fy) = (dx as f32, dy as f32);
-            (!empty(c)).then_some(GCmd::Sprite { dst: [dst[0] + fx, dst[1] + fy, dst[2] + fx, dst[3] + fy], w, h, id, data, clip: c })
+            (!empty(c)).then_some(GCmd::Sprite { dst: [dst[0] + fx, dst[1] + fy, dst[2] + fx, dst[3] + fy], w, h, id, data, clip: c, alpha })
         }
         GCmd::Shape(mut sh) => {
             let c = meet(shift(sh.clip), clip);
@@ -251,7 +279,13 @@ pub fn moved(cmd: GCmd, dx: i32, dy: i32, clip: [i32; 4]) -> Option<GCmd> {
             let (fx, fy) = (dx as f32, dy as f32);
             sh.clip = c;
             sh.rect = [sh.rect[0] + fx, sh.rect[1] + fy, sh.rect[2] + fx, sh.rect[3] + fy];
-            sh.path = sh.path.clone().transform(tiny_skia::Transform::from_translate(fx, fy))?;
+            // The path is in points (painted times the scale).
+            sh.path = sh.path.clone().transform(tiny_skia::Transform::from_translate(fx / sh.scale, fy / sh.scale))?;
+            if let Some(w) = &sh.within {
+                let k = sh.scale;
+                let path = w.path.clone().transform(tiny_skia::Transform::from_translate(fx / k, fy / k))?;
+                sh.within = Some(Rc::new(Within { rect: [w.rect[0] + fx, w.rect[1] + fy, w.rect[2] + fx, w.rect[3] + fy], radii: w.radii, oval: w.oval, path }));
+            }
             if let Some(m) = &sh.mesh {
                 let quads: Vec<[f32; 8]> = m.iter().map(|q| [q[0] + fx, q[1] + fy, q[2] + fx, q[3] + fy, q[4] + fx, q[5] + fy, q[6] + fx, q[7] + fy]).collect();
                 sh.mesh = Some(Rc::new(quads));
@@ -332,28 +366,22 @@ pub fn replay(cmds: &[GCmd], pm: &mut tiny_skia::Pixmap) {
                     }
                 }
             }
-            GCmd::Sprite { dst, w, h, data: img, clip, .. } => {
-                // On the CPU (a recording played back): the nearest pixel of the picture.
+            GCmd::Sprite { dst, w, h, data: img, clip, alpha, .. } => {
+                // On the CPU (a recording played back): smoothed, as the GPU samples it.
                 let [cx0, cy0, cx1, cy1] = [clip[0].max(0), clip[1].max(0), clip[2].min(pw), clip[3].min(ph)];
                 let (dw, dh) = (dst[2] - dst[0], dst[3] - dst[1]);
-                if dw <= 0.0 || dh <= 0.0 || img.len() < (*w * *h * 4) as usize {
+                if dw <= 0.0 || dh <= 0.0 || img.len() < (*w * *h * 4) as usize || cx0 >= cx1 || cy0 >= cy1 {
                     continue;
                 }
-                for yy in (dst[1].floor() as i32).max(cy0)..(dst[3].ceil() as i32).min(cy1) {
-                    let sy = (((yy as f32 + 0.5 - dst[1]) / dh * *h as f32) as i32).clamp(0, *h as i32 - 1);
-                    for xx in (dst[0].floor() as i32).max(cx0)..(dst[2].ceil() as i32).min(cx1) {
-                        let sx = (((xx as f32 + 0.5 - dst[0]) / dw * *w as f32) as i32).clamp(0, *w as i32 - 1);
-                        let s = ((sy * *w as i32 + sx) * 4) as usize;
-                        let a = img[s + 3] as u32;
-                        if a == 0 {
-                            continue;
-                        }
-                        let i = ((yy * pw + xx) * 4) as usize;
-                        let inv = 255 - a;
-                        for j in 0..4 {
-                            data[i + j] = (img[s + j] as u32 + (data[i + j] as u32 * inv + 127) / 255).min(255) as u8;
-                        }
-                    }
+                let Some(src) = tiny_skia::PixmapRef::from_bytes(&img[..(*w * *h * 4) as usize], *w, *h) else { continue };
+                let Some(mut mask) = tiny_skia::Mask::new(pw as u32, ph as u32) else { continue };
+                if let Some(r) = tiny_skia::Rect::from_ltrb(cx0 as f32, cy0 as f32, cx1 as f32, cy1 as f32) {
+                    mask.fill_path(&tiny_skia::PathBuilder::from_rect(r), tiny_skia::FillRule::Winding, false, tiny_skia::Transform::identity());
+                }
+                let paint = tiny_skia::PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                let t = tiny_skia::Transform::from_scale(dw / *w as f32, dh / *h as f32).post_translate(dst[0], dst[1]);
+                if let Some(mut dstpm) = tiny_skia::PixmapMut::from_bytes(data, pw as u32, ph as u32) {
+                    dstpm.draw_pixmap(0, 0, src, &paint, t, Some(&mask));
                 }
             }
             GCmd::Clear { r } => {

@@ -878,7 +878,103 @@ impl<A: App> Dispatch2<WpFractionalScaleV1, Runner<A>> for FracData {
 }
 
 /// Abre a janela e roda até ela ser fechada.
+/// The CPU audit (`GLOVE_CPU_AUDIT=FILE`, `tools/cpu-audit`): instead of opening a window,
+/// the app draws the frames of a fixed script off screen (as large as a window maximized on
+/// a 4K screen at scale 1.5, or its own size when fixed: idle, the pointer over a grid of
+/// points, the wheel, idle again), as the platform paints them with the GPU, and FILE gets,
+/// for each part of the script, the time of a frame and the pixels still painted on the CPU
+/// (sent to the GPU as pictures), then where in the code they were painted. Nothing is
+/// shown and nothing goes to the compositor.
+fn cpu_audit<A: App>(opts: &WindowOptions, mut app: A, out: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+    let theme = theme_from_config();
+    let fonts = Fonts::load_system().ok_or("nenhuma fonte encontrada")?;
+    let doc_fonts = Fonts::load_document().ok_or("nenhuma fonte encontrada")?;
+    let scale: f32 = std::env::var("GLOVE_CPU_AUDIT_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
+    let (w, h) = if opts.fixed { (opts.size.0 as f32, opts.size.1 as f32) } else { (3840.0 / scale, (2160.0 - 96.0) / scale) };
+    let mut mem = Memory::with_app_icon(app_icon(&opts.app_id));
+    mem.gpu_layers = true;
+    mem.gpu_paint = true;
+    glove_paint::chrome::set_chrome_gpu(true);
+    let mk = |pos: (f32, f32), moved: bool, scroll: f32| Input { active: true, inside: true, pos, moved, scroll, ..Input::default() };
+    let mid = (w / 2.0, h / 2.0);
+    let mut steps: Vec<(&str, Input)> = Vec::new();
+    for _ in 0..6 {
+        steps.push(("parado", mk(mid, false, 0.0)));
+    }
+    for gy in 0..5 {
+        for gx in 0..8 {
+            steps.push(("mouse", mk(((gx as f32 + 0.5) * w / 8.0, (gy as f32 + 0.5) * h / 5.0), true, 0.0)));
+        }
+    }
+    for i in 0..8 {
+        steps.push(("rolar", mk(mid, false, if i < 4 { 60.0 } else { -60.0 })));
+    }
+    for _ in 0..4 {
+        steps.push(("parado", mk(mid, false, 0.0)));
+    }
+    let mut phases: Vec<(&str, Vec<(f64, u64, usize)>)> = Vec::new();
+    let mut seen_layer = 0u64;
+    glove_paint::audit::start();
+    for (label, input) in &steps {
+        let Some(mut c) = Canvas::new(w, h, scale) else { return Err("canvas".into()) };
+        c.dark_remap = glove_paint::theme::dark();
+        glove_paint::draw::set_grad_remap((c.dark_remap, glove_paint::theme::modern()));
+        c.start_gpu();
+        let t = std::time::Instant::now();
+        if !app.paints_background() {
+            c.clear(theme.body_a);
+            c.pinstripes(0.0, 0.0, w, h, theme.body_a, theme.body_b);
+        }
+        {
+            let mut ui = Ui::new(&mut c, &theme, &fonts, &doc_fonts, !opts.fixed, input, &mut mem);
+            app.ui(&mut ui);
+            let _ = ui.finish();
+        }
+        let cmds = c.take_gpu();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let pic = |cmds: &[glove_paint::gpu::GCmd]| cmds.iter().map(|c| if let glove_paint::gpu::GCmd::Image { w, h, .. } = c { *w as u64 * *h as u64 } else { 0 }).sum::<u64>();
+        let mut px = pic(&cmds);
+        // The tiles of the scrolling layers painted again in this frame.
+        let mut newest = seen_layer;
+        for l in mem.layers.values() {
+            if l.version > seen_layer {
+                newest = newest.max(l.version);
+                px += l.cmds.as_deref().map_or(0, pic);
+            }
+        }
+        seen_layer = newest;
+        mem.layer_out.clear();
+        mem.drop_requests();
+        match phases.last_mut() {
+            Some((l, v)) if l == label => v.push((ms, px, cmds.len())),
+            _ => phases.push((label, vec![(ms, px, cmds.len())])),
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let sites = glove_paint::audit::take();
+    let frames = steps.len() as u64;
+    let mut r = String::new();
+    let _ = writeln!(r, "app {} {}x{} pontos, escala {scale} ({}x{} pixels)", opts.app_id, w as i32, h as i32, (w * scale) as i32, (h * scale) as i32);
+    for (label, v) in &phases {
+        let n = v.len() as f64;
+        let avg = v.iter().map(|x| x.0).sum::<f64>() / n;
+        let max = v.iter().map(|x| x.0).fold(0.0, f64::max);
+        let px = v.iter().map(|x| x.1).sum::<u64>() as f64 / n;
+        let cmds = v.iter().map(|x| x.2).sum::<usize>() as f64 / n;
+        let _ = writeln!(r, "fase {label}: {} quadros, {avg:.1} ms em media, {max:.1} ms no pior, {px:.0} pixels da CPU por quadro, {cmds:.0} comandos", v.len());
+    }
+    for (site, px, n) in sites.iter().take(25) {
+        let _ = writeln!(r, "cpu {:>10} px/quadro {:>6} vezes  {site}", px / frames, n);
+    }
+    std::fs::write(&out, r)?;
+    Ok(())
+}
+
 pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(out) = std::env::var_os("GLOVE_CPU_AUDIT") {
+        return cpu_audit(&opts, app, std::path::PathBuf::from(out));
+    }
     glove_config::tune_memory();
     let conn = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init(&conn)?;

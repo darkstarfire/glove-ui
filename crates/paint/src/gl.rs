@@ -127,7 +127,7 @@ precision mediump float;
 #endif
 varying highp vec2 v_uv; varying vec4 v_color; varying float v_mode;
 uniform sampler2D u_tex; uniform sampler2D u_img;
-void main() { gl_FragColor = v_mode > 0.5 ? texture2D(u_img, v_uv) : v_color * texture2D(u_tex, v_uv).a; }\0";
+void main() { gl_FragColor = v_mode > 0.5 ? texture2D(u_img, v_uv) * v_color : v_color * texture2D(u_tex, v_uv).a; }\0";
 
 // Shapes (rounded rectangles and ovals, `GCmd::Shape`): each pixel takes the distance to
 // the edge (smooth over one pixel) and its color, solid or from a linear or radial gradient
@@ -147,6 +147,7 @@ uniform float u_mesh;
 uniform vec4 u_rect; uniform vec4 u_rad; uniform float u_oval; uniform float u_stroke;
 uniform float u_kind; uniform vec4 u_color; uniform vec4 u_geom; uniform float u_n;
 uniform float u_pos[8]; uniform vec4 u_col[8];
+uniform float u_within; uniform vec4 u_wrect; uniform vec4 u_wrad;
 float sd_rrect(vec2 q, vec2 b, vec4 r) {
   float rr = q.x < 0.0 ? (q.y < 0.0 ? r.x : r.w) : (q.y < 0.0 ? r.y : r.z);
   vec2 d = abs(q) - b + rr;
@@ -181,6 +182,13 @@ void main() {
   float cov = clamp(0.5 - d, 0.0, 1.0);
   // A mesh (a band between two lines): the distances below its top and above its bottom.
   if (u_mesh > 0.5) cov = clamp(v_e.x + 0.5, 0.0, 1.0) * clamp(v_e.y + 0.5, 0.0, 1.0);
+  // Cut to another shape (1: rounded rectangle, 2: oval): its coverage times this one.
+  if (u_within > 0.5) {
+    vec2 wc = (u_wrect.xy + u_wrect.zw) * 0.5;
+    vec2 wb = (u_wrect.zw - u_wrect.xy) * 0.5;
+    float wd = u_within > 1.5 ? sd_oval(v_p - wc, wb) : sd_rrect(v_p - wc, wb, u_wrad);
+    cov *= clamp(0.5 - wd, 0.0, 1.0);
+  }
   vec4 col = u_color;
   if (u_kind > 0.5) {
     float t;
@@ -289,7 +297,7 @@ pub struct Painter {
     prog: Option<(u32, i32, i32, u32, u32)>,
     /// The program of shapes and its uniforms (see `SHAPE_UNIFORMS`); `Some(None)`: it did
     /// not compile (shapes are then painted on the CPU, as pictures).
-    shape: Option<Option<(u32, [i32; 13])>>,
+    shape: Option<Option<(u32, [i32; 16])>>,
     /// The program of blurs and its uniforms (texel, mode, sigma, dim, picture).
     blur: Option<Option<(u32, [i32; 5])>>,
     u_flip: i32,
@@ -777,7 +785,7 @@ impl Painter {
                         self.page_h = 0;
                         self.flush();
                     }
-                    GCmd::Sprite { dst, w: sw, h: sh, id, data, clip } => {
+                    GCmd::Sprite { dst, w: sw, h: sh, id, data, clip, alpha } => {
                         self.flush();
                         let (sw, sh) = (*sw as i32, *sh as i32);
                         let (dw, dh) = (dst[2] - dst[0], dst[3] - dst[1]);
@@ -801,7 +809,8 @@ impl Painter {
                         (gl.glBindTexture)(GL_TEXTURE_2D, tex);
                         (gl.glActiveTexture)(GL_TEXTURE0);
                         (gl.glUniform2f)(u_isize, sw as f32, sh as f32);
-                        Self::quad(&mut self.verts, [x0, y0, x1, y1], uv, [1.0; 4], 1);
+                        // Premultiplied: all four times the alpha.
+                        Self::quad(&mut self.verts, [x0, y0, x1, y1], uv, [alpha.clamp(0.0, 1.0); 4], 1);
                         self.page_h = 0;
                         self.flush();
                     }
@@ -870,7 +879,7 @@ impl Painter {
     }
 
     /// The program of shapes, compiled the first time.
-    unsafe fn shape_program(&mut self) -> Option<(u32, [i32; 13])> {
+    unsafe fn shape_program(&mut self) -> Option<(u32, [i32; 16])> {
         if let Some(p) = self.shape {
             return p;
         }
@@ -901,8 +910,8 @@ impl Painter {
                         (gl.glDeleteProgram)(prog);
                         None
                     } else {
-                        let names = [c"u_size", c"u_flip", c"u_rect", c"u_rad", c"u_oval", c"u_stroke", c"u_kind", c"u_color", c"u_geom", c"u_n", c"u_pos", c"u_col", c"u_mesh"];
-                        let mut loc = [0i32; 13];
+                        let names = [c"u_size", c"u_flip", c"u_rect", c"u_rad", c"u_oval", c"u_stroke", c"u_kind", c"u_color", c"u_geom", c"u_n", c"u_pos", c"u_col", c"u_mesh", c"u_within", c"u_wrect", c"u_wrad"];
+                        let mut loc = [0i32; 16];
                         for (l, n) in loc.iter_mut().zip(names) {
                             *l = (gl.glGetUniformLocation)(prog, n.as_ptr());
                         }
@@ -948,6 +957,14 @@ impl Painter {
             (gl.glUniform1f)(loc[4], if sh.oval { 1.0 } else { 0.0 });
             (gl.glUniform1f)(loc[12], if sh.mesh.is_some() { 1.0 } else { 0.0 });
             (gl.glUniform1f)(loc[5], sh.stroke);
+            match &sh.within {
+                Some(w) => {
+                    (gl.glUniform1f)(loc[13], if w.oval { 2.0 } else { 1.0 });
+                    (gl.glUniform4f)(loc[14], w.rect[0], w.rect[1], w.rect[2], w.rect[3]);
+                    (gl.glUniform4f)(loc[15], w.radii[0], w.radii[1], w.radii[2], w.radii[3]);
+                }
+                None => (gl.glUniform1f)(loc[13], 0.0),
+            }
             let (kind, color, geom, stops): (f32, [f32; 4], [f32; 4], &[(f32, [f32; 4])]) = match &sh.fill {
                 crate::gpu::GFill::Solid(c) => (0.0, *c, [0.0; 4], &[]),
                 crate::gpu::GFill::Linear(g, st) => (1.0, [0.0; 4], *g, st),
@@ -1023,6 +1040,11 @@ impl Painter {
             paint: sh.paint.clone(),
             scale: sh.scale,
             mesh: None,
+            within: sh.within.as_ref().and_then(|w| {
+                let (dx, dy) = (-x0 as f32, -y0 as f32);
+                let path = w.path.clone().transform(tiny_skia::Transform::from_translate(dx / sh.scale, dy / sh.scale))?;
+                Some(std::rc::Rc::new(crate::gpu::Within { rect: [w.rect[0] + dx, w.rect[1] + dy, w.rect[2] + dx, w.rect[3] + dy], radii: w.radii, oval: w.oval, path }))
+            }),
         };
         crate::gpu::replay(&[GCmd::Shape(Box::new(moved))], &mut pm);
         let cmd = GCmd::Image { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32, data: pm.data().to_vec() };

@@ -464,6 +464,46 @@ impl Fp {
     }
 }
 
+/// The pictures drawn in GPU mode that came as pixels (`draw_pixmap_t`, `draw_canvas`), by
+/// their content: the GPU keeps each one as a texture under the same id, so a picture drawn
+/// again (an icon, a photo, a dial that did not change) is sent once and the pixels are not
+/// copied again. The oldest go past `KEPT_BYTES`.
+const KEPT_BYTES: usize = 192 << 20;
+
+thread_local! {
+    static KEPT: std::cell::RefCell<(std::collections::HashMap<u64, (std::rc::Rc<Vec<u8>>, u64, u64)>, usize, u64)> = std::cell::RefCell::new((std::collections::HashMap::new(), 0, 0));
+}
+
+/// The id and the pixels of a picture of `w`×`h` pixels (`data`, RGBA premultiplied), kept.
+fn kept_picture(data: &[u8], w: u32, h: u32) -> (u64, std::rc::Rc<Vec<u8>>) {
+    let mut k = Fp::new(0x6b65_7074);
+    k.u(w as u64);
+    k.u(h as u64);
+    k.bytes(data);
+    let key = k.finish();
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let (map, bytes, tick) = &mut *kept;
+        *tick += 1;
+        let now = *tick;
+        if let Some(e) = map.get_mut(&key) {
+            e.2 = now;
+            return (e.1, e.0.clone());
+        }
+        while *bytes + data.len() > KEPT_BYTES && !map.is_empty() {
+            let Some((&old, _)) = map.iter().min_by_key(|(_, v)| v.2) else { break };
+            if let Some(v) = map.remove(&old) {
+                *bytes -= v.0.len();
+            }
+        }
+        let id = crate::gpu::new_picture_id();
+        let pic = std::rc::Rc::new(data.to_vec());
+        *bytes += pic.len();
+        map.insert(key, (pic.clone(), id, now));
+        (id, pic)
+    })
+}
+
 struct FpWriter<'a>(&'a mut Fp);
 
 impl std::fmt::Write for FpWriter<'_> {
@@ -992,11 +1032,28 @@ impl Canvas {
     /// paints nothing. `true` = listed. Anything else (other paths, patterns, other blend
     /// modes, more than 8 stops) is painted on the CPU as before.
     fn gpu_shape(&mut self, p: &Path, paint: &Paint, width: f32) -> bool {
+        self.gpu_shape_in(p, paint, width, None)
+    }
+
+    /// `gpu_shape`, only what falls inside `within` (a rounded rectangle or an oval, or it
+    /// is not done: `false`).
+    fn gpu_shape_in(&mut self, p: &Path, paint: &Paint, width: f32, within: Option<&Path>) -> bool {
         if self.gpu.is_none() || self.empty || paint.blend_mode != tiny_skia::BlendMode::SourceOver {
             return false;
         }
         let Some(geo) = recall_shape(p) else { return false };
         let k = self.scale;
+        let within = match within {
+            None => None,
+            Some(w) => {
+                let (r, radii, oval) = match recall_shape(w) {
+                    Some(ShapeGeo::RRect(r, c)) => (r, c, false),
+                    Some(ShapeGeo::Oval(r)) => (r, [0.0; 4], true),
+                    None => return false,
+                };
+                Some(std::rc::Rc::new(crate::gpu::Within { rect: [r[0] * k, r[1] * k, (r[0] + r[2]) * k, (r[1] + r[3]) * k], radii: radii.map(|v| v * k), oval, path: w.clone() }))
+            }
+        };
         let fill = match &paint.shader {
             Shader::SolidColor(c) => crate::gpu::GFill::Solid(crate::gpu::premul_f(*c)),
             Shader::LinearGradient(_) => match recall_linear(&paint.shader) {
@@ -1044,6 +1101,7 @@ impl Canvas {
                 paint: owned,
                 scale: k,
                 mesh: None,
+                within,
             })));
         }
         true
@@ -1100,6 +1158,7 @@ impl Canvas {
                         paint: owned,
                         scale: k,
                         mesh: Some(std::rc::Rc::new(quads)),
+                        within: None,
                     })));
                 }
                 return;
@@ -1324,6 +1383,9 @@ impl Canvas {
                     if wasteful {
                         self.gpu_flush();
                     }
+                    if crate::audit::on() {
+                        crate::audit::painted_on_cpu(b);
+                    }
                     if let Some(g) = &mut self.gpu {
                         g.touch(b);
                     }
@@ -1379,6 +1441,9 @@ impl Canvas {
             Some(v) => v,
             None => {
                 let Some(mut pm) = Pixmap::new(w as u32, h as u32) else { return false };
+                if crate::audit::on() {
+                    crate::audit::painted_on_cpu(r);
+                }
                 draw(&mut pm, Transform::from_scale(self.scale, self.scale).post_translate(-r[0] as f32, -r[1] as f32));
                 let v = (crate::gpu::new_picture_id(), crate::gpu::Pic::Vec(std::rc::Rc::new(pm.take())));
                 SMALL.with(|c| {
@@ -1463,7 +1528,7 @@ impl Canvas {
         if self.gpu.is_some() {
             if let Some(clip) = self.gpu_begin() {
                 if let Some(g) = &mut self.gpu {
-                    g.cmds.push(crate::gpu::GCmd::Sprite { dst, w: img.width(), h: img.height(), id, data: crate::gpu::Pic::Vec(data.clone()), clip });
+                    g.cmds.push(crate::gpu::GCmd::Sprite { dst, w: img.width(), h: img.height(), id, data: crate::gpu::Pic::Vec(data.clone()), clip, alpha: 1.0 });
                 }
             }
             return;
@@ -1490,6 +1555,19 @@ impl Canvas {
 
     /// Desenha um pixmap com uma transformação em pixels da imagem inteira.
     pub fn draw_pixmap_t(&mut self, img: tiny_skia::PixmapRef, paint: &PixmapPaint, t: Transform) {
+        // GPU mode: moved and scaled (no turn nor slant), mixed over what is there, at any
+        // opacity — a texture the GPU keeps (`kept_picture`), not pixels painted here.
+        if self.gpu.is_some() && t.kx == 0.0 && t.ky == 0.0 && t.sx > 0.0 && t.sy > 0.0 && paint.blend_mode == tiny_skia::BlendMode::SourceOver {
+            if let Some(clip) = self.gpu_begin() {
+                let (w, h) = (img.width(), img.height());
+                let dst = [t.tx, t.ty, t.tx + t.sx * w as f32, t.ty + t.sy * h as f32];
+                let (id, data) = kept_picture(img.data(), w, h);
+                if let Some(g) = &mut self.gpu {
+                    g.cmds.push(crate::gpu::GCmd::Sprite { dst, w, h, id, data: crate::gpu::Pic::Vec(data), clip, alpha: paint.opacity });
+                }
+            }
+            return;
+        }
         if self.rec.is_some() || self.empty {
             let mut h = Fp::new(16);
             for v in [t.sx, t.kx, t.ky, t.sy, t.tx, t.ty, paint.opacity] {
@@ -2133,6 +2211,10 @@ impl Canvas {
                 }
             }
         }
+        // A rounded rectangle or an oval inside another: the GPU draws it cut to the other.
+        if self.gpu_shape_in(&p, paint, 0.0, Some(&cl)) {
+            return;
+        }
         let mut k = Fp::new(0);
         k.path(&cl);
         let masked = |pm: &mut Pixmap, t: Transform| {
@@ -2242,11 +2324,14 @@ impl Canvas {
                 }
                 return;
             }
-            // Painted on the CPU here (no fingerprint needed in GPU mode).
-            if self.note([ox, oy, ox + sw, oy + sh], 0) {
-                return;
+            // A picture painted on the CPU elsewhere (a dial, a preview): a texture the GPU
+            // keeps while it does not change (`kept_picture`), not copied here every frame.
+            if let Some(clip) = self.gpu_begin() {
+                let (id, data) = kept_picture(other.data(), sw as u32, sh as u32);
+                if let Some(g) = &mut self.gpu {
+                    g.cmds.push(crate::gpu::GCmd::Cached { x: ox, y: oy, w: sw as u32, h: sh as u32, id, data: crate::gpu::Pic::Vec(data), clip });
+                }
             }
-            self.blit_canvas(other, ox, oy);
             return;
         }
         if self.rec.is_some() {

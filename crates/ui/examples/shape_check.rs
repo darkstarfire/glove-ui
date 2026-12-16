@@ -23,6 +23,25 @@ fn main() {
                 ("dock_label", Box::new(|| chrome::dock_label(&f, "Arquivos", scale))),
                 ("wall_waves", Box::new(|| glove_ui::paint::wallpaper::render_part_gpu(&theme, "waves", 400.0, 250.0, scale))),
                 ("wall_aurora", Box::new(|| glove_ui::paint::wallpaper::render_part_gpu(&theme, "aurora", 400.0, 250.0, scale))),
+                ("clipped", Box::new(|| {
+                    // A gradient box cut to a rounded one, a ring cut to an oval, a fading
+                    // picture and a picture painted elsewhere (the cases moved to the GPU).
+                    let mut c = chrome::gpu_canvas(300.0, 160.0, scale)?;
+                    let g = glove_ui::paint::draw::vgrad(10.0, 90.0, &[(0.0, glove_ui::paint::Color::from_rgba8(40, 90, 200, 255)), (1.0, glove_ui::paint::Color::from_rgba8(240, 240, 250, 255))]);
+                    c.fill_clipped(glove_ui::paint::draw::rrect(0.0, 0.0, 140.0, 60.0, 4.0), &g, glove_ui::paint::draw::rrect(10.0, 10.0, 120.0, 80.0, 18.0));
+                    let mut solid = glove_ui::paint::tiny_skia::Paint::default();
+                    solid.anti_alias = true;
+                    solid.set_color_rgba8(200, 60, 40, 200);
+                    c.fill_clipped(glove_ui::paint::draw::rrect(150.0, 20.0, 130.0, 50.0, 25.0), &solid, glove_ui::paint::draw::oval(160.0, 0.0, 120.0, 120.0));
+                    let mut pic = glove_ui::paint::Pixmap::new((40.0 * scale) as u32, (30.0 * scale) as u32)?;
+                    pic.fill(glove_ui::paint::Color::from_rgba8(30, 160, 90, 255));
+                    let pp = glove_ui::paint::tiny_skia::PixmapPaint { opacity: 0.5, quality: glove_ui::paint::tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                    c.draw_pixmap_t(pic.as_ref(), &pp, glove_ui::paint::tiny_skia::Transform::from_translate(20.0 * scale, 110.0 * scale));
+                    let mut other = Canvas::new(50.0, 30.0, scale)?;
+                    other.clear(glove_ui::paint::Color::from_rgba8(90, 30, 160, 255));
+                    c.draw_canvas(&other, 120.0, 110.0);
+                    Some(c)
+                })),
                 ("saver_waves", Box::new(|| {
                     let mut c = chrome::gpu_canvas(400.0, 250.0, scale)?;
                     glove_ui::paint::saver::draw(&mut c, &f, "waves", 400.0, 250.0, 7.5, ("10:42", "sexta"));
