@@ -490,6 +490,21 @@ struct TileSurf {
     place: Option<(i32, i32, i32, i32, i32)>,
     /// Its EGL window (painted by the GPU of the app).
     egl: Option<crate::gpu::EglTile>,
+    /// The size in pixels of the buffer it shows (0×0: none yet).
+    shown: (i32, i32),
+}
+
+/// The source of a tile's viewport, `[x, y, w, h]` in buffer pixels, kept inside the buffer it
+/// will show (`buf`): a source outside it is a protocol error, and the compositor closes the
+/// app. 0×0: no buffer yet (nothing to check).
+fn source_inside(src: [f64; 4], buf: (i32, i32)) -> [f64; 4] {
+    if buf.0 <= 0 || buf.1 <= 0 {
+        return src;
+    }
+    let (bw, bh) = (buf.0 as f64, buf.1 as f64);
+    let x = src[0].clamp(0.0, bw - 1.0);
+    let y = src[1].clamp(0.0, bh - 1.0);
+    [x, y, src[2].min(bw - x).max(1.0), src[3].min(bh - y).max(1.0)]
 }
 
 impl Drop for TileSurf {
@@ -1264,13 +1279,15 @@ impl<A: App> Runner<A> {
                     surface.set_input_region(Some(empty.wl_region()));
                 }
                 let viewport = vp.get_viewport(&surface, qh, NoEvents);
-                w.tiles.insert(p.tid, TileSurf { surface, sub, viewport, buffer: None, version: 0, place: None, egl: None });
+                w.tiles.insert(p.tid, TileSurf { surface, sub, viewport, buffer: None, version: 0, place: None, egl: None, shown: (0, 0) });
             }
             let Some(t) = w.tiles.get_mut(&p.tid) else { continue };
             let Some(layer) = w.mem.layers.get(&p.tid) else { continue };
             let (pw, ph) = (layer.canvas.px_width() as i32, layer.canvas.px_height() as i32);
             let repaint = t.version != p.version;
             let mut commit = repaint;
+            // The buffer of this commit: the new one when painted again, else the one there.
+            let buf = if repaint { (pw, ph) } else { t.shown };
             // Where it goes and what part shows first: painting by the GPU commits the surface.
             let place = (p.x.round() as i32, p.y.round() as i32, p.w.round() as i32, p.src_y, p.h_px);
             if let Some((src, dst_h)) = p.stretch {
@@ -1278,7 +1295,8 @@ impl<A: App> Runner<A> {
                 let k = if fractional { 1.0 } else { int_scale as f64 };
                 t.sub.set_position(place.0, place.1);
                 t.surface.set_buffer_scale(if fractional { 1 } else { int_scale });
-                t.viewport.set_source(src[0] as f64 / k, src[1] as f64 / k, src[2] as f64 / k, src[3] as f64 / k);
+                let [x, y, sw, sh] = source_inside([src[0] as f64, src[1] as f64, src[2] as f64, src[3] as f64], buf);
+                t.viewport.set_source(x / k, y / k, sw / k, sh / k);
                 t.viewport.set_destination(place.2.max(1), (dst_h.round() as i32).max(1));
                 // The next frame painted as usual places it again.
                 t.place = None;
@@ -1292,12 +1310,14 @@ impl<A: App> Runner<A> {
                     let bottom = top + p.h_px as f64 / scale;
                     let dh = (bottom.round() - top.round()) as i32;
                     t.surface.set_buffer_scale(1);
-                    t.viewport.set_source(0.0, p.src_y as f64, pw as f64, p.h_px as f64);
+                    let [x, y, sw, sh] = source_inside([0.0, p.src_y as f64, pw as f64, p.h_px as f64], buf);
+                    t.viewport.set_source(x, y, sw, sh);
                     t.viewport.set_destination(place.2.max(1), dh.max(1));
                 } else {
                     let k = int_scale as f64;
                     t.surface.set_buffer_scale(int_scale);
-                    t.viewport.set_source(0.0, p.src_y as f64 / k, pw as f64 / k, p.h_px as f64 / k);
+                    let [x, y, sw, sh] = source_inside([0.0, p.src_y as f64, pw as f64, p.h_px as f64], buf);
+                    t.viewport.set_source(x / k, y / k, sw / k, sh / k);
                     t.viewport.set_destination(place.2.max(1), ((p.h_px as f64 / k).round() as i32).max(1));
                 }
                 t.place = Some(place);
@@ -1330,6 +1350,7 @@ impl<A: App> Runner<A> {
                     }
                     t.buffer = None;
                     t.version = p.version;
+                    t.shown = (pw, ph);
                     changed = true;
                     sent += 1;
                     continue;
@@ -1348,6 +1369,7 @@ impl<A: App> Runner<A> {
                 t.surface.damage_buffer(0, 0, pw, ph);
                 t.buffer = Some(buf);
                 t.version = p.version;
+                t.shown = (pw, ph);
                 sent += 1;
             }
             if commit {
@@ -3597,6 +3619,17 @@ smithay_client_toolkit::delegate_dispatch2!(@<A: App + 'static> Runner<A>);
 
 #[cfg(test)]
 mod tests {
+    /// A tile's source past its buffer (the window grew, the buffer is the old one) is cut
+    /// to the buffer: the error of the NVIDIA case (3549 of 999 px) can't happen.
+    #[test]
+    fn source_stays_inside_the_buffer() {
+        use super::source_inside;
+        assert_eq!(source_inside([0.0, 0.0, 3549.0, 256.0], (999, 256)), [0.0, 0.0, 999.0, 256.0]);
+        assert_eq!(source_inside([0.0, 200.0, 999.0, 100.0], (999, 256)), [0.0, 200.0, 999.0, 56.0]);
+        assert_eq!(source_inside([10.0, 0.0, 50.0, 50.0], (999, 256)), [10.0, 0.0, 50.0, 50.0]);
+        assert_eq!(source_inside([0.0, 0.0, 3549.0, 256.0], (0, 0)), [0.0, 0.0, 3549.0, 256.0]);
+    }
+
     /// The wheel steps: `value120` first (a high-resolution wheel sends fractions of a
     /// step), `discrete` from an older compositor, nothing from a touchpad.
     #[test]
