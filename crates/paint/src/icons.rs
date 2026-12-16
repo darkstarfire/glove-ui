@@ -1274,10 +1274,16 @@ fn glyph_ink(pm: &mut Canvas, g: Glyph, cx: f32, cy: f32, s: f32, color: Color) 
             pm.stroke(oval(cx - h * 0.88, cy - h * 0.66, s * 0.88, s * 0.66), &ink, 1.5);
         }
         Glyph::Sidebar => {
-            pm.stroke(rrect(cx - h + 0.5, cy - h * 0.75 + 0.5, s - 1.0, s * 0.75 * 2.0 - 1.0, 1.0), &ink, 1.0);
-            pm.fill_rect(cx - h + s * 0.32, cy - h * 0.75, 1.0, s * 0.75 * 2.0, &ink);
+            // A window lying down (as wide as the glyph, 3/4 of it tall), the side column
+            // with three thumbnails.
+            let (top, th) = ((cy - h * 0.75).round(), (s * 0.75).round());
+            let left = (cx - h).round();
+            pm.stroke(rrect(left + 0.5, top + 0.5, s.round() - 1.0, th - 1.0, 1.0), &ink, 1.0);
+            pm.fill_rect((left + s * 0.32).round(), top, 1.0, th, &ink);
+            let cell = th / 3.0;
             for i in 0..3 {
-                pm.fill_rect(cx - h + s * 0.08, cy - h * 0.5 + i as f32 * s * 0.22, s * 0.16, s * 0.12, &ink);
+                let y = (top + cell * i as f32 + cell * 0.3).round();
+                pm.fill_rect((left + s * 0.09).round(), y, (s * 0.16).round().max(1.0), (cell * 0.4).round().max(1.0), &ink);
             }
         }
         Glyph::AlignJustify => {
@@ -1602,6 +1608,23 @@ mod mide_probe {
         }
         if let Ok(dir) = std::env::var("GLOVE_TEST_PNG") {
             c.pm.save_png(std::path::Path::new(&dir).join("mide.png")).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod glyph_bounds {
+    /// The sidebar glyph stays inside its square (it was 1.5 times as tall, over the button).
+    #[test]
+    fn the_sidebar_glyph_fits_its_square() {
+        let mut c = super::Canvas::new(40.0, 40.0, 1.0).unwrap();
+        super::glyph(&mut c, super::Glyph::Sidebar, 20.0, 20.0, 16.0, tiny_skia::Color::BLACK);
+        let w = c.pm.width() as usize;
+        for (k, px) in c.pm.pixels().iter().enumerate() {
+            if px.alpha() > 0 {
+                let (x, y) = ((k % w) as f32, (k / w) as f32);
+                assert!((11.0..=29.0).contains(&x) && (13.0..=27.0).contains(&y), "ink at {x},{y}");
+            }
         }
     }
 }
