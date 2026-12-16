@@ -3046,6 +3046,15 @@ impl<'a> Ui<'a> {
         self.indent(label_w + sp, |ui| ui.small(text));
     }
 
+    /// The embossed box of the panels (the one under the tabs of [`Ui::tab_box`], without
+    /// tabs) at `r`: the frame of a group of controls the app places itself, as the steps of
+    /// a window of steps. Draw it before the content.
+    pub fn group_box(&mut self, r: Rect) {
+        self.c.fill(rrect(r.x, r.y, r.w, r.h, 6.0), &solid(rgba(0, 0, 0, 12)));
+        self.c.stroke(rrect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 6.0), &solid(rgba(0, 0, 0, 55)), 1.0);
+        self.c.fill_clipped(rrect(r.x, r.y, r.w, 5.0, 0.0), &vgrad(r.y + 1.0, r.y + 5.0, &[(0.0, rgba(0, 0, 0, 22)), (1.0, rgba(0, 0, 0, 0))]), rrect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, 5.0));
+    }
+
     /// Caixa em relevo com abas (segmentado de texto) centradas na borda de cima.
     /// Devolve verdadeiro quando a aba muda.
     pub fn tab_box(&mut self, value: &mut usize, labels: &[&str], height: f32, f: impl FnOnce(&mut Self)) -> bool {
@@ -3058,9 +3067,7 @@ impl<'a> Ui<'a> {
         let (x0, y0) = self.cursor();
         let r = self.alloc(w, height);
         let b = Rect::new(r.x, r.y + SEGMENT_H / 2.0, r.w, r.h - SEGMENT_H / 2.0);
-        self.c.fill(rrect(b.x, b.y, b.w, b.h, 6.0), &solid(rgba(0, 0, 0, 12)));
-        self.c.stroke(rrect(b.x + 0.5, b.y + 0.5, b.w - 1.0, b.h - 1.0, 6.0), &solid(rgba(0, 0, 0, 55)), 1.0);
-        self.c.fill_clipped(rrect(b.x, b.y, b.w, 5.0, 0.0), &vgrad(b.y + 1.0, b.y + 5.0, &[(0.0, rgba(0, 0, 0, 22)), (1.0, rgba(0, 0, 0, 0))]), rrect(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0, 5.0));
+        self.group_box(b);
         let mut changed = false;
         self.area(Rect::new(x0, y0, w, SEGMENT_H), |ui| {
             if let Some(i) = ui.segmented_text(labels, Some(*value)) {

@@ -298,6 +298,12 @@ impl Gpu {
                 self.broken = true;
                 return false;
             }
+            // The NVIDIA driver (before explicit sync, 560) sends the buffer to the compositor
+            // without a fence: the compositor could read it while the GPU still draws it, and
+            // the window flashes torn. The frame is finished here first (Mesa sends a fence).
+            if self.nvidia {
+                self.painter.finish();
+            }
             match (damage, self.swap_damage) {
                 (Some(d), Some(swap)) if !d.is_empty() => {
                     // EGL counts the rows from the bottom.
