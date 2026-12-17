@@ -79,6 +79,49 @@ pub struct ShapeCmd {
     /// A shadow (`Canvas::shadow_gpu`), in pixels: the color times `(1 - d / blur)³` at the
     /// distance `d` outside the shape (whole inside it). 0: a plain shape.
     pub blur: f32,
+    /// A free shape (any path, `Canvas::fill` and `stroke` of what is not a rounded box or
+    /// an oval): its edges as line segments, which the GPU walks for each pixel (`rect` is
+    /// then its bounds). The CPU paints `path`.
+    pub segs: Option<Rc<Segs>>,
+}
+
+/// The edges of a free shape for the GPU: each point two texels' worth of RGBA (x and y in
+/// 1/16 pixel, 16 bits each, from the corner of `ShapeCmd::rect`), two points a segment.
+pub struct Segs {
+    /// RGBA bytes: x high, x low, y high, y low — one texel a point.
+    pub texels: Vec<u8>,
+    pub n: usize,
+    pub even_odd: bool,
+    /// Made from an outline: the CPU strokes `ShapeCmd::path` with it (as it would have),
+    /// the GPU fills the outline's shape.
+    pub cpu_stroke: Option<tiny_skia::Stroke>,
+}
+
+/// Most segments of a free shape the GPU fills (more: painted once on the CPU and kept).
+pub const MAX_SEGS: usize = 1024;
+/// The biggest free shape (pixels across): the points are kept in 16 bits of 1/16 pixel.
+pub const MAX_SEG_SPAN: f32 = 4000.0;
+
+impl Segs {
+    /// The segments (x0, y0, x1, y1 in pixels from `origin`). `None`: too many, or a point
+    /// out of reach.
+    pub fn new(segs: &[[f32; 4]], origin: [f32; 2], even_odd: bool) -> Option<Self> {
+        if segs.is_empty() || segs.len() > MAX_SEGS {
+            return None;
+        }
+        let mut texels = Vec::with_capacity(segs.len() * 8);
+        let q = |v: f32| -> Option<u16> {
+            let f = (v * 16.0).round();
+            (0.0..=65535.0).contains(&f).then_some(f as u16)
+        };
+        for s in segs {
+            for (x, y) in [(s[0], s[1]), (s[2], s[3])] {
+                let (x, y) = (q(x - origin[0])?, q(y - origin[1])?);
+                texels.extend_from_slice(&[(x >> 8) as u8, x as u8, (y >> 8) as u8, y as u8]);
+            }
+        }
+        Some(Self { texels, n: segs.len(), even_odd, cpu_stroke: None })
+    }
 }
 
 /// The shape a `ShapeCmd` is cut to: a rounded rectangle or an oval, by its distance.
@@ -251,11 +294,14 @@ fn paint_shape(pm: &mut tiny_skia::Pixmap, sh: &ShapeCmd) {
         }
         None => mask,
     };
-    if sh.stroke > 0.0 {
+    if let Some(s) = sh.segs.as_ref().and_then(|s| s.cpu_stroke.as_ref()) {
+        pm.stroke_path(&sh.path, &sh.paint, s, t, mask.as_ref());
+    } else if sh.stroke > 0.0 {
         let s = tiny_skia::Stroke { width: sh.stroke / sh.scale, ..Default::default() };
         pm.stroke_path(&sh.path, &sh.paint, &s, t, mask.as_ref());
     } else {
-        pm.fill_path(&sh.path, &sh.paint, tiny_skia::FillRule::Winding, t, mask.as_ref());
+        let rule = if sh.segs.as_ref().is_some_and(|s| s.even_odd) { tiny_skia::FillRule::EvenOdd } else { tiny_skia::FillRule::Winding };
+        pm.fill_path(&sh.path, &sh.paint, rule, t, mask.as_ref());
     }
 }
 

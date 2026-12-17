@@ -49,6 +49,53 @@ fn main() {
                     c.draw_canvas(&sh, 0.0, 0.0);
                     Some(c)
                 })),
+                ("free", Box::new(|| {
+                    // Free shapes (`ShapeCmd::segs`): a star, a wave with curves, a curved
+                    // outline, a ring by the even-odd rule, a wavy underline.
+                    use glove_ui::paint::tiny_skia::{FillRule, PathBuilder};
+                    let mut c = chrome::gpu_canvas(360.0, 200.0, scale)?;
+                    let mut paint = glove_ui::paint::tiny_skia::Paint::default();
+                    paint.anti_alias = true;
+                    paint.set_color_rgba8(30, 90, 200, 230);
+                    let mut pb = PathBuilder::new();
+                    for i in 0..10 {
+                        let a = i as f32 * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
+                        let r = if i % 2 == 0 { 45.0 } else { 18.0 };
+                        let (x, y) = (60.0 + r * a.cos(), 60.0 + r * a.sin());
+                        if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                    }
+                    pb.close();
+                    c.fill(pb.finish(), &paint);
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(120.0, 100.0);
+                    pb.cubic_to(150.0, 20.0, 190.0, 160.0, 230.0, 40.0);
+                    pb.quad_to(250.0, 90.0, 230.0, 110.0);
+                    pb.close();
+                    let g = glove_ui::paint::draw::vgrad(30.0, 110.0, &[(0.0, glove_ui::paint::Color::from_rgba8(240, 120, 40, 255)), (1.0, glove_ui::paint::Color::from_rgba8(160, 30, 120, 255))]);
+                    c.fill(pb.finish(), &g);
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(250.0, 20.0);
+                    pb.cubic_to(340.0, 20.0, 260.0, 110.0, 345.0, 110.0);
+                    paint.set_color_rgba8(20, 20, 20, 255);
+                    c.stroke(pb.finish(), &paint, 3.0);
+                    let mut pb = PathBuilder::new();
+                    pb.push_circle(60.0, 150.0, 35.0);
+                    pb.push_circle(60.0, 150.0, 20.0);
+                    paint.set_color_rgba8(40, 160, 90, 255);
+                    c.fill_rule(pb.finish(), &paint, FillRule::EvenOdd);
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(120.0, 170.0);
+                    let mut x = 120.0;
+                    let mut up = true;
+                    while x < 340.0 {
+                        pb.quad_to(x + 2.0, if up { 167.0 } else { 173.0 }, x + 4.0, 170.0);
+                        x += 4.0;
+                        up = !up;
+                    }
+                    paint.set_color_rgba8(220, 40, 40, 255);
+                    c.stroke(pb.finish(), &paint, 1.0);
+                    Some(c)
+                })),
                 ("saver_waves", Box::new(|| {
                     let mut c = chrome::gpu_canvas(400.0, 250.0, scale)?;
                     glove_ui::paint::saver::draw(&mut c, &f, "waves", 400.0, 250.0, 7.5, ("10:42", "sexta"));

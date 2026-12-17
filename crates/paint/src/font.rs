@@ -87,6 +87,9 @@ pub struct Fonts {
     /// again (every frame of a window full of text), a line is copied, not measured again
     /// letter by letter (kerning, lookups).
     runs: RefCell<HashMap<u64, std::rc::Rc<[RunGlyph]>, crate::gpu::FxBuild>>,
+    /// Texts cut with "…" to a width (`ellipsize`), by text, size, weight and width: a list
+    /// of long lines (Logs) measured letter by letter again every frame cost most of it.
+    cut: RefCell<HashMap<u64, Option<std::rc::Rc<str>>, crate::gpu::FxBuild>>,
 }
 
 /// A letter of a line laid out: where it goes (pixels, from the pixel where the line
@@ -112,7 +115,7 @@ impl Fonts {
 fn new_fonts(regular: FontVec, bold: Option<FontVec>) -> Fonts {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Fonts { regular, bold, cache: RefCell::new(HashMap::default()), fallbacks: std::cell::OnceCell::new(), id, runs: RefCell::new(HashMap::default()) }
+    Fonts { regular, bold, cache: RefCell::new(HashMap::default()), fallbacks: std::cell::OnceCell::new(), id, runs: RefCell::new(HashMap::default()), cut: RefCell::new(HashMap::default()) }
 }
 
 /// Arquivo de uma família de fonte instalada (via fontconfig).
@@ -428,6 +431,25 @@ impl Fonts {
     /// Cuts the text with "…" to fit in `max_w` (the whole text when it fits); an emoji is
     /// never cut in the middle.
     pub fn ellipsize(&self, text: &str, px: f32, bold: bool, max_w: f32) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::gpu::FxHasher::default();
+        text.hash(&mut h);
+        (px.to_bits(), bold, max_w.to_bits()).hash(&mut h);
+        let key = h.finish();
+        // `None` kept: the text fits whole (no copy kept of it).
+        if let Some(k) = self.cut.borrow().get(&key) {
+            return k.as_deref().map_or_else(|| text.to_string(), str::to_string);
+        }
+        let out = self.ellipsize_uncached(text, px, bold, max_w);
+        let mut cut = self.cut.borrow_mut();
+        if cut.len() >= RUNS_KEPT {
+            cut.clear();
+        }
+        cut.insert(key, (out != text).then(|| std::rc::Rc::from(out.as_str())));
+        out
+    }
+
+    fn ellipsize_uncached(&self, text: &str, px: f32, bold: bool, max_w: f32) -> String {
         let Some(runs) = self.emoji_runs(text, bold) else { return self.ellipsize_plain(text, px, bold, max_w) };
         if self.measure(text, px, bold) <= max_w {
             return text.to_string();

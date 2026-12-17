@@ -1742,11 +1742,14 @@ impl<'a> Ui<'a> {
             self.mem.scratch_used.push(id);
             return;
         }
+        // Only noting (the first pass of a frame): nothing is painted on it, so a clear one
+        // stays clear (else the GPU pass after it cleared all of it again, every frame).
+        let dry = self.c.is_dry();
         self.c.begin_sub(&mut sc, r.x, r.y);
         sc.clear(Color::TRANSPARENT);
         f(&mut sc, self.fonts);
         self.c.end_sub(&mut sc, r.x, r.y);
-        self.mem.scratch.insert(id, (sc, false));
+        self.mem.scratch.insert(id, (sc, dry && clean));
         self.mem.scratch_used.push(id);
     }
 

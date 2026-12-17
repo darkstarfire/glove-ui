@@ -909,6 +909,11 @@ impl Canvas {
 
     /// Prepara um canvas de rascunho que vai ser copiado para este em (x, y):
     /// só anotando, ele também só anota; com recorte, pinta só a parte à vista.
+    /// Only noting what would be drawn (the first pass of a frame): nothing is painted.
+    pub fn is_dry(&self) -> bool {
+        self.rec.as_ref().is_some_and(|r| r.dry)
+    }
+
     pub fn begin_sub(&self, sc: &mut Canvas, x: f32, y: f32) {
         if let Some(rec) = &self.rec {
             sc.start_record(rec.dry);
@@ -1139,7 +1144,91 @@ impl Canvas {
                 mesh: None,
                 within,
                 blur: 0.0,
+                segs: None,
             })));
+        }
+        true
+    }
+
+    /// GPU mode: any path (not a rounded box nor an oval) filled with a solid color or a
+    /// gradient goes in the list as a free shape (`ShapeCmd::segs`): its edges, flattened
+    /// into segments, which the GPU walks for each pixel — the CPU paints nothing. `true` =
+    /// listed. Too many segments or too big (the cost grows with both): `false`.
+    fn gpu_path(&mut self, p: &Path, paint: &Paint, rule: FillRule, within: Option<&Path>) -> bool {
+        if self.gpu.is_none() || self.empty || paint.blend_mode != tiny_skia::BlendMode::SourceOver {
+            return false;
+        }
+        let k = self.scale;
+        let b = p.bounds();
+        if !self.visible(b.left() - 1.0, b.top() - 1.0, b.width() + 2.0, b.height() + 2.0) {
+            return true;
+        }
+        let (bw, bh) = (b.width() * k, b.height() * k);
+        if bw > crate::gpu::MAX_SEG_SPAN || bh > crate::gpu::MAX_SEG_SPAN {
+            return false;
+        }
+        let within = match within {
+            None => None,
+            Some(w) => {
+                let (r, radii, oval) = match recall_shape(w) {
+                    Some(ShapeGeo::RRect(r, c)) => (r, c, false),
+                    Some(ShapeGeo::Oval(r)) => (r, [0.0; 4], true),
+                    None => return false,
+                };
+                Some(std::rc::Rc::new(crate::gpu::Within { rect: [r[0] * k, r[1] * k, (r[0] + r[2]) * k, (r[1] + r[3]) * k], radii: radii.map(|v| v * k), oval, path: w.clone() }))
+            }
+        };
+        let Some((fill, owned)) = gpu_fill(paint, k) else { return false };
+        let segs = flatten(p, k);
+        // What each pixel costs is a walk over all the segments: a big shape with many of
+        // them stays painted once on the CPU (`gpu_small`) or as before.
+        if segs.is_empty() || segs.len() > crate::gpu::MAX_SEGS || (bw + 3.0) * (bh + 3.0) * segs.len() as f32 > 64.0e6 {
+            return false;
+        }
+        let origin = [(b.left() * k).floor() - 2.0, (b.top() * k).floor() - 2.0];
+        let Some(sg) = crate::gpu::Segs::new(&segs, origin, rule == FillRule::EvenOdd) else { return false };
+        let Some(clip) = self.gpu_begin() else { return true };
+        if let Some(g) = &mut self.gpu {
+            g.cmds.push(crate::gpu::GCmd::Shape(Box::new(crate::gpu::ShapeCmd {
+                rect: [origin[0], origin[1], b.right() * k, b.bottom() * k],
+                radii: [0.0; 4],
+                oval: false,
+                stroke: 0.0,
+                fill,
+                clip,
+                path: p.clone(),
+                paint: owned,
+                scale: k,
+                mesh: None,
+                within,
+                blur: 0.0,
+                segs: Some(std::rc::Rc::new(sg)),
+            })));
+        }
+        true
+    }
+
+    /// GPU mode: the outline of `p` drawn with `stroke` as a free shape (the shape tiny-skia
+    /// fills for it). `false`: not listed.
+    fn gpu_outline(&mut self, p: &Path, paint: &Paint, stroke: &Stroke) -> bool {
+        if self.gpu.is_none() || self.empty || stroke.width <= 0.0 {
+            return false;
+        }
+        let Some(o) = p.stroke(stroke, self.scale) else { return false };
+        let n = self.gpu.as_ref().map_or(0, |g| g.cmds.len());
+        if !self.gpu_path(&o, paint, FillRule::Winding, None) {
+            return false;
+        }
+        // Played on the CPU: the stroke as it is (thin lines are drawn as hairlines there).
+        if let Some(g) = &mut self.gpu {
+            if g.cmds.len() > n {
+                if let Some(crate::gpu::GCmd::Shape(sh)) = g.cmds.last_mut() {
+                    if let Some(sg) = sh.segs.as_mut().and_then(std::rc::Rc::get_mut) {
+                        sg.cpu_stroke = Some(stroke.clone());
+                        sh.path = p.clone();
+                    }
+                }
+            }
         }
         true
     }
@@ -1197,6 +1286,7 @@ impl Canvas {
                         mesh: Some(std::rc::Rc::new(quads)),
                         within: None,
                         blur: 0.0,
+                        segs: None,
                     })));
                 }
                 return;
@@ -1700,6 +1790,113 @@ impl Canvas {
         self.pm.fill(c);
     }
 
+}
+
+/// The fill of `paint` for a GPU shape (solid or a gradient of up to 8 stops), and the paint
+/// kept for the CPU if the list is played there. `None`: something else (a pattern).
+fn gpu_fill(paint: &Paint, k: f32) -> Option<(crate::gpu::GFill, Paint<'static>)> {
+    let fill = match &paint.shader {
+        Shader::SolidColor(c) => crate::gpu::GFill::Solid(crate::gpu::premul_f(*c)),
+        Shader::LinearGradient(_) => match recall_linear(&paint.shader) {
+            Some((g, stops)) if stops.len() <= 8 => crate::gpu::GFill::Linear([g[0] * k, g[1] * k, g[2] * k, g[3] * k], stops.iter().map(|(t, c)| (*t, [c.red(), c.green(), c.blue(), c.alpha()])).collect()),
+            _ => return None,
+        },
+        Shader::RadialGradient(_) => match recall_radial(&paint.shader) {
+            Some((g, stops)) if stops.len() <= 8 => crate::gpu::GFill::Radial([g[0] * k, g[1] * k, g[2] * k, 0.0], stops.iter().map(|(t, c)| (*t, [c.red(), c.green(), c.blue(), c.alpha()])).collect()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let shader: Shader<'static> = match &paint.shader {
+        Shader::SolidColor(c) => Shader::SolidColor(*c),
+        Shader::LinearGradient(g) => Shader::LinearGradient(g.clone()),
+        Shader::RadialGradient(g) => Shader::RadialGradient(g.clone()),
+        _ => return None,
+    };
+    let mut owned = Paint::default();
+    owned.shader = shader;
+    owned.blend_mode = paint.blend_mode;
+    owned.anti_alias = paint.anti_alias;
+    owned.colorspace = paint.colorspace;
+    owned.force_hq_pipeline = paint.force_hq_pipeline;
+    Some((fill, owned))
+}
+
+/// The edges of `p` (points) in pixels (`k` pixels a point), curves flattened to within a
+/// fifth of a pixel, every contour closed: (x0, y0, x1, y1) each.
+pub(crate) fn flatten(p: &Path, k: f32) -> Vec<[f32; 4]> {
+    use tiny_skia::PathSegment as S;
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    let (mut start, mut cur) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
+    let mut open = false;
+    let line = |out: &mut Vec<[f32; 4]>, a: (f32, f32), b: (f32, f32)| {
+        if a != b {
+            out.push([a.0, a.1, b.0, b.1]);
+        }
+    };
+    // How many pieces a curve needs (its control points' distance from the chord).
+    let pieces = |dev: f32| ((dev / 0.2).sqrt().ceil() as usize).clamp(1, 64);
+    for seg in p.segments() {
+        match seg {
+            S::MoveTo(q) => {
+                if open {
+                    line(&mut out, cur, start);
+                }
+                start = (q.x * k, q.y * k);
+                cur = start;
+                open = true;
+            }
+            S::LineTo(q) => {
+                let n = (q.x * k, q.y * k);
+                line(&mut out, cur, n);
+                cur = n;
+            }
+            S::QuadTo(c, q) => {
+                let (c, e) = ((c.x * k, c.y * k), (q.x * k, q.y * k));
+                let dev = ((cur.0 - 2.0 * c.0 + e.0).abs() + (cur.1 - 2.0 * c.1 + e.1).abs()) * 0.25;
+                let n = pieces(dev);
+                let mut last = cur;
+                for i in 1..=n {
+                    let t = i as f32 / n as f32;
+                    let u = 1.0 - t;
+                    let pt = (u * u * cur.0 + 2.0 * u * t * c.0 + t * t * e.0, u * u * cur.1 + 2.0 * u * t * c.1 + t * t * e.1);
+                    line(&mut out, last, pt);
+                    last = pt;
+                }
+                cur = e;
+            }
+            S::CubicTo(c1, c2, q) => {
+                let (a, b, c, e) = (cur, (c1.x * k, c1.y * k), (c2.x * k, c2.y * k), (q.x * k, q.y * k));
+                let d1 = (a.0 - 2.0 * b.0 + c.0).abs() + (a.1 - 2.0 * b.1 + c.1).abs();
+                let d2 = (b.0 - 2.0 * c.0 + e.0).abs() + (b.1 - 2.0 * c.1 + e.1).abs();
+                let n = pieces(d1.max(d2) * 0.75);
+                let mut last = cur;
+                for i in 1..=n {
+                    let t = i as f32 / n as f32;
+                    let u = 1.0 - t;
+                    let pt = (
+                        u * u * u * a.0 + 3.0 * u * u * t * b.0 + 3.0 * u * t * t * c.0 + t * t * t * e.0,
+                        u * u * u * a.1 + 3.0 * u * u * t * b.1 + 3.0 * u * t * t * c.1 + t * t * t * e.1,
+                    );
+                    line(&mut out, last, pt);
+                    last = pt;
+                }
+                cur = e;
+            }
+            S::Close => {
+                line(&mut out, cur, start);
+                cur = start;
+                open = false;
+            }
+        }
+    }
+    if open {
+        line(&mut out, cur, start);
+    }
+    out
+}
+
+impl Canvas {
     pub fn fill(&mut self, path: Option<Path>, paint: &Paint) {
         self.fill_rule(path, paint, FillRule::Winding);
     }
@@ -1709,6 +1906,9 @@ impl Canvas {
         let paint = mapped.as_ref().unwrap_or(paint);
         if let Some(p) = path {
             if rule == FillRule::Winding && self.gpu_shape(&p, paint, 0.0) {
+                return;
+            }
+            if self.gpu_path(&p, paint, rule, None) {
                 return;
             }
             if self.gpu_small(2 + rule as u64 * 100, &p, paint, 0.0, 1.0, |pm, t| pm.fill_path(&p, paint, rule, t, None)) {
@@ -1738,6 +1938,10 @@ impl Canvas {
         let paint = mapped.as_ref().unwrap_or(paint);
         if let Some(p) = path {
             if width > 0.0 && self.gpu_shape(&p, paint, width) {
+                return;
+            }
+            // Any other outline: its outline as a shape (the same one tiny-skia would fill).
+            if width > 0.0 && self.gpu_outline(&p, paint, &Stroke { width, ..Default::default() }) {
                 return;
             }
             if self.gpu_small(3, &p, paint, width, width + 1.0, |pm, t| pm.stroke_path(&p, paint, &Stroke { width, ..Default::default() }, t, None)) {
@@ -2341,6 +2545,10 @@ impl Canvas {
         if self.gpu_shape_in(&p, paint, 0.0, Some(&cl)) {
             return;
         }
+        // Any other shape inside a rounded one or an oval: a free shape cut to it.
+        if self.gpu_path(&p, paint, FillRule::Winding, Some(&cl)) {
+            return;
+        }
         let mut k = Fp::new(0);
         k.path(&cl);
         let masked = |pm: &mut Pixmap, t: Transform| {
@@ -2364,6 +2572,9 @@ impl Canvas {
     /// Traço de caneta: pontas e cantos arredondados (desenho à mão livre).
     pub fn stroke_pen(&mut self, path: Option<Path>, paint: &Paint, width: f32) {
         if let Some(p) = path {
+            if self.gpu_outline(&p, paint, &Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() }) {
+                return;
+            }
             if self.gpu_small(19, &p, paint, width, width + 1.0, |pm, t| pm.stroke_path(&p, paint, &Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() }, t, None)) {
                 return;
             }
@@ -2379,6 +2590,9 @@ impl Canvas {
     /// Traço com pontas arredondadas.
     pub fn stroke_round(&mut self, path: Option<Path>, paint: &Paint, width: f32) {
         if let Some(p) = path {
+            if self.gpu_outline(&p, paint, &Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() }) {
+                return;
+            }
             if self.gpu_small(13, &p, paint, width, width + 1.0, |pm, t| pm.stroke_path(&p, paint, &Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, t, None)) {
                 return;
             }
@@ -2674,6 +2888,7 @@ impl Canvas {
                 mesh: None,
                 within: None,
                 blur: spec.blur * k,
+                segs: None,
             })));
         }
         Some(c)

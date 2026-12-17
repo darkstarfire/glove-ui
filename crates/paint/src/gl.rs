@@ -206,6 +206,41 @@ void main() {
   gl_FragColor = col * cov;
 }\0";
 
+// Free shapes (`ShapeCmd::segs`): the program of shapes with the coverage of each pixel
+// taken from the edges — each segment adds the part of the pixel it leaves on its left,
+// signed by its direction (the winding, smoothed by area: an edge inside the shape, where two
+// pieces of an outline overlap, leaves no seam). Nonzero: the winding's size, up to 1;
+// even-odd: folded by 2.
+const PATH_DECL: &str = "uniform sampler2D u_segs; uniform float u_nseg; uniform float u_segw; uniform float u_evenodd;
+vec2 seg_pt(float i) {
+  vec4 t = texture2D(u_segs, vec2((i + 0.5) / u_segw, 0.5));
+  return vec2(t.r * 65280.0 + t.g * 255.0, t.b * 65280.0 + t.a * 255.0) / 16.0;
+}
+float iclamp(float x) { return x <= 0.0 ? 0.0 : (x >= 1.0 ? x - 0.5 : 0.5 * x * x); }
+float path_cov(vec2 p) {
+  vec2 o = p - u_rect.xy - 0.5;
+  float acc = 0.0;
+  for (int i = 0; i < 1024; i++) {
+    if (float(i) >= u_nseg) break;
+    vec2 a = seg_pt(float(2 * i));
+    vec2 b = seg_pt(float(2 * i + 1));
+    float y0 = clamp(a.y, o.y, o.y + 1.0);
+    float y1 = clamp(b.y, o.y, o.y + 1.0);
+    float dy = y1 - y0;
+    if (dy == 0.0) continue;
+    float iv = 1.0 / (b.y - a.y);
+    float xa = mix(a.x, b.x, (y0 - a.y) * iv) - o.x;
+    float xb = mix(a.x, b.x, (y1 - a.y) * iv) - o.x;
+    // The mean of clamp(x, 0, 1) along the piece (x goes linearly from xa to xb): exact.
+    float dx = xb - xa;
+    float f = abs(dx) < 1e-4 ? clamp(xa, 0.0, 1.0) : (iclamp(xb) - iclamp(xa)) / dx;
+    acc += dy * f;
+  }
+  float w = abs(acc);
+  return u_evenodd > 0.5 ? 1.0 - abs(mod(w, 2.0) - 1.0) : min(w, 1.0);
+}
+uniform float u_within;";
+
 // Blur (the lock and login backgrounds, the Launchpad's): a full quad (positions in -1..1)
 // reading a texture. Mode 0 halves it (four smoothed reads, a 4×4 box); 1 and 2 are the
 // gaussian across and down (`u_sigma` in pixels), the second one darkened by `u_dim`.
@@ -299,7 +334,11 @@ pub struct Painter {
     prog: Option<(u32, i32, i32, u32, u32)>,
     /// The program of shapes and its uniforms (see `SHAPE_UNIFORMS`); `Some(None)`: it did
     /// not compile (shapes are then painted on the CPU, as pictures).
-    shape: Option<Option<(u32, [i32; 17])>>,
+    shape: Option<Option<(u32, [i32; 21])>>,
+    /// The program of free shapes (`ShapeCmd::segs`: the edges walked for each pixel) and
+    /// the texture their segments go in.
+    path_prog: Option<Option<(u32, [i32; 21])>>,
+    seg_tex: u32,
     /// The program of blurs and its uniforms (texel, mode, sigma, dim, picture).
     blur: Option<Option<(u32, [i32; 5])>>,
     u_flip: i32,
@@ -359,7 +398,7 @@ impl Painter {
             let load_binary = lib.get::<*const c_void>(b"glProgramBinary\0").ok().map(|s| *s).filter(|p| !p.is_null());
             let binary = get_binary.zip(load_binary).map(|(g, l)| (std::mem::transmute::<*const c_void, GetBinary>(g), std::mem::transmute::<*const c_void, LoadBinary>(l)));
             let gl = Gles::load(&lib, extra)?;
-            Some(Self { _lib: lib, gl, bind_sampler, divisor, binary, prog: None, shape: None, blur: None, u_flip: -1, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), reject_software: false, cached: HashMap::new(), cached_bytes: 0, tick: 0 })
+            Some(Self { _lib: lib, gl, bind_sampler, divisor, binary, prog: None, shape: None, path_prog: None, seg_tex: 0, blur: None, u_flip: -1, atlas: None, image_tex: 0, max_tex: 2048, verts: Vec::new(), page: Vec::new(), page_w: 0, page_h: 0, shelf: (0, 0, 0), reject_software: false, cached: HashMap::new(), cached_bytes: 0, tick: 0 })
         }
     }
 
@@ -880,11 +919,18 @@ impl Painter {
         }
     }
 
-    /// The program of shapes, compiled the first time.
-    unsafe fn shape_program(&mut self) -> Option<(u32, [i32; 17])> {
-        if let Some(p) = self.shape {
+    /// The program of shapes, compiled the first time (`free`: the one of free shapes).
+    unsafe fn shape_program(&mut self, free: bool) -> Option<(u32, [i32; 21])> {
+        if let Some(p) = if free { self.path_prog } else { self.shape } {
             return p;
         }
+        let path_fs;
+        let fs: &str = if free {
+            path_fs = SHAPE_FS.replace("uniform float u_within;", PATH_DECL).replace("float cov = clamp(0.5 - d, 0.0, 1.0);", "float cov = path_cov(v_p);");
+            &path_fs
+        } else {
+            SHAPE_FS
+        };
         let made = unsafe {
             let gl = &self.gl;
             let shader = |kind: u32, src: &str| {
@@ -896,7 +942,7 @@ impl Painter {
                 (gl.glGetShaderiv)(s, GL_COMPILE_STATUS, &mut ok);
                 (ok != 0).then_some(s)
             };
-            match (shader(GL_VERTEX_SHADER, SHAPE_VS), shader(GL_FRAGMENT_SHADER, SHAPE_FS)) {
+            match (shader(GL_VERTEX_SHADER, SHAPE_VS), shader(GL_FRAGMENT_SHADER, fs)) {
                 (Some(vs), Some(fs)) => {
                     let prog = (gl.glCreateProgram)();
                     (gl.glAttachShader)(prog, vs);
@@ -912,8 +958,8 @@ impl Painter {
                         (gl.glDeleteProgram)(prog);
                         None
                     } else {
-                        let names = [c"u_size", c"u_flip", c"u_rect", c"u_rad", c"u_oval", c"u_stroke", c"u_kind", c"u_color", c"u_geom", c"u_n", c"u_pos", c"u_col", c"u_mesh", c"u_within", c"u_wrect", c"u_wrad", c"u_blur"];
-                        let mut loc = [0i32; 17];
+                        let names = [c"u_size", c"u_flip", c"u_rect", c"u_rad", c"u_oval", c"u_stroke", c"u_kind", c"u_color", c"u_geom", c"u_n", c"u_pos", c"u_col", c"u_mesh", c"u_within", c"u_wrect", c"u_wrad", c"u_blur", c"u_segs", c"u_nseg", c"u_segw", c"u_evenodd"];
+                        let mut loc = [0i32; 21];
                         for (l, n) in loc.iter_mut().zip(names) {
                             *l = (gl.glGetUniformLocation)(prog, n.as_ptr());
                         }
@@ -924,15 +970,19 @@ impl Painter {
             }
         };
         if made.is_none() {
-            eprintln!("glove: the program of shapes did not compile; shapes painted on the CPU");
+            eprintln!("glove: the program of {} did not compile; they are painted on the CPU", if free { "free shapes" } else { "shapes" });
         }
-        self.shape = Some(made);
+        if free {
+            self.path_prog = Some(made);
+        } else {
+            self.shape = Some(made);
+        }
         made
     }
 
     /// Draws one shape with its program. `false`: no program.
     unsafe fn draw_shape(&mut self, sh: &crate::gpu::ShapeCmd, w: i32, h: i32, flip: bool) -> bool {
-        let Some((sp, loc)) = (unsafe { self.shape_program() }) else { return false };
+        let Some((sp, loc)) = (unsafe { self.shape_program(sh.segs.is_some()) }) else { return false };
         let Some((_, _, _, vbo, _)) = self.prog else { return false };
         let pad = sh.stroke / 2.0 + 1.5 + sh.blur;
         let r = [
@@ -960,6 +1010,25 @@ impl Painter {
             (gl.glUniform1f)(loc[12], if sh.mesh.is_some() { 1.0 } else { 0.0 });
             (gl.glUniform1f)(loc[5], sh.stroke);
             (gl.glUniform1f)(loc[16], sh.blur);
+            // A free shape: its segments into the texture of segments (unit 2), two texels each.
+            if let Some(sg) = &sh.segs {
+                if self.seg_tex == 0 {
+                    (gl.glGenTextures)(1, &mut self.seg_tex);
+                }
+                (gl.glActiveTexture)(GL_TEXTURE0 + 2);
+                (gl.glBindTexture)(GL_TEXTURE_2D, self.seg_tex);
+                for (k, v) in [(GL_TEXTURE_MIN_FILTER, GL_NEAREST), (GL_TEXTURE_MAG_FILTER, GL_NEAREST), (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)] {
+                    (gl.glTexParameteri)(GL_TEXTURE_2D, k, v);
+                }
+                (gl.glPixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+                let tw = (sg.n * 2) as i32;
+                (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA as i32, tw, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, sg.texels.as_ptr() as *const c_void);
+                (gl.glActiveTexture)(GL_TEXTURE0);
+                (gl.glUniform1i)(loc[17], 2);
+                (gl.glUniform1f)(loc[18], sg.n as f32);
+                (gl.glUniform1f)(loc[19], tw as f32);
+                (gl.glUniform1f)(loc[20], if sg.even_odd { 1.0 } else { 0.0 });
+            }
             match &sh.within {
                 Some(w) => {
                     (gl.glUniform1f)(loc[13], if w.oval { 2.0 } else { 1.0 });
@@ -1043,6 +1112,7 @@ impl Painter {
             paint: sh.paint.clone(),
             scale: sh.scale,
             mesh: None,
+            segs: sh.segs.clone(),
             blur: sh.blur,
             within: sh.within.as_ref().and_then(|w| {
                 let (dx, dy) = (-x0 as f32, -y0 as f32);
