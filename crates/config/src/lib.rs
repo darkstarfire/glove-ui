@@ -1180,6 +1180,10 @@ pub struct Config {
     pub terminal_font_size: f32,
     /// Tema de cores do Terminal (ver `term_themes`).
     pub terminal_theme: String,
+    /// Opacidade do fundo do Terminal (0,5 a 1; 1 = opaco).
+    pub terminal_opacity: f32,
+    /// O que fica atrás do fundo translúcido do Terminal desfocado pelo Glove.
+    pub terminal_blur: bool,
     pub dock: Dock,
     #[serde(default)]
     pub appearance: Appearance,
@@ -1540,6 +1544,8 @@ impl Default for Config {
             terminal_font: String::new(),
             terminal_font_size: 12.0,
             terminal_theme: "basic".into(),
+            terminal_opacity: 0.9,
+            terminal_blur: true,
             dock: Dock::default(),
             keyboard: Keyboard::default(),
             pointer: Pointer::default(),

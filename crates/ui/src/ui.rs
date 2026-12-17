@@ -690,6 +690,8 @@ pub struct Memory {
     pub(crate) paste_in: Option<(Id, String)>,
     /// Novo título da janela.
     pub(crate) title: Option<String>,
+    /// The background behind the window blurred by the compositor (`Ui::blur_behind`).
+    pub(crate) blur: bool,
     /// Pedidos para a janela: redimensionar pelo puxador, minimizar.
     pub(crate) resize_req: bool,
     /// Comandos para o Glove (pelo canal dos menus).
@@ -1050,6 +1052,19 @@ impl<'a> Ui<'a> {
         let (x, y) = self.cursor();
         let (_, h) = self.child(false, x, y, width, f);
         self.alloc(width, h);
+    }
+
+    /// Asks the compositor to blur what is behind the window (`ext-background-effect-v1`):
+    /// for a window that paints its background translucent (the Terminal). Kept until it is
+    /// asked off; follows the size of the window.
+    pub fn blur_behind(&mut self, on: bool) {
+        self.mem.blur = on;
+    }
+
+    /// Whether the compositor can blur behind windows (when not, a translucent background
+    /// shows what is behind it sharp: better a little less translucent).
+    pub fn can_blur_behind(&self) -> bool {
+        crate::platform::CAN_BLUR.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Muda o título da janela.

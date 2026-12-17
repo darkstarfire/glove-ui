@@ -54,6 +54,11 @@ use wayland_protocols::wp::{
     pointer_gestures::zv1::client::{zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1}, zwp_pointer_gestures_v1::ZwpPointerGesturesV1},
 };
 
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::{self as bg_mgr, ExtBackgroundEffectManagerV1},
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+
 use crate::ui::{Input, Key, KeyPress, Memory, Ui};
 
 /// Um app do Glove: descreve a interface a cada quadro.
@@ -203,6 +208,9 @@ struct Win {
     window: Window,
     viewport: Option<WpViewport>,
     _frac: Option<WpFractionalScaleV1>,
+    /// The blur behind the window (`Ui::blur_behind`) and the size it was asked for.
+    blur: Option<ExtBackgroundEffectSurfaceV1>,
+    blur_set: Option<(u32, u32)>,
     /// Escala fracionada vinda do compositor (ou inteira, sem o protocolo).
     scale: f64,
     int_scale: i32,
@@ -477,6 +485,8 @@ struct Shells {
     xdg: XdgShell,
     frac_mgr: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
+    /// The compositor's blur behind windows (`ext-background-effect-v1`).
+    effects: Option<ExtBackgroundEffectManagerV1>,
     /// Surfaces inside the window (the tiles of the scrolling layers, placed by the GPU).
     sub: Option<SubcompositorState>,
     /// The `wl_display` pointer (for EGL: the tiles painted by the GPU of the app).
@@ -564,6 +574,8 @@ impl Shells {
             window,
             viewport,
             _frac: frac,
+            blur: None,
+            blur_set: None,
             scale: 1.0,
             int_scale: 1,
             width: opts.size.0,
@@ -855,6 +867,21 @@ impl<A: App> Dispatch2<ZwpPointerGesturePinchV1, Runner<A>> for PinchData {
     }
 }
 
+/// The compositor said it blurs behind windows (`Ui::can_blur_behind`).
+pub(crate) static CAN_BLUR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl<A: App> Dispatch2<ExtBackgroundEffectManagerV1, Runner<A>> for NoEvents {
+    fn event(&self, _: &mut Runner<A>, _: &ExtBackgroundEffectManagerV1, ev: bg_mgr::Event, _: &Connection, _: &QueueHandle<Runner<A>>) {
+        if let bg_mgr::Event::Capabilities { flags } = ev {
+            let blur = matches!(flags, smithay_client_toolkit::reexports::client::WEnum::Value(f) if f.contains(bg_mgr::Capability::Blur));
+            CAN_BLUR.store(blur, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+impl<A: App> Dispatch2<ExtBackgroundEffectSurfaceV1, Runner<A>> for NoEvents {
+    fn event(&self, _: &mut Runner<A>, _: &ExtBackgroundEffectSurfaceV1, _: <ExtBackgroundEffectSurfaceV1 as smithay_client_toolkit::reexports::client::Proxy>::Event, _: &Connection, _: &QueueHandle<Runner<A>>) {}
+}
+
 impl<A: App> Dispatch2<WpFractionalScaleManagerV1, Runner<A>> for NoEvents {
     fn event(&self, _: &mut Runner<A>, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as smithay_client_toolkit::reexports::client::Proxy>::Event, _: &Connection, _: &QueueHandle<Runner<A>>) {}
 }
@@ -1042,11 +1069,12 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
     let frac_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, NoEvents).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, NoEvents).ok();
     let gestures: Option<ZwpPointerGesturesV1> = globals.bind(&qh, 1..=1, NoEvents).ok();
+    let effects: Option<ExtBackgroundEffectManagerV1> = globals.bind(&qh, 1..=1, NoEvents).ok();
     // GLOVE_NO_GPU_LAYERS=1: the scrolling layers copied into the window (the old way).
     let sub = if viewporter.is_some() && std::env::var_os("GLOVE_NO_GPU_LAYERS").is_none() { SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh).ok() } else { None };
 
     let display = if sub.is_some() { conn.backend().display_ptr() as usize } else { 0 };
-    let shells = Shells { conn: conn.clone(), compositor, xdg, frac_mgr, viewporter, sub, display };
+    let shells = Shells { conn: conn.clone(), compositor, xdg, frac_mgr, viewporter, effects, sub, display };
     let first = shells.open(&qh, 0, &opts);
 
     // Recarrega o tema quando a configuração muda.
@@ -1936,6 +1964,10 @@ impl<A: App> Runner<A> {
         if !self.app.paints_background() {
             canvas.clear(self.theme.body_a);
             canvas.pinstripes(0.0, 0.0, self.w.width as f32, self.w.height as f32, self.theme.body_a, self.theme.body_b);
+        } else {
+            // Cleared to nothing first: a background painted translucent (the Terminal) would
+            // otherwise go over what the region had, and grow opaque frame by frame.
+            canvas.clear(glove_paint::Color::TRANSPARENT);
         }
     }
 
@@ -2575,6 +2607,26 @@ impl<A: App> Runner<A> {
         }
         if let Some(t) = self.w.mem.title.take() {
             self.w.window.set_title(t);
+        }
+        // The blur behind the window: asked again when the window changes size (the region
+        // is the whole surface; the compositor rounds it with the window's corners).
+        let want = self.w.mem.blur.then_some((self.w.width, self.w.height));
+        if want != self.w.blur_set {
+            if let Some(m) = &self.shells.effects {
+                let surface = self.w.window.wl_surface().clone();
+                let e = self.w.blur.get_or_insert_with(|| m.get_background_effect(&surface, &self.qh, NoEvents));
+                match want {
+                    Some((w, h)) => {
+                        if let Ok(r) = smithay_client_toolkit::compositor::Region::new(&self.shells.compositor) {
+                            r.add(0, 0, w as i32, h as i32);
+                            e.set_blur_region(Some(r.wl_region()));
+                        }
+                    }
+                    None => e.set_blur_region(None),
+                }
+                self.w.need_commit = true;
+            }
+            self.w.blur_set = want;
         }
         if let Some(text) = self.w.mem.clip_out.take() {
             self.clip_text = text;
