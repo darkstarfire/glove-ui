@@ -774,9 +774,10 @@ pub struct Memory {
     /// The last time each scrolling layer was painted: the offset, the area and the tile
     /// height in pixels (what `scroll_layer_stretched` shows stretched).
     layer_last: HashMap<Id, (f32, Rect, i32)>,
-    /// How tall the content of each tab of a `tab_box` came out last time, so the box
-    /// grows to hold it.
-    tab_content: HashMap<(Id, usize), f32>,
+    /// How much the content of each tab of a `tab_box` (the box and its labels) came out
+    /// taller than the height asked for, last time it was shown: the box takes the most of
+    /// its tabs, so it keeps one size from tab to tab.
+    tab_content: HashMap<(Id, u64, usize), f32>,
     /// The colour of the text of the next line field, when not the usual ink (the glass
     /// fields of the login screen are white on the wallpaper).
     field_ink: Option<Color>,
@@ -3107,12 +3108,25 @@ impl<'a> Ui<'a> {
 
     /// Caixa em relevo com abas (segmentado de texto) centradas na borda de cima.
     /// Devolve verdadeiro quando a aba muda.
+    ///
+    /// `height` is the least: the box grows when the content needs more room, and it
+    /// keeps the height of its tallest tab seen, so changing tabs moves nothing (the
+    /// window around it does not shrink and grow back on each click). What is kept is how
+    /// much each tab passed `height`, so content that grows with `height` (a list taking
+    /// the room a bigger window gives) keeps no room once the window is smaller again.
     pub fn tab_box(&mut self, value: &mut usize, labels: &[&str], height: f32, f: impl FnOnce(&mut Self)) -> bool {
         let id = self.next_id();
+        let set = {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            labels.hash(&mut hs);
+            hs.finish()
+        };
         let shown = *value;
-        // `height` is the least: the box grows when the content needs more room.
         let fit = |h: f32| SEGMENT_H + 28.0 + h;
-        let height = self.mem.tab_content.get(&(id, shown)).map_or(height, |&h| height.max(fit(h)));
+        let more = self.mem.tab_content.iter().filter(|((i, l, _), _)| *i == id && *l == set).fold(0.0_f32, |m, (_, &e)| m.max(e));
+        let asked = height;
+        let height = asked + more;
         let w = self.available_width();
         let (x0, y0) = self.cursor();
         let r = self.alloc(w, height);
@@ -3128,7 +3142,8 @@ impl<'a> Ui<'a> {
             }
         });
         let (_, used) = self.area_size(Rect::new(b.x + 18.0, b.y + SEGMENT_H / 2.0 + 14.0, b.w - 36.0, b.h - SEGMENT_H / 2.0 - 24.0), f);
-        if self.mem.tab_content.insert((id, shown), used) != Some(used) && fit(used) > height + 0.5 {
+        let excess = fit(used) - asked;
+        if self.mem.tab_content.insert((id, set, shown), excess).is_none_or(|e| (e - excess).abs() > 0.5) && fit(used) > height + 0.5 {
             // It did not fit: one more frame with the box tall enough.
             self.wake_after(std::time::Duration::ZERO);
         }
@@ -4650,6 +4665,36 @@ mod wheel_tests {
 #[cfg(test)]
 mod toggle_label_tests {
     use super::Input;
+
+    /// A tab box keeps the height of its tallest tab: changing tabs moves nothing (the
+    /// Quick Search panel shook, its window shrinking and growing back on each click). And
+    /// content that grows with the room given keeps no room once the window is smaller.
+    #[test]
+    fn a_tab_box_keeps_one_height() {
+        let input = Input::default();
+        let (Some(fonts), Some(mut canvas)) = (glove_paint::Fonts::load_system(), glove_paint::draw::Canvas::new(400.0, 900.0, 1.0)) else { return };
+        let theme = crate::platform::theme_from_config();
+        let mut mem = super::Memory::default();
+        // One frame: the box with tab `tab` showing content `content` tall, asked `asked`.
+        let mut frame = |tab: usize, content: f32, asked: f32| {
+            let mut ui = super::Ui::new(&mut canvas, &theme, &fonts, &fonts, false, &input, &mut mem);
+            let mut t = tab;
+            let y0 = ui.cursor().1;
+            ui.tab_box(&mut t, &["A", "B"], asked, |ui| {
+                ui.alloc(10.0, content);
+            });
+            ui.cursor().1 - y0
+        };
+        let tall = (0..3).map(|_| frame(0, 400.0, 200.0)).last().unwrap();
+        assert!(tall > 400.0, "the tall tab fits: {tall}");
+        assert_eq!(frame(1, 50.0, 200.0), tall, "the short tab keeps the height");
+        assert_eq!(frame(0, 400.0, 200.0), tall);
+        // The content grows with the room (a list in a bigger window), then the room goes.
+        for _ in 0..3 {
+            frame(0, 400.0 + 150.0, 200.0 + 150.0);
+        }
+        assert_eq!(frame(1, 50.0, 200.0), tall, "no room kept from the bigger window");
+    }
 
     /// A check box whose text is wider than its area breaks into lines instead of going
     /// past the edge (Preferences ▸ Keyboard, 0.15.118).
