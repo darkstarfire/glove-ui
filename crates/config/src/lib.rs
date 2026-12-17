@@ -2077,6 +2077,8 @@ pub fn tune_memory() {
     if std::env::var_os("GLOVE_DEFAULT_MALLOC").is_some() {
         return;
     }
+    // glibc only: the BSDs' allocator (jemalloc) gives memory back by itself.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         // Blocos acima de 64 KB vêm direto do sistema e voltam ao liberar.
         libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);

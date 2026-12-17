@@ -184,13 +184,63 @@ fn cpath(p: &Path) -> Option<std::ffi::CString> {
     std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).ok()
 }
 
+/// The extended attributes of a file, the same on each system: Linux names them with the
+/// namespace in front ("user.glove.label"), the BSDs take the namespace apart.
+pub mod xattr {
+    use std::ffi::CStr;
+
+    #[cfg(target_os = "linux")]
+    pub fn get(path: &CStr, name: &str, buf: &mut [u8]) -> isize {
+        let Ok(attr) = std::ffi::CString::new(name) else { return -1 };
+        unsafe { libc::getxattr(path.as_ptr(), attr.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len()) }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set(path: &CStr, name: &str, value: &[u8]) -> i32 {
+        let Ok(attr) = std::ffi::CString::new(name) else { return -1 };
+        unsafe { libc::setxattr(path.as_ptr(), attr.as_ptr(), value.as_ptr() as *const _, value.len(), 0) }
+    }
+
+    /// Takes the attribute off; one that is not there is no error.
+    #[cfg(target_os = "linux")]
+    pub fn remove(path: &CStr, name: &str) -> i32 {
+        let Ok(attr) = std::ffi::CString::new(name) else { return -1 };
+        let r = unsafe { libc::removexattr(path.as_ptr(), attr.as_ptr()) };
+        if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) { 0 } else { r }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn user(name: &str) -> Option<std::ffi::CString> {
+        std::ffi::CString::new(name.strip_prefix("user.").unwrap_or(name)).ok()
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub fn get(path: &CStr, name: &str, buf: &mut [u8]) -> isize {
+        let Some(attr) = user(name) else { return -1 };
+        unsafe { libc::extattr_get_file(path.as_ptr(), libc::EXTATTR_NAMESPACE_USER, attr.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len()) }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub fn set(path: &CStr, name: &str, value: &[u8]) -> i32 {
+        let Some(attr) = user(name) else { return -1 };
+        let n = unsafe { libc::extattr_set_file(path.as_ptr(), libc::EXTATTR_NAMESPACE_USER, attr.as_ptr(), value.as_ptr() as *const _, value.len()) };
+        if n < 0 { -1 } else { 0 }
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub fn remove(path: &CStr, name: &str) -> i32 {
+        let Some(attr) = user(name) else { return -1 };
+        let r = unsafe { libc::extattr_delete_file(path.as_ptr(), libc::EXTATTR_NAMESPACE_USER, attr.as_ptr()) };
+        if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR) { 0 } else { r }
+    }
+}
+
 /// Rótulo do arquivo (0 = nenhum, 1 a 7).
 pub fn label_of(p: &Path) -> u8 {
     let Some(path) = cpath(p) else { return 0 };
     for name in [LABEL_ATTR, OLD_LABEL_ATTR] {
-        let Ok(attr) = std::ffi::CString::new(name) else { continue };
         let mut buf = [0u8; 4];
-        let n = unsafe { libc::getxattr(path.as_ptr(), attr.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len()) };
+        let n = xattr::get(&path, name, &mut buf);
         if n > 0 {
             return std::str::from_utf8(&buf[..n as usize]).ok().and_then(|s| s.trim().parse::<u8>().ok()).filter(|v| *v <= 7).unwrap_or(0);
         }
@@ -201,19 +251,9 @@ pub fn label_of(p: &Path) -> u8 {
 /// Põe (1 a 7) ou tira (0) o rótulo.
 pub fn set_label(p: &Path, n: u8) -> Result<(), String> {
     let path = cpath(p).ok_or(tr!("caminho inválido"))?;
-    let attr = std::ffi::CString::new(LABEL_ATTR).unwrap();
     // The label under the old name goes away either way (it would come back otherwise).
-    let old = std::ffi::CString::new(OLD_LABEL_ATTR).unwrap();
-    unsafe { libc::removexattr(path.as_ptr(), old.as_ptr()) };
-    let r = unsafe {
-        if n == 0 {
-            let r = libc::removexattr(path.as_ptr(), attr.as_ptr());
-            if r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) { 0 } else { r }
-        } else {
-            let v = n.to_string();
-            libc::setxattr(path.as_ptr(), attr.as_ptr(), v.as_ptr() as *const _, v.len(), 0)
-        }
-    };
+    xattr::remove(&path, OLD_LABEL_ATTR);
+    let r = if n == 0 { xattr::remove(&path, LABEL_ATTR) } else { xattr::set(&path, LABEL_ATTR, n.to_string().as_bytes()) };
     if r == 0 { Ok(()) } else { Err(tr!("Este disco não guarda rótulos ({})", std::io::Error::last_os_error())) }
 }
 
@@ -472,6 +512,26 @@ mod untitled_tests {
         assert!(folder_name_problem(&dir, "a/b").is_some());
         assert!(folder_name_problem(&dir, "Fotos").is_some());
         assert!(folder_name_problem(&dir, "Novas").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    /// A label goes on a file, is read back and comes off, through the extended attributes
+    /// of each system (Linux's xattr, the BSDs' extattr). A disk without them is skipped.
+    #[test]
+    fn a_label_is_set_read_and_taken_off() {
+        let dir = std::env::temp_dir().join(format!("glove-label-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("file.txt");
+        std::fs::write(&f, "x").unwrap();
+        if super::set_label(&f, 5).is_ok() {
+            assert_eq!(super::label_of(&f), 5);
+            super::set_label(&f, 0).unwrap();
+            assert_eq!(super::label_of(&f), 0);
+            super::set_label(&f, 0).expect("taking off a label that is not there is no error");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
