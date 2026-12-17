@@ -82,7 +82,24 @@ pub struct Fonts {
     fallbacks: std::cell::OnceCell<Vec<(String, std::cell::OnceCell<Option<FontVec>>)>>,
     /// Número único deste conjunto de fontes (o redesenho parcial compara textos por ele).
     id: u64,
+    /// Lines already laid out (GPU mode): by text, size, weight and the fraction of the
+    /// pixel where they start, each letter's place from the start and its bitmap. Drawn
+    /// again (every frame of a window full of text), a line is copied, not measured again
+    /// letter by letter (kerning, lookups).
+    runs: RefCell<HashMap<u64, std::rc::Rc<[RunGlyph]>, crate::gpu::FxBuild>>,
 }
+
+/// A letter of a line laid out: where it goes (pixels, from the pixel where the line
+/// starts and from the baseline), which one and its bitmap.
+struct RunGlyph {
+    dx: i32,
+    top: i32,
+    ch: char,
+    bits: std::rc::Rc<Glyph>,
+}
+
+/// Lines kept laid out at most (all go when it fills: a window draws far fewer).
+const RUNS_KEPT: usize = 8192;
 
 impl Fonts {
     /// Letras desenhadas guardadas: quantas e quantos bytes (para medir a memória).
@@ -95,7 +112,7 @@ impl Fonts {
 fn new_fonts(regular: FontVec, bold: Option<FontVec>) -> Fonts {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Fonts { regular, bold, cache: RefCell::new(HashMap::default()), fallbacks: std::cell::OnceCell::new(), id }
+    Fonts { regular, bold, cache: RefCell::new(HashMap::default()), fallbacks: std::cell::OnceCell::new(), id, runs: RefCell::new(HashMap::default()) }
 }
 
 /// Arquivo de uma família de fonte instalada (via fontconfig).
@@ -484,24 +501,53 @@ impl Fonts {
             // GPU mode: the letters go in the list (the atlas of the GPU has the bitmaps).
             let Some(clip) = c.gpu_begin() else { return };
             let pc = crate::gpu::premul_f(color);
-            let mut cache = self.cache.borrow_mut();
-            let mut out = Vec::new();
-            for ch in text.chars() {
-                let id = f.glyph_id(ch);
-                if let Some(p) = prev {
-                    pen += sf.kern(p, id);
-                }
-                prev = Some(id);
-                let k = (ch, ppx.to_bits(), bold);
-                let g = cache.entry(k).or_insert_with(|| std::rc::Rc::new(self.rasterize(ch, ppx, bold)));
-                if g.w > 0 && g.h > 0 {
-                    let gx = pen.round() as i32 + g.left;
-                    let gy = base + g.top;
-                    if gx < clip[2] && gy < clip[3] && gx + g.w as i32 > clip[0] && gy + g.h as i32 > clip[1] {
-                        out.push(crate::gpu::GCmd::Glyph { x: gx, y: gy, key: (self.id, ch, ppx.to_bits(), bold), bits: g.clone(), clip, color: pc });
+            let start = pen.floor();
+            let mut k = crate::draw::Fp::new(0x7275_6e73);
+            k.bytes(text.as_bytes());
+            k.f(ppx);
+            k.f(pen - start);
+            k.u(bold as u64);
+            let key = k.finish();
+            let kept = self.runs.borrow().get(&key).cloned();
+            let run = match kept {
+                Some(r) => r,
+                None => {
+                    let mut cache = self.cache.borrow_mut();
+                    let mut v = Vec::with_capacity(text.len());
+                    for ch in text.chars() {
+                        let id = f.glyph_id(ch);
+                        if let Some(p) = prev {
+                            pen += sf.kern(p, id);
+                        }
+                        prev = Some(id);
+                        let g = cache.entry((ch, ppx.to_bits(), bold)).or_insert_with(|| std::rc::Rc::new(self.rasterize(ch, ppx, bold)));
+                        if g.w > 0 && g.h > 0 {
+                            v.push(RunGlyph { dx: pen.round() as i32 - start as i32 + g.left, top: g.top, ch, bits: g.clone() });
+                        }
+                        pen += if id.0 == 0 && ch > ' ' { self.fallback_advance(ch, ppx, bold) } else { sf.h_advance(id) };
                     }
+                    let r: std::rc::Rc<[RunGlyph]> = v.into();
+                    let mut runs = self.runs.borrow_mut();
+                    if runs.len() >= RUNS_KEPT {
+                        runs.clear();
+                    }
+                    runs.insert(key, r.clone());
+                    r
                 }
-                pen += if id.0 == 0 && ch > ' ' { self.fallback_advance(ch, ppx, bold) } else { sf.h_advance(id) };
+            };
+            let x0 = start as i32;
+            // The whole line above or below the clip: nothing (a long list scrolled).
+            let (lo, hi) = (base - (ppx * 2.0) as i32, base + (ppx * 2.0) as i32);
+            if hi < clip[1] || lo > clip[3] {
+                return;
+            }
+            let mut out = Vec::with_capacity(run.len());
+            for g in run.iter() {
+                let gx = x0 + g.dx;
+                let gy = base + g.top;
+                if gx < clip[2] && gy < clip[3] && gx + g.bits.w as i32 > clip[0] && gy + g.bits.h as i32 > clip[1] {
+                    out.push(crate::gpu::GCmd::Glyph { x: gx, y: gy, key: (self.id, g.ch, ppx.to_bits(), bold), bits: g.bits.clone(), clip, color: pc });
+                }
             }
             c.gpu_push_all(out);
             return;
@@ -634,5 +680,52 @@ mod tests {
         }
         assert!(super::load(&["/nao/existe/Fonte.ttf"], "DejaVu Sans,sans-serif").is_some());
         assert!(super::load(&["/nao/existe/Fonte.ttf"], "DejaVu Sans Mono,monospace:bold").is_some());
+    }
+}
+
+#[cfg(test)]
+mod run_bench {
+    #[test]
+    #[ignore]
+    fn bench_lines() {
+        let f = crate::Fonts::load_system().unwrap();
+        let line = "dez 16 21:04:11 aspire systemd[1]: Started session-3.scope - Session 3 of User fabio; something long happened here with many words";
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let mut c = crate::draw::Canvas::new(2560.0, 1396.0, 1.5).unwrap();
+            c.start_gpu();
+            let _ = c.take_gpu();
+        }
+        eprintln!("canvas only: {:?} per frame", t.elapsed() / 20);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let mut c = crate::draw::Canvas::new(2560.0, 1396.0, 1.5).unwrap();
+            c.start_gpu();
+            for i in 0..90 {
+                let s = f.ellipsize(line, 11.0, false, 2000.0);
+                f.draw(&mut c, &s, 6.0, 15.0 + i as f32 * 15.0, 11.0, false, crate::Color::BLACK);
+            }
+            let _ = c.take_gpu();
+        }
+        eprintln!("90 lines: {:?} per frame", t.elapsed() / 20);
+    }
+}
+
+#[cfg(test)]
+mod menu_bench {
+    #[test]
+    #[ignore]
+    fn bench_menu_build() {
+        use crate::chrome::{menu, set_chrome_gpu, MenuItem};
+        let f = crate::Fonts::load_system().unwrap();
+        let theme = crate::Theme::new(crate::Variant::from_config(""));
+        let items: Vec<MenuItem> = ["Novo", "Abrir…", "Abrir Recente", "Fechar Janela", "Salvar", "Salvar Como…", "Duplicar", "Renomear…", "Mover para…", "Exportar como PDF…", "Imprimir…"].iter().map(|s| MenuItem::item(*s)).collect();
+        set_chrome_gpu(true);
+        for i in 0..5 {
+            let t = std::time::Instant::now();
+            let mut c = menu(&f, &theme, &items, Some(i), 1.5).unwrap();
+            let cmds = c.take_gpu();
+            eprintln!("menu {i}: {:?} ({} cmds)", t.elapsed(), cmds.len());
+        }
     }
 }

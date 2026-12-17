@@ -101,6 +101,9 @@ pub struct Gpu {
     painter: Painter,
     /// Could not paint (no program, or the GPU is emulated): every window paints on the CPU.
     broken: bool,
+    /// NVIDIA: tiles drawn and not sent yet (`paint_later`), sent all at once after one
+    /// wait for the GPU (`send_later`), not one wait per tile.
+    later: Vec<(EglSurface, i32)>,
     /// The NVIDIA driver (egl-wayland): after `wl_egl_window_resize` it still sends a buffer
     /// of the old size, and the buffer age it gives does not start again. A window that
     /// changes size gets a new EGL window there instead.
@@ -195,7 +198,7 @@ impl Gpu {
             }
             let vendor = (egl.eglQueryString)(dpy, EGL_VENDOR);
             let nvidia = !vendor.is_null() && std::ffi::CStr::from_ptr(vendor).to_string_lossy().to_ascii_lowercase().contains("nvidia");
-            Some(Self { _libs: (le, lw), egl, wl, dpy, cfg, ctx, painter, broken: false, nvidia, swap_damage })
+            Some(Self { _libs: (le, lw), egl, wl, dpy, cfg, ctx, painter, broken: false, nvidia, swap_damage, later: Vec::new() })
         }
     }
 
@@ -264,6 +267,47 @@ impl Gpu {
             return false;
         }
         unsafe { self.paint_on(t.surf, bw, bh, cmds, true, None) }
+    }
+
+    /// `paint`, but with the NVIDIA driver the tile is only drawn: it is sent by
+    /// `send_later`, with the others of the frame, after one wait for the GPU (the driver
+    /// sends buffers without a fence, so each must be finished first; one wait a tile was
+    /// tens of milliseconds a frame with several tiles).
+    pub(crate) fn paint_later(&mut self, t: &mut EglTile, w: i32, h: i32, cmds: &[GCmd]) -> bool {
+        if !self.nvidia {
+            return self.paint(t, w, h, cmds);
+        }
+        let (bw, bh) = tile_buffer(t.size, (w, h));
+        if self.fit(t, bw, bh).is_none() {
+            return false;
+        }
+        unsafe {
+            if (self.egl.eglMakeCurrent)(self.dpy, t.surf, t.surf, self.ctx) == 0 {
+                return false;
+            }
+            if !self.painter.draw(bw, bh, cmds, true, false) {
+                self.broken = true;
+                return false;
+            }
+        }
+        self.later.push((t.surf, bh));
+        true
+    }
+
+    /// Sends the tiles of `paint_later`: one wait for the GPU, then each one. `false`: one
+    /// failed.
+    pub(crate) fn send_later(&mut self) -> bool {
+        if self.later.is_empty() {
+            return true;
+        }
+        let mut ok = true;
+        unsafe {
+            self.painter.finish();
+            for (surf, _) in std::mem::take(&mut self.later) {
+                ok &= (self.egl.eglMakeCurrent)(self.dpy, surf, surf, self.ctx) != 0 && (self.egl.eglSwapBuffers)(self.dpy, surf) != 0;
+            }
+        }
+        ok
     }
 
     /// The window: how many frames old the buffer it paints next is (0 = unknown, paint all).

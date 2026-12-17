@@ -470,6 +470,13 @@ impl Fp {
 /// copied again. The oldest go past `KEPT_BYTES`.
 const KEPT_BYTES: usize = 192 << 20;
 
+/// The metal of the GPU (`brushed_metal`): key, id of the picture, its pixels.
+type MetalGpuKey = (i32, i32, i32, i32, u32, u32, [(u32, u32, u32); 2]);
+
+thread_local! {
+    static METAL_GPU: std::cell::RefCell<Vec<(MetalGpuKey, u64, std::rc::Rc<Vec<u8>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 thread_local! {
     static KEPT: std::cell::RefCell<(std::collections::HashMap<u64, (std::rc::Rc<Vec<u8>>, u64, u64)>, usize, u64)> = std::cell::RefCell::new((std::collections::HashMap::new(), 0, 0));
 }
@@ -653,7 +660,9 @@ pub struct Canvas {
     /// em pixels, da área recortada que está em `pm`.
     /// As imagens de fora, da mais externa para a mais interna (a inteira, depois
     /// a da região do redesenho parcial…), com a posição e o miolo de cada uma.
-    saved: Vec<(Pixmap, (i32, i32), [i32; 4])>,
+    /// The surfaces outside the regions entered (`push`): `None` in GPU mode, where a
+    /// region is only a smaller box on the same (clear) surface.
+    saved: Vec<(Option<Pixmap>, (i32, i32), [i32; 4])>,
     off: (i32, i32),
     region_on: bool,
     clip_on: bool,
@@ -841,6 +850,14 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return false;
         }
+        // GPU mode: the surface is clear (what the CPU paints between two GPU commands is
+        // cut out and cleared by `gpu_flush`, which keeps only the part inside the region):
+        // no surface of the region's size (at 4K, tens of MB made and zeroed per region).
+        if self.gpu.is_some() {
+            self.saved.push((None, self.off, self.inner));
+            self.inner = [x0, y0, x1, y1];
+            return true;
+        }
         const PAD: i32 = 3;
         let (ox, oy) = self.off;
         let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
@@ -852,7 +869,7 @@ impl Canvas {
         if self.gpu.is_none() {
             copy_px(&self.pm, px0 - ox, py0 - oy, &mut sub, 0, 0, px1 - px0, py1 - py0);
         }
-        self.saved.push((std::mem::replace(&mut self.pm, sub), self.off, self.inner));
+        self.saved.push((Some(std::mem::replace(&mut self.pm, sub)), self.off, self.inner));
         self.off = (px0, py0);
         self.inner = [x0, y0, x1, y1];
         true
@@ -867,7 +884,12 @@ impl Canvas {
             // What the CPU painted here goes to the list first (the surface is clear then).
             self.gpu_flush();
         }
-        let Some((mut pm, off, inner)) = self.saved.pop() else { return };
+        let Some((pm, off, inner)) = self.saved.pop() else { return };
+        let Some(mut pm) = pm else {
+            self.off = off;
+            self.inner = inner;
+            return;
+        };
         let [x0, y0, x1, y1] = self.inner;
         if self.gpu.is_none() {
             copy_px(&self.pm, x0 - self.off.0, y0 - self.off.1, &mut pm, x0 - off.0, y0 - off.1, x1 - x0, y1 - y0);
@@ -882,7 +904,7 @@ impl Canvas {
     }
 
     fn base(&self) -> &Pixmap {
-        self.saved.first().map_or(&self.pm, |s| &s.0)
+        self.saved.iter().find_map(|s| s.0.as_ref()).unwrap_or(&self.pm)
     }
 
     /// Prepara um canvas de rascunho que vai ser copiado para este em (x, y):
@@ -1015,6 +1037,20 @@ impl Canvas {
         if is_empty(clip) {
             return;
         }
+        // A list that needs a canvas of its own (a mask): played on one, as a picture.
+        if crate::gpu::needs_own_canvas(&cmds) {
+            let (pw, ph) = (((w * s).ceil() as u32).max(1), ((h * s).ceil() as u32).max(1));
+            let Some(mut pm) = Pixmap::new(pw, ph) else { return };
+            if crate::audit::on() {
+                crate::audit::painted_on_cpu([ox, oy, ox + pw as i32, oy + ph as i32]);
+            }
+            crate::gpu::replay(&cmds, &mut pm);
+            let (id, data) = kept_picture(pm.data(), pw, ph);
+            if let Some(g) = &mut self.gpu {
+                g.cmds.push(crate::gpu::GCmd::Cached { x: ox, y: oy, w: pw, h: ph, id, data: crate::gpu::Pic::Vec(data), clip });
+            }
+            return;
+        }
         if let Some(g) = &mut self.gpu {
             g.cmds.extend(cmds.into_iter().filter_map(|c| crate::gpu::moved(c, ox, oy, clip)));
         }
@@ -1102,6 +1138,7 @@ impl Canvas {
                 scale: k,
                 mesh: None,
                 within,
+                blur: 0.0,
             })));
         }
         true
@@ -1159,6 +1196,7 @@ impl Canvas {
                         scale: k,
                         mesh: Some(std::rc::Rc::new(quads)),
                         within: None,
+                        blur: 0.0,
                     })));
                 }
                 return;
@@ -1322,6 +1360,16 @@ impl Canvas {
         let (pw, ph) = (self.pm.width() as i32, self.pm.height() as i32);
         let [x0, y0, x1, y1] = inter(inter(seg, self.inner), [ox, oy, ox + pw, oy + ph]);
         if x0 >= x1 || y0 >= y1 {
+            // Nothing of it inside the region: only cleared.
+            let [ax0, ay0, ax1, ay1] = inter(seg, [ox, oy, ox + pw, oy + ph]);
+            if ax0 < ax1 && ay0 < ay1 {
+                let stride = pw as usize * 4;
+                let data = self.pm.data_mut();
+                for y in ay0..ay1 {
+                    let i = (y - oy) as usize * stride + (ax0 - ox) as usize * 4;
+                    data[i..i + (ax1 - ax0) as usize * 4].fill(0);
+                }
+            }
             return;
         }
         let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
@@ -1335,6 +1383,15 @@ impl Canvas {
             any |= row.chunks_exact(4).any(|p| p[3] != 0);
             out.extend_from_slice(row);
             row.fill(0);
+        }
+        // What was painted outside the region (the surface is shared with it in GPU
+        // mode) is cleared too: it does not show, and the surface stays clear.
+        let [ax0, ay0, ax1, ay1] = inter(seg, [ox, oy, ox + pw, oy + ph]);
+        if [ax0, ay0, ax1, ay1] != [x0, y0, x1, y1] && ax0 < ax1 && ay0 < ay1 {
+            for y in ay0..ay1 {
+                let i = (y - oy) as usize * stride + (ax0 - ox) as usize * 4;
+                data[i..i + (ax1 - ax0) as usize * 4].fill(0);
+            }
         }
         if any {
             if let Some(g) = &mut self.gpu {
@@ -1386,8 +1443,11 @@ impl Canvas {
                     if crate::audit::on() {
                         crate::audit::painted_on_cpu(b);
                     }
+                    // All of it (not only inside the clip): the surface is shared with the
+                    // regions in GPU mode, so all it paints is cleared afterwards.
+                    let all = inter(r, full);
                     if let Some(g) = &mut self.gpu {
-                        g.touch(b);
+                        g.touch(all);
                     }
                 }
                 return self.empty;
@@ -1894,6 +1954,27 @@ impl Canvas {
             self.fill_rect(x, y, w, h, &solid(half));
             return;
         }
+        // GPU mode: each run of rows of one color is a rectangle (nothing painted, nor
+        // noted as painted, on the CPU).
+        if self.gpu.is_some() {
+            let (x0, y0, x1, y1) = self.px_range(x, y, w, h);
+            let s = self.scale;
+            if x0 >= x1 {
+                return;
+            }
+            let color_of = |yy: i32| if ((((yy as f32 + 0.5) / s - y).floor() as i32) / 2) % 2 == 0 { a } else { b };
+            let mut start = y0;
+            while start < y1 {
+                let c = color_of(start);
+                let mut end = start + 1;
+                while end < y1 && color_of(end) == c {
+                    end += 1;
+                }
+                self.gpu_rect([x0, start, x1, end], c);
+                start = end;
+            }
+            return;
+        }
         if self.rec.is_some() {
             let mut k = Fp::new(7);
             for v in [x, y, w, h] {
@@ -1908,21 +1989,6 @@ impl Canvas {
         let (x0, y0, x1, y1) = self.px_range(x, y, w, h);
         let s = self.scale;
         if x0 >= x1 {
-            return;
-        }
-        if self.gpu.is_some() {
-            // GPU mode: each run of rows of one color is a rectangle.
-            let color_of = |yy: i32| if ((((yy as f32 + 0.5) / s - y).floor() as i32) / 2) % 2 == 0 { a } else { b };
-            let mut start = y0;
-            while start < y1 {
-                let c = color_of(start);
-                let mut end = start + 1;
-                while end < y1 && color_of(end) == c {
-                    end += 1;
-                }
-                self.gpu_rect([x0, start, x1, end], c);
-                start = end;
-            }
             return;
         }
         // Linha pronta de cada cor: copiada (opaca) ou composta com inteiros.
@@ -1949,6 +2015,55 @@ impl Canvas {
     pub fn brushed_metal(&mut self, x: f32, y: f32, w: f32, h: f32, top: Color, bottom: Color) {
         if crate::theme::modern() {
             self.fill_rect(x, y, w, h, &solid(mix(top, bottom, 0.35)));
+            return;
+        }
+        // GPU mode (opaque): the metal is a picture the GPU keeps, made once for these rows
+        // and colors and as wide as the next multiple of 1024 pixels (its grain does not
+        // depend on the width: a window being resized does not make it again every frame).
+        if self.gpu.is_some() && top.alpha() >= 1.0 && bottom.alpha() >= 1.0 {
+            let s = self.scale;
+            let (pw, ph) = (self.px_width() as i32, self.px_height() as i32);
+            let fx0 = ((x * s).round() as i32).clamp(0, pw);
+            let fy0 = ((y * s).round() as i32).clamp(0, ph);
+            let fx1 = (((x + w) * s).round() as i32).clamp(fx0, pw);
+            let fy1 = (((y + h) * s).round() as i32).clamp(fy0, ph);
+            if fx1 <= fx0 || fy1 <= fy0 {
+                return;
+            }
+            let Some(clip) = self.gpu_begin() else { return };
+            let ys = (y * s).round() as i32;
+            let span = (((y + h) * s).round() as i32 - ys).max(1) as f32;
+            let wide = (fx1 + 1023) / 1024 * 1024;
+            let key = (wide, fy0, fy1, ys, span.to_bits(), s.to_bits(), [top, bottom].map(|c| (c.red().to_bits(), c.green().to_bits(), c.blue().to_bits())));
+            let (id, data) = METAL_GPU.with(|m| {
+                let mut m = m.borrow_mut();
+                if let Some((_, id, d)) = m.iter().find(|(k, _, _)| *k == key) {
+                    return (*id, d.clone());
+                }
+                let mut strip = Vec::with_capacity(wide as usize * 4 * (fy1 - fy0) as usize);
+                for yy in fy0..fy1 {
+                    let base = mix(top, bottom, (yy - ys) as f32 / span);
+                    let row = hash(yy as u32 * 7919) as f32 / u32::MAX as f32;
+                    for xx in 0..wide {
+                        let seg = hash(((xx as f32 / (70.0 * s)) as u32) ^ (yy as u32).wrapping_mul(2_654_435_761));
+                        let n = (row - 0.5) * 0.028 + ((seg & 0xff) as f32 / 255.0 - 0.5) * 0.012;
+                        let c = |v: f32| ((v + n).clamp(0.0, 1.0) * 255.0) as u8;
+                        strip.extend_from_slice(&[c(base.red()), c(base.green()), c(base.blue()), 255]);
+                    }
+                }
+                if m.len() >= 12 {
+                    m.remove(0);
+                }
+                let v = (crate::gpu::new_picture_id(), std::rc::Rc::new(strip));
+                m.push((key, v.0, v.1.clone()));
+                v
+            });
+            let clip = [clip[0].max(fx0), clip[1].max(fy0), clip[2].min(fx1), clip[3].min(fy1)];
+            if clip[0] < clip[2] && clip[1] < clip[3] {
+                if let Some(g) = &mut self.gpu {
+                    g.cmds.push(crate::gpu::GCmd::Cached { x: 0, y: fy0, w: wide as u32, h: (fy1 - fy0) as u32, id, data: crate::gpu::Pic::Vec(data), clip });
+                }
+            }
             return;
         }
         if self.rec.is_some() {
@@ -2034,6 +2149,17 @@ impl Canvas {
     pub fn metal_sheen(&mut self, x: f32, y: f32, w: f32, h: f32, full_w: f32) {
         if crate::theme::modern() {
             return;
+        }
+        // GPU mode: a horizontal gradient of white, clear at the edges of the window and
+        // 34/255 in its middle, that the GPU draws.
+        if self.gpu.is_some() && full_w > 0.0 {
+            let white = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a).unwrap_or(Color::TRANSPARENT);
+            let paint = linear(0.0, 0.0, full_w, 0.0, &[(0.0, white(0.0)), (0.5, white(34.0 / 255.0)), (1.0, white(0.0))]);
+            if let Some(p) = rrect4(x, y, w, h, [0.0; 4]) {
+                if self.gpu_shape(&p, &paint, 0.0) {
+                    return;
+                }
+            }
         }
         if self.rec.is_some() {
             let mut k = Fp::new(9);
@@ -2298,6 +2424,26 @@ impl Canvas {
     pub fn draw_canvas(&mut self, other: &Canvas, x: f32, y: f32) {
         // A canvas recorded for the GPU (a piece of the compositor inside another one): its
         // list played on the CPU first.
+        // A canvas in GPU mode drawn into another in GPU mode (a shadow, a piece): its list
+        // goes in, moved and cropped, nothing played on the CPU (if nothing in it is still
+        // waiting to be cut out as a picture).
+        if self.gpu.is_some() {
+            if let Some(g) = other.gpu.as_ref().filter(|g| g.seg.is_none() && !crate::gpu::needs_own_canvas(&g.cmds)) {
+                let s = self.scale;
+                let (ox, oy) = ((x * s).round() as i32, (y * s).round() as i32);
+                if let Some(clip) = self.gpu_begin() {
+                    let r = [ox, oy, ox + other.px_width() as i32, oy + other.px_height() as i32];
+                    let clip = [clip[0].max(r[0]), clip[1].max(r[1]), clip[2].min(r[2]), clip[3].min(r[3])];
+                    if clip[0] < clip[2] && clip[1] < clip[3] {
+                        let moved: Vec<_> = g.cmds.iter().cloned().filter_map(|c| crate::gpu::moved(c, ox, oy, clip)).collect();
+                        if let Some(me) = &mut self.gpu {
+                            me.cmds.extend(moved);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let flat;
         let other = if other.gpu.is_some() {
             match other.flattened() {
@@ -2497,6 +2643,42 @@ impl Canvas {
 
     /// Sombra suave de um retângulo arredondado (rw × rh) cobrindo a região
     /// lógica que começa em (ox, oy) relativa ao retângulo.
+    /// `shadow`, drawn by the GPU when the pieces go to it (`chrome::set_chrome_gpu`): a
+    /// canvas in GPU mode with one shape (the GPU computes the same falloff per pixel), not
+    /// pixels computed on the CPU (again at every size: each frame of a window resized).
+    pub fn shadow_gpu(ox: f32, oy: f32, w: f32, h: f32, rw: f32, rh: f32, spec: &ShadowSpec, scale: f32) -> Option<Canvas> {
+        if !crate::chrome::chrome_gpu() {
+            return Self::shadow(ox, oy, w, h, rw, rh, spec, scale);
+        }
+        let mut c = Canvas::new(w, h, scale)?;
+        c.start_gpu_clean();
+        let (x0, y0) = (2.0 - ox, spec.offset_y + 2.0 - oy);
+        let (x1, y1) = (rw - 2.0 - ox, rh + spec.offset_y - 1.0 - oy);
+        let k = scale;
+        let r = spec.radius;
+        let path = rrect4(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0), [r; 4])?;
+        let clip = c.gpu_begin()?;
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba(0.0, 0.0, 0.0, spec.alpha.clamp(0.0, 1.0))?);
+        if let Some(g) = &mut c.gpu {
+            g.cmds.push(crate::gpu::GCmd::Shape(Box::new(crate::gpu::ShapeCmd {
+                rect: [x0 * k, y0 * k, x1 * k, y1 * k],
+                radii: [r * k; 4],
+                oval: false,
+                stroke: 0.0,
+                fill: crate::gpu::GFill::Solid([0.0, 0.0, 0.0, spec.alpha.clamp(0.0, 1.0)]),
+                clip,
+                path,
+                paint,
+                scale: k,
+                mesh: None,
+                within: None,
+                blur: spec.blur * k,
+            })));
+        }
+        Some(c)
+    }
+
     pub fn shadow(ox: f32, oy: f32, w: f32, h: f32, rw: f32, rh: f32, spec: &ShadowSpec, scale: f32) -> Option<Canvas> {
         let mut c = Canvas::new(w, h, scale)?;
         let (pw, ph) = (c.pm.width(), c.pm.height());
@@ -2734,6 +2916,32 @@ pub fn spinner(c: &mut Canvas, cx: f32, cy: f32, r: f32, phase: f32, color: Colo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GPU mode: a drawing still painted on the CPU (a big free shape) inside a clip comes
+    /// out cut to the clip, and the surface (shared with the clip) is left clear.
+    #[test]
+    fn a_cpu_drawing_in_a_gpu_clip_is_cut_and_leaves_the_surface_clear() {
+        let mut c = Canvas::new(300.0, 300.0, 1.0).unwrap();
+        c.start_gpu();
+        c.set_clip(Some([100, 100, 200, 160]));
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        pb.line_to(300.0, 10.0);
+        pb.line_to(290.0, 300.0);
+        pb.line_to(5.0, 280.0);
+        pb.close();
+        c.fill(pb.finish(), &solid(rgba(200, 30, 30, 255)));
+        c.set_clip(None);
+        let cmds = c.take_gpu();
+        assert!(c.data().iter().all(|v| *v == 0), "the surface is clear");
+        let mut out = Pixmap::new(300, 300).unwrap();
+        crate::gpu::replay(&cmds, &mut out);
+        let at = |x: u32, y: u32| out.data()[((y * 300 + x) * 4 + 3) as usize];
+        assert_eq!(at(150, 130), 255, "inside the clip");
+        assert_eq!(at(50, 50), 0, "outside the clip");
+        assert_eq!(at(250, 250), 0, "outside the clip");
+        assert_eq!(at(150, 170), 0, "just below the clip");
+    }
 
     fn px(c: &Canvas, x: u32, y: u32) -> (u8, u8, u8) {
         let i = ((y * c.px_width() + x) * 4) as usize;

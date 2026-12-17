@@ -55,6 +55,7 @@ pub enum GFill {
 
 /// A rounded rectangle or an oval the GPU draws by its distance (`Canvas::gpu_shape`).
 /// The path and the paint go along: played on the CPU, it is painted as before.
+#[derive(Clone)]
 pub struct ShapeCmd {
     /// x0, y0, x1, y1 in pixels.
     pub rect: [f32; 4],
@@ -75,9 +76,13 @@ pub struct ShapeCmd {
     /// Only what falls inside this other shape shows (`Canvas::fill_clipped`: a gradient
     /// inside a rounded box, a ring inside a field): the GPU multiplies the two coverages.
     pub within: Option<Rc<Within>>,
+    /// A shadow (`Canvas::shadow_gpu`), in pixels: the color times `(1 - d / blur)³` at the
+    /// distance `d` outside the shape (whole inside it). 0: a plain shape.
+    pub blur: f32,
 }
 
 /// The shape a `ShapeCmd` is cut to: a rounded rectangle or an oval, by its distance.
+#[derive(Clone)]
 pub struct Within {
     /// x0, y0, x1, y1 in pixels.
     pub rect: [f32; 4],
@@ -88,6 +93,7 @@ pub struct Within {
     pub path: tiny_skia::Path,
 }
 
+#[derive(Clone)]
 pub enum GCmd {
     /// A rectangle of one color (premultiplied RGBA, 0 to 1), already cropped.
     Rect { r: [i32; 4], color: [f32; 4] },
@@ -194,6 +200,33 @@ fn paint_shape(pm: &mut tiny_skia::Pixmap, sh: &ShapeCmd) {
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    if sh.blur > 0.0 {
+        // A shadow: as `Canvas::shadow` paints it, pixel by pixel.
+        let GFill::Solid(c) = sh.fill else { return };
+        let r = sh.radii[0];
+        let data = pm.data_mut();
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let qx = (sh.rect[0] + r - px).max(px - (sh.rect[2] - r)).max(0.0);
+                let qy = (sh.rect[1] + r - py).max(py - (sh.rect[3] - r)).max(0.0);
+                let d = (qx * qx + qy * qy).sqrt() - r;
+                let k = (1.0 - (d / sh.blur).clamp(0.0, 1.0)).powi(3);
+                let a = c[3] * k;
+                if a <= 0.002 {
+                    continue;
+                }
+                let i = ((y * pw + x) * 4) as usize;
+                let inv = 1.0 - a;
+                for j in 0..3 {
+                    data[i + j] = (c[j] * k * 255.0 + data[i + j] as f32 * inv) as u8;
+                }
+                data[i + 3] = (a * 255.0 + data[i + 3] as f32 * inv) as u8;
+            }
+        }
+        return;
+    }
     let mask = if [x0, y0, x1, y1] == [0, 0, pw, ph] {
         None
     } else {
@@ -231,6 +264,23 @@ fn paint_shape(pm: &mut tiny_skia::Pixmap, sh: &ShapeCmd) {
 /// goes into the window's list as it is, for the GPU. `Clear` goes away: a scratch canvas
 /// made clear shows what is under it, as when it was copied over on the CPU. `None`: nothing
 /// shows.
+/// A list that only shows right on a canvas of its own: a `Mask` (it multiplies what is
+/// under it, which in another canvas is that canvas's drawing too) or a `Clear` after
+/// something was drawn (it would wipe what is under it). Such a list cannot go into
+/// another as it is (`moved`).
+pub fn needs_own_canvas(cmds: &[GCmd]) -> bool {
+    let mut drawn = false;
+    for c in cmds {
+        match c {
+            GCmd::Mask { .. } => return true,
+            GCmd::Clear { .. } if drawn => return true,
+            GCmd::Clear { .. } => {}
+            _ => drawn = true,
+        }
+    }
+    false
+}
+
 pub fn moved(cmd: GCmd, dx: i32, dy: i32, clip: [i32; 4]) -> Option<GCmd> {
     let meet = |a: [i32; 4], b: [i32; 4]| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
     let shift = |r: [i32; 4]| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy];
@@ -598,6 +648,12 @@ mod tests {
                     let mut out = tiny_skia::Pixmap::new(cpu.px_width(), cpu.px_height()).unwrap();
                     replay(&cmds, &mut out);
                     let worst = cpu.data().iter().zip(out.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+                    if worst > 4 {
+                        let w = cpu.px_width() as usize;
+                        for (i, (a, b)) in cpu.data().chunks(4).zip(out.data().chunks(4)).enumerate().filter(|(_, (a, b))| a.iter().zip(b.iter()).any(|(x, y)| (*x as i32 - *y as i32).abs() > 4)).take(6) {
+                            eprintln!("{name} px ({}, {}) of {}x{} cpu {:?} gpu {:?}", i % w, i / w, w, cpu.px_height(), a, b);
+                        }
+                    }
                     assert!(worst <= 4, "{variant} {name} scale {scale}: differs by {worst}");
                 }
             }

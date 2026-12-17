@@ -147,7 +147,7 @@ uniform float u_mesh;
 uniform vec4 u_rect; uniform vec4 u_rad; uniform float u_oval; uniform float u_stroke;
 uniform float u_kind; uniform vec4 u_color; uniform vec4 u_geom; uniform float u_n;
 uniform float u_pos[8]; uniform vec4 u_col[8];
-uniform float u_within; uniform vec4 u_wrect; uniform vec4 u_wrad;
+uniform float u_within; uniform vec4 u_wrect; uniform vec4 u_wrad; uniform float u_blur;
 float sd_rrect(vec2 q, vec2 b, vec4 r) {
   float rr = q.x < 0.0 ? (q.y < 0.0 ? r.x : r.w) : (q.y < 0.0 ? r.y : r.z);
   vec2 d = abs(q) - b + rr;
@@ -180,6 +180,8 @@ void main() {
   float d = u_oval > 0.5 ? sd_oval(q, b) : sd_rrect(q, b, u_rad);
   if (u_stroke > 0.0) d = abs(d) - u_stroke * 0.5;
   float cov = clamp(0.5 - d, 0.0, 1.0);
+  // A shadow: whole inside, falling off as (1 - d / blur)^3 outside.
+  if (u_blur > 0.0) { float k = 1.0 - clamp(d / u_blur, 0.0, 1.0); cov = k * k * k; if (u_color.a * cov <= 0.002) cov = 0.0; }
   // A mesh (a band between two lines): the distances below its top and above its bottom.
   if (u_mesh > 0.5) cov = clamp(v_e.x + 0.5, 0.0, 1.0) * clamp(v_e.y + 0.5, 0.0, 1.0);
   // Cut to another shape (1: rounded rectangle, 2: oval): its coverage times this one.
@@ -297,7 +299,7 @@ pub struct Painter {
     prog: Option<(u32, i32, i32, u32, u32)>,
     /// The program of shapes and its uniforms (see `SHAPE_UNIFORMS`); `Some(None)`: it did
     /// not compile (shapes are then painted on the CPU, as pictures).
-    shape: Option<Option<(u32, [i32; 16])>>,
+    shape: Option<Option<(u32, [i32; 17])>>,
     /// The program of blurs and its uniforms (texel, mode, sigma, dim, picture).
     blur: Option<Option<(u32, [i32; 5])>>,
     u_flip: i32,
@@ -879,7 +881,7 @@ impl Painter {
     }
 
     /// The program of shapes, compiled the first time.
-    unsafe fn shape_program(&mut self) -> Option<(u32, [i32; 16])> {
+    unsafe fn shape_program(&mut self) -> Option<(u32, [i32; 17])> {
         if let Some(p) = self.shape {
             return p;
         }
@@ -910,8 +912,8 @@ impl Painter {
                         (gl.glDeleteProgram)(prog);
                         None
                     } else {
-                        let names = [c"u_size", c"u_flip", c"u_rect", c"u_rad", c"u_oval", c"u_stroke", c"u_kind", c"u_color", c"u_geom", c"u_n", c"u_pos", c"u_col", c"u_mesh", c"u_within", c"u_wrect", c"u_wrad"];
-                        let mut loc = [0i32; 16];
+                        let names = [c"u_size", c"u_flip", c"u_rect", c"u_rad", c"u_oval", c"u_stroke", c"u_kind", c"u_color", c"u_geom", c"u_n", c"u_pos", c"u_col", c"u_mesh", c"u_within", c"u_wrect", c"u_wrad", c"u_blur"];
+                        let mut loc = [0i32; 17];
                         for (l, n) in loc.iter_mut().zip(names) {
                             *l = (gl.glGetUniformLocation)(prog, n.as_ptr());
                         }
@@ -932,7 +934,7 @@ impl Painter {
     unsafe fn draw_shape(&mut self, sh: &crate::gpu::ShapeCmd, w: i32, h: i32, flip: bool) -> bool {
         let Some((sp, loc)) = (unsafe { self.shape_program() }) else { return false };
         let Some((_, _, _, vbo, _)) = self.prog else { return false };
-        let pad = sh.stroke / 2.0 + 1.5;
+        let pad = sh.stroke / 2.0 + 1.5 + sh.blur;
         let r = [
             (sh.rect[0] - pad).floor().max(sh.clip[0] as f32).max(0.0),
             (sh.rect[1] - pad).floor().max(sh.clip[1] as f32).max(0.0),
@@ -957,6 +959,7 @@ impl Painter {
             (gl.glUniform1f)(loc[4], if sh.oval { 1.0 } else { 0.0 });
             (gl.glUniform1f)(loc[12], if sh.mesh.is_some() { 1.0 } else { 0.0 });
             (gl.glUniform1f)(loc[5], sh.stroke);
+            (gl.glUniform1f)(loc[16], sh.blur);
             match &sh.within {
                 Some(w) => {
                     (gl.glUniform1f)(loc[13], if w.oval { 2.0 } else { 1.0 });
@@ -1040,6 +1043,7 @@ impl Painter {
             paint: sh.paint.clone(),
             scale: sh.scale,
             mesh: None,
+            blur: sh.blur,
             within: sh.within.as_ref().and_then(|w| {
                 let (dx, dy) = (-x0 as f32, -y0 as f32);
                 let path = w.path.clone().transform(tiny_skia::Transform::from_translate(dx / sh.scale, dy / sh.scale))?;

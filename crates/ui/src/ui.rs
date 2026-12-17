@@ -475,7 +475,7 @@ pub(crate) const POPUP_ARROW_H: f32 = 18.0;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_popup_list(c: &mut Canvas, fonts: &Fonts, theme: &Theme, r: Rect, items: &[String], selected: usize, hover: Option<usize>, scroll: f32, arrows: (bool, bool)) {
     let item_h = POPUP_ITEM_H;
-    if let Some(sh) = Canvas::shadow(-10.0, 0.0, r.w + 20.0, r.h + 12.0, r.w, r.h, &ShadowSpec { blur: 10.0, offset_y: 3.0, radius: 5.0, alpha: 0.35 }, c.scale) {
+    if let Some(sh) = Canvas::shadow_gpu(-10.0, 0.0, r.w + 20.0, r.h + 12.0, r.w, r.h, &ShadowSpec { blur: 10.0, offset_y: 3.0, radius: 5.0, alpha: 0.35 }, c.scale) {
         c.draw_canvas(&sh, r.x - 10.0, r.y);
     }
     let bg = rgba(255, 255, 255, 245);
@@ -749,8 +749,9 @@ pub struct Memory {
     /// Backend GTK fora do Glove: o menu de contexto pedido neste quadro (onde e os itens).
     #[cfg(feature = "gtk")]
     pub(crate) ctx_req: Option<((f32, f32), Vec<crate::menu::MenuItem>)>,
-    /// Superfícies de rascunho reaproveitadas (recorte de áreas roláveis).
-    scratch: HashMap<Id, Canvas>,
+    /// Superfícies de rascunho reaproveitadas (recorte de áreas roláveis), and whether it is
+    /// known to be clear (last painted in GPU mode: `take_gpu` leaves it so).
+    scratch: HashMap<Id, (Canvas, bool)>,
     /// Quais foram usadas neste quadro (as outras são liberadas no fim).
     scratch_used: Vec<Id>,
     /// Retained scrolling layers (`scroll_layer`): the content painted once, taller than
@@ -1698,10 +1699,12 @@ impl<'a> Ui<'a> {
             }
             return;
         }
-        let mut sc = match self.mem.scratch.remove(&id) {
-            Some(c) if c.w == r.w && c.h == r.h && c.scale == scale => c,
+        // A new canvas is clear too (and so needs no clearing in GPU mode: at 4K, 32 MB
+        // written every frame for nothing).
+        let (mut sc, clean) = match self.mem.scratch.remove(&id) {
+            Some((c, clean)) if c.w == r.w && c.h == r.h && c.scale == scale => (c, clean),
             _ => match Canvas::new(r.w, r.h, scale) {
-                Some(c) => c,
+                Some(c) => (c, true),
                 None => return,
             },
         };
@@ -1710,11 +1713,17 @@ impl<'a> Ui<'a> {
             // Painted by the GPU: what it draws goes into the window's list (moved and
             // cropped), not painted on the CPU and sent as a picture of all of `r` every
             // frame (the Icons view of Files: 7 million pixels a frame at 4K).
-            sc.start_gpu();
+            if clean {
+                sc.set_clip(None);
+                sc.set_region(None);
+                sc.start_gpu_clean();
+            } else {
+                sc.start_gpu();
+            }
             f(&mut sc, self.fonts);
             let cmds = sc.take_gpu();
             self.c.embed_gpu(cmds, r.x, r.y, r.w, r.h);
-            self.mem.scratch.insert(id, sc);
+            self.mem.scratch.insert(id, (sc, true));
             self.mem.scratch_used.push(id);
             return;
         }
@@ -1722,7 +1731,7 @@ impl<'a> Ui<'a> {
         sc.clear(Color::TRANSPARENT);
         f(&mut sc, self.fonts);
         self.c.end_sub(&mut sc, r.x, r.y);
-        self.mem.scratch.insert(id, sc);
+        self.mem.scratch.insert(id, (sc, false));
         self.mem.scratch_used.push(id);
     }
 
@@ -1771,13 +1780,24 @@ impl<'a> Ui<'a> {
             let tile = match old {
                 Some(l) if l.key == tkey && l.canvas.w == r.w && l.canvas.h == h && l.canvas.scale == scale => l,
                 old => {
-                    let reuse = old.map(|l| l.canvas).filter(|c| c.w == r.w && c.h == h && c.scale == scale);
-                    let Some(mut canvas) = reuse.or_else(|| Canvas::new(r.w, h, scale)) else { continue };
+                    // Clear: new, or last painted in GPU mode (`take_gpu` leaves it so).
+                    let reuse = old.map(|l| (l.cmds.is_some(), l.canvas)).filter(|(_, c)| c.w == r.w && c.h == h && c.scale == scale);
+                    let (clean, mut canvas) = match reuse {
+                        Some(v) => v,
+                        None => match Canvas::new(r.w, h, scale) {
+                            Some(c) => (true, c),
+                            None => continue,
+                        },
+                    };
                     canvas.dark_remap = dark;
                     canvas.set_clip(None);
                     canvas.set_region(None);
                     let cmds = if gpu && self.mem.gpu_paint {
-                        canvas.start_gpu();
+                        if clean {
+                            canvas.start_gpu_clean();
+                        } else {
+                            canvas.start_gpu();
+                        }
                         draw(&mut canvas, self.fonts, top, h);
                         Some(canvas.take_gpu())
                     } else {
@@ -3302,7 +3322,7 @@ impl<'a> Ui<'a> {
             // O desfoque da sombra é caro: só é refeito quando o tamanho muda (o pulso redesenha).
             let key = (sw as u32, sh as u32, self.c.scale.to_bits());
             if self.mem.alert_shadow.as_ref().map(|(k, _)| *k) != Some(key) {
-                self.mem.alert_shadow = Canvas::shadow(-14.0, 0.0, sw + 28.0, sh + 18.0, sw, sh, &ShadowSpec { blur: 14.0, offset_y: 4.0, radius: 6.0, alpha: 0.45 }, self.c.scale).map(|c| (key, c));
+                self.mem.alert_shadow = Canvas::shadow_gpu(-14.0, 0.0, sw + 28.0, sh + 18.0, sw, sh, &ShadowSpec { blur: 14.0, offset_y: 4.0, radius: 6.0, alpha: 0.45 }, self.c.scale).map(|c| (key, c));
             }
             if let Some((_, shadow)) = &self.mem.alert_shadow {
                 self.c.draw_canvas(shadow, sx - 14.0, 0.0);

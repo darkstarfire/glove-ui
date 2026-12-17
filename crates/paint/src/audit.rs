@@ -9,6 +9,13 @@ use std::collections::HashMap;
 thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
     static SITES: RefCell<HashMap<String, (u64, u32)>> = RefCell::new(HashMap::new());
+    static OWN: Cell<std::time::Duration> = const { Cell::new(std::time::Duration::ZERO) };
+}
+
+/// The time the audit itself spent (naming the places in the code) since the last call:
+/// taken out of the time of a frame.
+pub fn own_time() -> std::time::Duration {
+    OWN.with(|o| o.replace(std::time::Duration::ZERO))
 }
 
 /// Starts counting (on this thread).
@@ -31,11 +38,12 @@ pub fn take() -> Vec<(String, u64, u32)> {
 
 /// A drawing painted on the CPU over `r` (pixels): counted under the first frames of the
 /// call that are not the canvas itself (the widget or the app that drew it).
-pub(crate) fn painted_on_cpu(r: [i32; 4]) {
+pub fn painted_on_cpu(r: [i32; 4]) {
     let px = (r[2] - r[0]).max(0) as u64 * (r[3] - r[1]).max(0) as u64;
     if px == 0 {
         return;
     }
+    let started = std::time::Instant::now();
     let bt = std::backtrace::Backtrace::force_capture().to_string();
     let mut what = None;
     let mut chain = Vec::new();
@@ -55,7 +63,7 @@ pub(crate) fn painted_on_cpu(r: [i32; 4]) {
             continue;
         }
         chain.push(short);
-        if chain.len() == 3 {
+        if chain.len() == 4 {
             break;
         }
     }
@@ -66,4 +74,5 @@ pub(crate) fn painted_on_cpu(r: [i32; 4]) {
         e.0 += px;
         e.1 += 1;
     });
+    OWN.with(|o| o.set(o.get() + started.elapsed()));
 }

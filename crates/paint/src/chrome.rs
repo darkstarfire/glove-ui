@@ -298,7 +298,7 @@ pub fn window_shadow(w: i32, h: i32, active: bool, scale: f32) -> Vec<(i32, i32,
         .into_iter()
         .filter(|p| p.2 > 0 && p.3 > 0)
         .filter_map(|(x, y, pw, ph)| {
-            Canvas::shadow(x as f32, y as f32, pw as f32, ph as f32, w as f32, h as f32, &s, scale).map(|c| (x, y, c))
+            Canvas::shadow_gpu(x as f32, y as f32, pw as f32, ph as f32, w as f32, h as f32, &s, scale).map(|c| (x, y, c))
         })
         .collect()
 }
@@ -1730,7 +1730,7 @@ pub fn force_quit_panel(fonts: &Fonts, theme: &Theme, rows: &[ForceQuitRow], sel
     let m = FQ_SHADOW;
     let mut c = gpu_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
     let _style = PanelStyle::begin(&mut c);
-    if let Some(sh) = Canvas::shadow(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &shadow_spec(true), scale) {
+    if let Some(sh) = Canvas::shadow_gpu(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &shadow_spec(true), scale) {
         c.draw_canvas(&sh, 0.0, 0.0);
     }
     let (x0, y0) = (m, m);
@@ -2700,7 +2700,7 @@ pub fn user_picture_modern(c: &mut Canvas, x: f32, y: f32, s: f32, dark: bool) {
 pub fn lock_panel(fonts: &Fonts, theme: &Theme, name: &str, dots: usize, message: Option<&str>, busy: bool, caret: bool, pressed: bool, spin: f32, scale: f32) -> Option<Canvas> {
     let (w, h, m) = (LOCK_W, LOCK_H, LOCK_SHADOW);
     let mut c = gpu_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
-    if let Some(sh) = Canvas::shadow(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &ShadowSpec { blur: 16.0, offset_y: 6.0, radius: 8.0, alpha: 0.5 }, scale) {
+    if let Some(sh) = Canvas::shadow_gpu(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &ShadowSpec { blur: 16.0, offset_y: 6.0, radius: 8.0, alpha: 0.5 }, scale) {
         c.draw_canvas(&sh, 0.0, 0.0);
     }
     let (x0, y0) = (m, m);
@@ -2809,7 +2809,7 @@ pub fn startup_bar() -> StartupBar {
 pub fn startup_panel(fonts: &Fonts, theme: &Theme, status: &str, progress: f32, scale: f32) -> Option<Canvas> {
     let (w, h, m) = (STARTUP_W, STARTUP_H, STARTUP_SHADOW);
     let mut c = gpu_canvas(w + 2.0 * m, h + 2.0 * m, scale)?;
-    if let Some(sh) = Canvas::shadow(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &ShadowSpec { blur: 16.0, offset_y: 6.0, radius: 8.0, alpha: 0.45 }, scale) {
+    if let Some(sh) = Canvas::shadow_gpu(-m, -m, w + 2.0 * m, h + 2.0 * m, w, h, &ShadowSpec { blur: 16.0, offset_y: 6.0, radius: 8.0, alpha: 0.45 }, scale) {
         c.draw_canvas(&sh, 0.0, 0.0);
     }
     let (x0, y0) = (m, m);

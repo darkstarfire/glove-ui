@@ -42,6 +42,13 @@ fn main() {
                     c.draw_canvas(&other, 120.0, 110.0);
                     Some(c)
                 })),
+                ("shadow", Box::new(|| {
+                    let spec = glove_ui::paint::draw::ShadowSpec { blur: 20.0, offset_y: 5.0, radius: 6.0, alpha: 0.5 };
+                    let mut c = chrome::gpu_canvas(340.0, 260.0, scale)?;
+                    let sh = Canvas::shadow_gpu(-24.0, -24.0, 340.0, 260.0, 292.0, 200.0, &spec, scale)?;
+                    c.draw_canvas(&sh, 0.0, 0.0);
+                    Some(c)
+                })),
                 ("saver_waves", Box::new(|| {
                     let mut c = chrome::gpu_canvas(400.0, 250.0, scale)?;
                     glove_ui::paint::saver::draw(&mut c, &f, "waves", 400.0, 250.0, 7.5, ("10:42", "sexta"));

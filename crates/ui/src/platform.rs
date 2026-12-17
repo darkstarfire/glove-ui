@@ -298,6 +298,10 @@ struct Win {
     /// compositor halfway through the frame, and a jump of the scroll bar or a zoom (every
     /// tile replaced) showed holes and pieces in the wrong place for a moment.
     retired: Vec<TileSurf>,
+    /// Tiles out of view kept (emptied) to be the next new ones: a new tile is a new surface
+    /// and EGL window, and with the NVIDIA driver making one costs milliseconds (a jump to
+    /// the end of a document replaced every tile: tens of milliseconds a frame).
+    spare: Vec<TileSurf>,
     /// Open or Save in a window of its own (opened by glove-ui): (owner, request, browser).
     file_of: Option<(u32, u64, crate::filebrowser::FileBrowser)>,
     /// The window painted by the GPU of the app (PLANO, Fase 27.6): each frame lists what
@@ -607,6 +611,7 @@ impl Shells {
             file_of: None,
             tiles: HashMap::new(),
             retired: Vec::new(),
+            spare: Vec::new(),
             // GLOVE_NO_GPU_WINDOW=1: the window painted on the CPU (the tiles still by the GPU).
             gpu_main: gpu_main && !classic_redraw() && std::env::var_os("GLOVE_NO_GPU_WINDOW").is_none(),
             egl: None,
@@ -910,18 +915,45 @@ fn cpu_audit<A: App>(opts: &WindowOptions, mut app: A, out: std::path::PathBuf) 
     for i in 0..8 {
         steps.push(("rolar", mk(mid, false, if i < 4 { 60.0 } else { -60.0 })));
     }
+    // Typing: a click in the middle (a text there takes the focus), then a letter a frame.
+    steps.push(("digitar", Input { pressed: true, down: true, clicks: 1, ..mk(mid, false, 0.0) }));
+    steps.push(("digitar", Input { released: true, ..mk(mid, false, 0.0) }));
+    for ch in "o glove fica leve".chars() {
+        steps.push(("digitar", Input { text: ch.to_string(), ..mk(mid, false, 0.0) }));
+    }
     for _ in 0..4 {
         steps.push(("parado", mk(mid, false, 0.0)));
+    }
+    // GLOVE_CPU_AUDIT_REPEAT=N: the mouse part N times (to sample where the time goes).
+    let repeat: usize = std::env::var("GLOVE_CPU_AUDIT_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    if repeat > 1 {
+        let mouse: Vec<(&str, Input)> = steps.iter().filter(|(l, _)| *l == "mouse").map(|(l, i)| (*l, Input { active: i.active, inside: i.inside, pos: i.pos, moved: i.moved, ..Input::default() })).collect();
+        for _ in 1..repeat {
+            for (l, i) in &mouse {
+                steps.push((l, Input { active: i.active, inside: i.inside, pos: i.pos, moved: i.moved, ..Input::default() }));
+            }
+        }
     }
     let mut phases: Vec<(&str, Vec<(f64, u64, usize)>)> = Vec::new();
     let mut seen_layer = 0u64;
     glove_paint::audit::start();
+    // One canvas for every frame, as the window keeps it (`take_gpu` leaves it clear).
+    let Some(mut c) = Canvas::new(w, h, scale) else { return Err("canvas".into()) };
+    if std::env::var_os("GLOVE_CPU_AUDIT_TOUCH").is_some() {
+        c.start_gpu();
+        let _ = c.take_gpu();
+    }
     for (label, input) in &steps {
-        let Some(mut c) = Canvas::new(w, h, scale) else { return Err("canvas".into()) };
         c.dark_remap = glove_paint::theme::dark();
         glove_paint::draw::set_grad_remap((c.dark_remap, glove_paint::theme::modern()));
-        c.start_gpu();
+        let _ = glove_paint::audit::own_time();
         let t = std::time::Instant::now();
+        // As the window does it with the GPU (`draw_noted`): a pass that notes what is drawn
+        // (it takes the events: the app's state changes here), then the pass that paints,
+        // with no events.
+        c.set_clip(None);
+        c.set_region(None);
+        c.start_record(true);
         if !app.paints_background() {
             c.clear(theme.body_a);
             c.pinstripes(0.0, 0.0, w, h, theme.body_a, theme.body_b);
@@ -931,8 +963,27 @@ fn cpu_audit<A: App>(opts: &WindowOptions, mut app: A, out: std::path::PathBuf) 
             app.ui(&mut ui);
             let _ = ui.finish();
         }
+        let _ = c.take_record();
+        let noted = t.elapsed();
+        let calm = mk(input.pos, false, 0.0);
+        c.set_clip(None);
+        c.set_region(None);
+        c.start_gpu_clean();
+        if !app.paints_background() {
+            c.clear(theme.body_a);
+            c.pinstripes(0.0, 0.0, w, h, theme.body_a, theme.body_b);
+        }
+        {
+            let mut ui = Ui::new(&mut c, &theme, &fonts, &doc_fonts, !opts.fixed, &calm, &mut mem);
+            app.ui(&mut ui);
+            let _ = ui.finish();
+        }
         let cmds = c.take_gpu();
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let own = glove_paint::audit::own_time();
+        if std::env::var_os("GLOVE_CPU_AUDIT_TRACE").is_some() {
+            eprintln!("{label}: anotar {noted:?} pintar {:?}", t.elapsed() - noted);
+        }
+        let ms = t.elapsed().saturating_sub(own).as_secs_f64() * 1000.0;
         let pic = |cmds: &[glove_paint::gpu::GCmd]| cmds.iter().map(|c| if let glove_paint::gpu::GCmd::Image { w, h, .. } = c { *w as u64 * *h as u64 } else { 0 }).sum::<u64>();
         let mut px = pic(&cmds);
         // The tiles of the scrolling layers painted again in this frame.
@@ -950,7 +1001,9 @@ fn cpu_audit<A: App>(opts: &WindowOptions, mut app: A, out: std::path::PathBuf) 
             Some((l, v)) if l == label => v.push((ms, px, cmds.len())),
             _ => phases.push((label, vec![(ms, px, cmds.len())])),
         }
-        std::thread::sleep(Duration::from_millis(16));
+        if repeat == 1 {
+            std::thread::sleep(Duration::from_millis(16));
+        }
     }
     let sites = glove_paint::audit::take();
     let frames = steps.len() as u64;
@@ -1330,6 +1383,7 @@ impl<A: App> Runner<A> {
         let (scale, int_scale) = (w.scale, w.int_scale.max(1));
         let display = self.shells.display as *mut std::ffi::c_void;
         let t0 = std::time::Instant::now();
+        let mut later_commit = Vec::new();
         let mut sent = 0;
         let mut stats = (0usize, 0usize, 0usize);
         let mut gpu_failed = false;
@@ -1337,14 +1391,21 @@ impl<A: App> Runner<A> {
         // Tiles left out of this frame: emptied with the window's commit (a synchronized
         // subsurface keeps its new state until then), destroyed in the next frame (`retired`).
         let gone: Vec<u64> = w.tiles.keys().filter(|tid| !places.iter().any(|p| p.tid == **tid)).copied().collect();
+        // Kept as spares (up to 16), the rest destroyed in the next frame.
+        const SPARES: usize = 16;
         for tid in gone {
             if let Some(t) = w.tiles.remove(&tid) {
                 t.surface.attach(None, 0, 0);
                 t.surface.commit();
-                w.retired.push(t);
+                if w.spare.len() < SPARES {
+                    w.spare.push(t);
+                } else {
+                    w.retired.push(t);
+                }
                 changed = true;
             }
         }
+        let nvidia = w.mem.gpu_paint && crate::gpu::with(display, |g| g.is_some_and(|g| g.is_nvidia()));
         for p in &places {
             // With the NVIDIA driver, a tile painted by the GPU whose buffer changes size (it
             // grew past its room, as when maximized: `gpu::tile_buffer`) gets a surface of its
@@ -1359,7 +1420,7 @@ impl<A: App> Runner<A> {
                             let need = (layer.canvas.px_width() as i32, layer.canvas.px_height() as i32);
                             crate::gpu::tile_buffer(e.size(), need) != e.size()
                         })
-                        && crate::gpu::with(display, |g| g.is_some_and(|g| g.is_nvidia()))
+                        && nvidia
                 }
                 _ => false,
             };
@@ -1369,6 +1430,24 @@ impl<A: App> Runner<A> {
                     t.surface.commit();
                     w.retired.push(t);
                     changed = true;
+                }
+            }
+            if !w.tiles.contains_key(&p.tid) {
+                // A spare that fits (with the NVIDIA driver, one whose buffer keeps its size:
+                // see `resized` above): its surface and EGL window as they are.
+                let need = w.mem.layers.get(&p.tid).map(|l| (l.canvas.px_width() as i32, l.canvas.px_height() as i32));
+                let fits = |t: &TileSurf| match (&t.egl, need) {
+                    (Some(e), Some(need)) => !nvidia || crate::gpu::tile_buffer(e.size(), need) == e.size(),
+                    (None, _) => !w.mem.gpu_paint,
+                    _ => false,
+                };
+                if let Some(i) = w.spare.iter().position(|t| fits(t)) {
+                    let mut t = w.spare.swap_remove(i);
+                    t.version = 0;
+                    t.place = None;
+                    t.buffer = None;
+                    t.shown = (0, 0);
+                    w.tiles.insert(p.tid, t);
                 }
             }
             if !w.tiles.contains_key(&p.tid) {
@@ -1441,7 +1520,7 @@ impl<A: App> Runner<A> {
                             t.egl = g.new_tile(surf, bw, bh);
                         }
                         match &mut t.egl {
-                            Some(e) => g.paint(e, pw, ph, cmds),
+                            Some(e) => g.paint_later(e, pw, ph, cmds),
                             None => false,
                         }
                     });
@@ -1475,9 +1554,16 @@ impl<A: App> Runner<A> {
                 sent += 1;
             }
             if commit {
-                t.surface.commit();
+                // After its buffer (sent later with the NVIDIA driver): the same order.
+                later_commit.push(t.surface.clone());
                 changed = true;
             }
+        }
+        if w.mem.gpu_paint && !crate::gpu::with(display, |g| g.is_none_or(|g| g.send_later())) {
+            gpu_failed = true;
+        }
+        for s in later_commit {
+            s.commit();
         }
         if sent > 0 && std::env::var_os("GLOVE_PROF").is_some() {
             eprintln!("PROF [{}] blocos={:?} n={} gpu={} comandos={} imagens={} ({}px)", w.app_id, t0.elapsed(), sent, w.mem.gpu_paint, stats.0, stats.1, stats.2);
@@ -1488,6 +1574,7 @@ impl<A: App> Runner<A> {
             w.mem.gpu_paint = false;
             w.mem.layers.clear();
             w.tiles.clear();
+            w.spare.clear();
             w.dirty = true;
         }
         if changed {
