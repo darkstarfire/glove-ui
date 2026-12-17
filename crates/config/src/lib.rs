@@ -574,8 +574,11 @@ pub fn set_window_animations(on: bool) {
 }
 
 /// Duração de uma animação: com "Reduzir efeitos", quase nada (termina no quadro seguinte).
+/// `GLOVE_ANIM_SLOW=N` stretches every animation N times (to look at one frame by frame).
 pub fn anim(d: std::time::Duration) -> std::time::Duration {
-    if reduce_effects() { std::time::Duration::from_millis(1) } else { d }
+    static SLOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let slow = *SLOW.get_or_init(|| std::env::var("GLOVE_ANIM_SLOW").ok().and_then(|v| v.parse().ok()).filter(|n| *n >= 1).unwrap_or(1));
+    if reduce_effects() { std::time::Duration::from_millis(1) } else { d * slow }
 }
 
 impl Default for Appearance {

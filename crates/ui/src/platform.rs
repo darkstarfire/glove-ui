@@ -927,10 +927,11 @@ fn cpu_audit<A: App>(opts: &WindowOptions, mut app: A, out: std::path::PathBuf) 
     // GLOVE_CPU_AUDIT_REPEAT=N: the mouse part N times (to sample where the time goes).
     let repeat: usize = std::env::var("GLOVE_CPU_AUDIT_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     if repeat > 1 {
-        let mouse: Vec<(&str, Input)> = steps.iter().filter(|(l, _)| *l == "mouse").map(|(l, i)| (*l, Input { active: i.active, inside: i.inside, pos: i.pos, moved: i.moved, ..Input::default() })).collect();
+        let which = std::env::var("GLOVE_CPU_AUDIT_REPEAT_PHASE").unwrap_or_else(|_| "mouse".into());
+        let mouse: Vec<(&str, Input)> = steps.iter().filter(|(l, _)| *l == which).map(|(l, i)| (*l, Input { active: i.active, inside: i.inside, pos: i.pos, moved: i.moved, text: i.text.clone(), ..Input::default() })).collect();
         for _ in 1..repeat {
             for (l, i) in &mouse {
-                steps.push((l, Input { active: i.active, inside: i.inside, pos: i.pos, moved: i.moved, ..Input::default() }));
+                steps.push((l, Input { active: i.active, inside: i.inside, pos: i.pos, moved: i.moved, text: i.text.clone(), ..Input::default() }));
             }
         }
     }
