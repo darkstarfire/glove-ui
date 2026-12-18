@@ -932,3 +932,30 @@ msgstr "An item named “{}” already exists."
 
 msgid "Escreva um nome para a pasta."
 msgstr "Type a name for the folder."
+
+msgid "Desconectar da rede."
+msgstr "Disconnect from the network."
+
+msgid "Endereço inválido."
+msgstr "Invalid address."
+
+msgid "Interface não encontrada."
+msgstr "Interface not found."
+
+msgid "Mudar os endereços da rede."
+msgstr "Change the network addresses."
+
+msgid "Não foi possível entrar na rede. Confira a senha."
+msgstr "Could not join the network. Check the password."
+
+msgid "O Wi-Fi não aceitou a senha (de 8 a 63 caracteres)."
+msgstr "Wi-Fi did not accept the password (8 to 63 characters)."
+
+msgid "O Wi-Fi não aceitou o nome da rede."
+msgstr "Wi-Fi did not accept the network name."
+
+msgid "O Wi-Fi não respondeu."
+msgstr "Wi-Fi did not respond."
+
+msgid "Sem a janela de senha."
+msgstr "No password window."

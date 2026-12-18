@@ -17,6 +17,7 @@ pub mod login_wallpaper;
 pub mod rede;
 pub mod senha;
 pub mod sons;
+pub mod sys;
 
 /// Segurança (Preferências ▸ Segurança).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -2538,4 +2539,45 @@ mod appearance_effect_tests {
         assert_eq!(c.dock.minimize_effect, "genie");
         assert_eq!(super::minimize_effect_of("modern-dark"), "genie");
     }
+}
+
+/// The command that turns the computer off, restarts it or puts it to sleep (`verb`:
+/// systemctl's "poweroff", "reboot", "suspend", "hibernate"…). On Linux, systemctl
+/// (logind lets the user of the session do it); on the BSD base, shutdown and acpiconf,
+/// which the operator group may run (the accounts of Glove OS are in it).
+pub fn power_command(verb: &str) -> std::process::Command {
+    #[cfg(target_os = "freebsd")]
+    {
+        let (prog, args): (&str, &[&str]) = match verb {
+            "reboot" => ("/sbin/shutdown", &["-r", "now"]),
+            "poweroff" => ("/sbin/shutdown", &["-p", "now"]),
+            // No hibernation on the BSD base: every sleep is the ACPI one (S3).
+            _ => ("/usr/sbin/acpiconf", &["-s", "3"]),
+        };
+        let mut c = std::process::Command::new(prog);
+        c.args(args);
+        c
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let mut c = std::process::Command::new("systemctl");
+        c.arg(verb);
+        c
+    }
+}
+
+/// Whether the system can hibernate (the BSD base cannot).
+pub fn can_hibernate() -> bool {
+    !cfg!(target_os = "freebsd")
+}
+
+/// The computer's name (gethostname: /etc/hostname does not exist on every system).
+pub fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
+    if !ok {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
 }
