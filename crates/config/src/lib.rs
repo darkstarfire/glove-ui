@@ -78,6 +78,10 @@ impl Default for ClipboardPrefs {
 }
 
 /// The choices of `ClipboardPrefs::keep`, in the order the Preferences show them.
+/// FreeBSD (no AccountsService): the picture of each account for the login screen,
+/// one PNG per login, written as administrator by the Accounts pane.
+pub const FACES_DIR: &str = "/var/db/glove/faces";
+
 pub const CLIPBOARD_KEEP: [&str; 6] = ["memory", "1d", "1w", "1m", "3m", "forever"];
 
 impl ClipboardPrefs {

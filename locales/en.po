@@ -959,3 +959,9 @@ msgstr "Wi-Fi did not respond."
 
 msgid "Sem a janela de senha."
 msgstr "No password window."
+
+msgid "analógico"
+msgstr "analog"
+
+msgid "digital"
+msgstr "digital"

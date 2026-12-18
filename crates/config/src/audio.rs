@@ -301,6 +301,9 @@ fn dump_json() -> Option<Vec<Value>> {
 /// The outputs and inputs now (runs `pw-dump`: call it outside the main thread).
 /// None without PipeWire.
 pub fn snapshot() -> Option<Snapshot> {
+    #[cfg(target_os = "freebsd")]
+    return oss::snapshot();
+    #[allow(unreachable_code)]
     let dump = dump_json()?;
     Some(Snapshot { outputs: ports_of(&dump, Direction::Output), inputs: ports_of(&dump, Direction::Input) })
 }
@@ -327,6 +330,9 @@ fn best_profile(dev: &Value, port: &Port) -> Option<u32> {
 /// when needed and waits for its sink or source to appear. Blocks for up to a few
 /// seconds (call it outside the main thread). False if it did not work.
 pub fn select(port: &Port, dir: Direction) -> bool {
+    #[cfg(target_os = "freebsd")]
+    return { let _ = dir; port.node.is_some_and(oss::set_default) };
+    #[allow(unreachable_code)]
     let (Some(dev_id), Some(route)) = (port.device, port.route) else {
         return port.node.is_some_and(|n| wpctl(&["set-default", &n.to_string()]));
     };
@@ -368,6 +374,208 @@ pub fn select(port: &Port, dir: Direction) -> bool {
         std::thread::sleep(Duration::from_millis(150));
     }
     false
+}
+
+/// The volume and mute of the default output or input, as the sliders show them
+/// (0.0–1.0). Blocks for up to two seconds: call it outside the drawing thread.
+pub fn volume(dir: Direction) -> Option<(f32, bool)> {
+    if cfg!(target_os = "freebsd") {
+        let out = crate::comando::output_within(Command::new("mixer").arg("-o"), Duration::from_secs(2))?;
+        return oss::parse_level(&String::from_utf8_lossy(&out.stdout), oss::control(&String::from_utf8_lossy(&out.stdout), dir));
+    }
+    let target = match dir {
+        Direction::Output => "@DEFAULT_AUDIO_SINK@",
+        Direction::Input => "@DEFAULT_AUDIO_SOURCE@",
+    };
+    let out = crate::comando::output_within(Command::new("wpctl").args(["get-volume", target]), Duration::from_secs(2))?;
+    parse_wpctl(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `wpctl get-volume`: "Volume: 0.71 [MUTED]".
+pub fn parse_wpctl(out: &str) -> Option<(f32, bool)> {
+    let v = out.split_whitespace().nth(1)?.parse::<f32>().ok()?;
+    Some((v, out.contains("[MUTED]")))
+}
+
+/// A change of volume or mute of the default output or input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Volume(f32),
+    Mute(bool),
+}
+
+/// The command that makes `change` on the default output or input: `wpctl` with
+/// PipeWire, `mixer` (OSS) on FreeBSD. The caller runs it (and decides whether to wait).
+pub fn change_command(dir: Direction, change: Change) -> Command {
+    if cfg!(target_os = "freebsd") {
+        let mut c = Command::new("mixer");
+        c.arg(oss::change_arg(dir, change, oss::has_rec()));
+        return c;
+    }
+    let target = match dir {
+        Direction::Output => "@DEFAULT_AUDIO_SINK@",
+        Direction::Input => "@DEFAULT_AUDIO_SOURCE@",
+    };
+    let mut c = Command::new("wpctl");
+    match change {
+        Change::Volume(v) => c.args(["set-volume", "-l", "1.0", target, &format!("{:.3}", v.clamp(0.0, 1.0))]),
+        Change::Mute(m) => c.args(["set-mute", target, if m { "1" } else { "0" }]),
+    };
+    c
+}
+
+/// FreeBSD: the sound cards of the kernel (OSS), one `pcmN` per output or input;
+/// `mixer` reads and changes them and `hw.snd.default_unit` (which any user may
+/// change) says which one plays.
+pub mod oss {
+    use super::*;
+
+    /// One `pcmN:mixer:` header of `mixer -a`: unit, name, driver, play, record, default.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Card {
+        pub unit: u32,
+        pub name: String,
+        pub driver: String,
+        pub play: bool,
+        pub rec: bool,
+        pub default: bool,
+    }
+
+    /// "pcm0:mixer: <Realtek ALC892 (Analog)> on hdaa0 (play/rec) (default)".
+    pub fn parse_header(line: &str) -> Option<Card> {
+        let rest = line.strip_prefix("pcm")?;
+        let (unit, rest) = rest.split_once(":mixer:")?;
+        let unit = unit.parse().ok()?;
+        let open = rest.find('<')?;
+        let close = rest.rfind('>')?;
+        let name = rest.get(open + 1..close)?.trim().to_string();
+        let tail = &rest[close + 1..];
+        let driver = tail.split_whitespace().skip_while(|w| *w != "on").nth(1).unwrap_or("").to_string();
+        let caps = tail.split('(').nth(1).and_then(|c| c.split(')').next()).unwrap_or("");
+        Some(Card { unit, name, driver, play: caps.contains("play"), rec: caps.contains("rec"), default: tail.contains("(default)") })
+    }
+
+    pub fn kind(card: &Card) -> Kind {
+        let n = card.name.to_ascii_lowercase();
+        if n.contains("hdmi") || n.contains("/dp") || n.contains("displayport") {
+            Kind::Hdmi
+        } else if card.driver.starts_with("uaudio") || n.contains("usb") {
+            Kind::Usb
+        } else if n.contains("headphone") {
+            Kind::Headphones
+        } else if card.driver.starts_with("virtual_oss") || card.driver.is_empty() {
+            Kind::Virtual
+        } else {
+            Kind::Builtin
+        }
+    }
+
+    /// "Realtek ALC892 (Analog)" → "Realtek ALC892 (analógico)"; codec ids in the
+    /// name ("Generic (0x1af40022)") are left out.
+    pub fn label(card: &Card) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for p in card.name.split(" (") {
+            let p = p.trim_end_matches(')');
+            if p.starts_with("0x") {
+                continue;
+            }
+            parts.push(match p {
+                "Analog" => tr!("analógico").to_string(),
+                "Digital" => tr!("digital").to_string(),
+                _ => p.to_string(),
+            });
+        }
+        match parts.len() {
+            0 => format!("pcm{}", card.unit),
+            1 => parts.remove(0),
+            _ => format!("{} ({})", parts[0], parts[1..].join(", ")),
+        }
+    }
+
+    /// The control that sets the level of `dir` in `mixer -o`: "vol" (or "pcm") to
+    /// play, "rec" (or "mic") to record.
+    pub fn control(mixer_o: &str, dir: Direction) -> &'static str {
+        let has = |c: &str| mixer_o.lines().any(|l| l.starts_with(&format!("{c}.volume=")));
+        match dir {
+            Direction::Output if has("vol") || !has("pcm") => "vol",
+            Direction::Output => "pcm",
+            Direction::Input if has("rec") || !has("mic") => "rec",
+            Direction::Input => "mic",
+        }
+    }
+
+    /// Level (mean of the channels) and mute of `control` in `mixer -o`.
+    pub fn parse_level(mixer_o: &str, control: &str) -> Option<(f32, bool)> {
+        let vol = mixer_o.lines().find_map(|l| l.strip_prefix(&format!("{control}.volume=")))?;
+        let chans: Vec<f32> = vol.split(':').filter_map(|v| v.trim().parse().ok()).collect();
+        if chans.is_empty() {
+            return None;
+        }
+        let level = chans.iter().sum::<f32>() / chans.len() as f32;
+        let muted = mixer_o.lines().find_map(|l| l.strip_prefix(&format!("{control}.mute="))).is_some_and(|m| m.trim() == "on" || m.trim() == "1");
+        Some((level, muted))
+    }
+
+    /// Whether the default card has a "rec" control (else the input level is "mic").
+    pub fn has_rec() -> bool {
+        crate::comando::output_within(Command::new("mixer").arg("-o"), Duration::from_secs(2))
+            .map_or(true, |o| control(&String::from_utf8_lossy(&o.stdout), Direction::Input) == "rec")
+    }
+
+    pub fn change_arg(dir: Direction, change: Change, has_rec: bool) -> String {
+        let c = match dir {
+            Direction::Output => "vol",
+            Direction::Input if has_rec => "rec",
+            Direction::Input => "mic",
+        };
+        match change {
+            Change::Volume(v) => format!("{c}.volume={:.2}", v.clamp(0.0, 1.0)),
+            Change::Mute(m) => format!("{c}.mute={}", if m { "on" } else { "off" }),
+        }
+    }
+
+    fn mixer_out(args: &[&str]) -> Option<String> {
+        let out = crate::comando::output_within(Command::new("mixer").args(args), Duration::from_secs(2))?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The cards from `mixer -a` and the levels of each from `mixer -f /dev/mixerN -o`.
+    pub fn snapshot() -> Option<Snapshot> {
+        let all = mixer_out(&["-a"])?;
+        let cards: Vec<Card> = all.lines().filter_map(parse_header).collect();
+        let mut snap = Snapshot::default();
+        for card in cards {
+            let levels = mixer_out(&["-f", &format!("/dev/mixer{}", card.unit), "-o"]).unwrap_or_default();
+            for (dir, ok) in [(Direction::Output, card.play), (Direction::Input, card.rec)] {
+                if !ok {
+                    continue;
+                }
+                let (volume, muted) = parse_level(&levels, control(&levels, dir)).unwrap_or((1.0, false));
+                let port = Port {
+                    name: label(&card),
+                    kind: kind(&card),
+                    device: None,
+                    route: None,
+                    route_device: None,
+                    profiles: Vec::new(),
+                    node: Some(card.unit),
+                    default: card.default,
+                    volume,
+                    muted,
+                };
+                match dir {
+                    Direction::Output => snap.outputs.push(port),
+                    Direction::Input => snap.inputs.push(port),
+                }
+            }
+        }
+        Some(snap)
+    }
+
+    /// Makes card `unit` the one that plays and records (`mixer -d`).
+    pub fn set_default(unit: u32) -> bool {
+        mixer_out(&["-d", &unit.to_string()]).is_some()
+    }
 }
 
 #[cfg(test)]
@@ -491,5 +699,51 @@ mod tests {
     fn bad_json_is_none() {
         assert!(parse_dump("not json").is_none());
         assert_eq!(parse_dump("[]").unwrap(), Snapshot::default());
+    }
+
+    #[test]
+    fn oss_cards_and_levels() {
+        let c = oss::parse_header("pcm0:mixer: <Realtek ALC892 (Analog)> on hdaa0 (play/rec) (default)").unwrap();
+        assert_eq!((c.unit, c.driver.as_str(), c.play, c.rec, c.default), (0, "hdaa0", true, true, true));
+        assert_eq!(oss::kind(&c), Kind::Builtin);
+        let h = oss::parse_header("pcm1:mixer: <NVIDIA (0x0083) (HDMI/DP 8ch)> on hdaa1 (play)").unwrap();
+        assert_eq!((h.unit, h.play, h.rec, h.default), (1, true, false, false));
+        assert_eq!(oss::kind(&h), Kind::Hdmi);
+        assert_eq!(oss::label(&h), "NVIDIA (HDMI/DP 8ch)");
+        let u = oss::parse_header("pcm2:mixer: <Logitech USB Headset> on uaudio0 (play/rec)").unwrap();
+        assert_eq!(oss::kind(&u), Kind::Usb);
+        let g = oss::parse_header("pcm0:mixer: <Generic (0x1af40022) (Analog)> on hdaa0 (play/rec) (default)").unwrap();
+        assert_eq!(oss::label(&g), format!("Generic ({})", tr!("analógico")));
+        let o = "vol.volume=0.86:0.80\nvol.mute=on\npcm.volume=1.00:1.00\nrec.volume=0.50:0.50\nrec.mute=off\n";
+        assert_eq!(oss::control(o, Direction::Output), "vol");
+        assert_eq!(oss::control(o, Direction::Input), "rec");
+        let (v, m) = oss::parse_level(o, "vol").unwrap();
+        assert!((v - 0.83).abs() < 0.001 && m);
+        assert_eq!(oss::parse_level(o, "rec"), Some((0.5, false)));
+        assert_eq!(oss::control("mic.volume=0.4:0.4\n", Direction::Input), "mic");
+        assert_eq!(oss::change_arg(Direction::Output, Change::Volume(0.5), true), "vol.volume=0.50");
+        assert_eq!(oss::change_arg(Direction::Input, Change::Mute(true), false), "mic.mute=on");
+        assert_eq!(parse_wpctl("Volume: 0.71 [MUTED]\n"), Some((0.71, true)));
+    }
+
+    /// On a FreeBSD machine with a sound card: `cargo test -p glove-config oss_live -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "freebsd")]
+    fn oss_live() {
+        let s = snapshot().expect("mixer");
+        println!("{s:#?}");
+        assert!(!s.outputs.is_empty());
+        let (v0, _) = volume(Direction::Output).unwrap();
+        assert!(change_command(Direction::Output, Change::Volume(0.25)).status().unwrap().success());
+        let (v, _) = volume(Direction::Output).unwrap();
+        assert!((v - 0.25).abs() < 0.02, "{v}");
+        assert!(change_command(Direction::Output, Change::Mute(true)).status().unwrap().success());
+        assert!(volume(Direction::Output).unwrap().1);
+        assert!(change_command(Direction::Output, Change::Mute(false)).status().unwrap().success());
+        assert!(change_command(Direction::Input, Change::Volume(0.5)).status().unwrap().success());
+        assert!((volume(Direction::Input).unwrap().0 - 0.5).abs() < 0.02);
+        let _ = change_command(Direction::Output, Change::Volume(v0)).status();
+        assert!(select(&s.outputs[0], Direction::Output));
     }
 }
