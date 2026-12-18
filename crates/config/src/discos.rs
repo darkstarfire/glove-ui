@@ -1,7 +1,8 @@
 //! Pendrives e discos externos: quais estão montados, Ejetar (desmonta as
 //! partições e desliga o aparelho pelo udisksctl, sem root) e o registro dos
 //! ejetados pelo Glove, para o aviso de "disco removido sem ejetar" só aparecer
-//! quando o aparelho some sem ter sido ejetado.
+//! quando o aparelho some sem ter sido ejetado. No FreeBSD, o `glove-media` (do pacote
+//! glove) monta em /media/<usuário> e ejeta, pelo sudo sem senha.
 
 use crate::tr;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,45 @@ pub struct Mount {
 pub fn removable_mounts() -> Vec<Mount> {
     let user = std::env::var("USER").unwrap_or_default();
     // Testes: GLOVE_MOUNTS_FILE aponta para uma lista no formato do /proc/mounts.
-    let file = std::env::var_os("GLOVE_MOUNTS_FILE").map(PathBuf::from).unwrap_or_else(|| "/proc/mounts".into());
-    parse_mounts(&std::fs::read_to_string(file).unwrap_or_default(), &user)
+    if let Some(file) = std::env::var_os("GLOVE_MOUNTS_FILE") {
+        return parse_mounts(&std::fs::read_to_string(file).unwrap_or_default(), &user);
+    }
+    #[cfg(target_os = "freebsd")]
+    return parse_mounts(&bsd_mounts(), &user);
+    #[allow(unreachable_code)]
+    parse_mounts(&std::fs::read_to_string("/proc/mounts").unwrap_or_default(), &user)
+}
+
+/// FreeBSD: the mounts of the system (getmntinfo, without a process) in the format of
+/// /proc/mounts (spaces as \040).
+#[cfg(target_os = "freebsd")]
+pub fn bsd_mounts() -> String {
+    let mut list: *mut libc::statfs = std::ptr::null_mut();
+    let n = unsafe { libc::getmntinfo(&mut list, libc::MNT_NOWAIT) };
+    let mut out = String::new();
+    for i in 0..n.max(0) as usize {
+        let f = unsafe { &*list.add(i) };
+        let s = |a: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(a.as_ptr()) }.to_string_lossy().replace(' ', "\\040");
+        out.push_str(&format!("{} {} {} rw 0 0\n", s(&f.f_mntfromname), s(&f.f_mntonname), s(&f.f_fstypename)));
+    }
+    out
+}
+
+/// FreeBSD: the helper of removable media, as root through `sudo -n`.
+pub const BSD_MEDIA: &str = "/usr/local/libexec/glove-media";
+
+/// FreeBSD: runs `glove-media ARGS`; Ok(stdout) or the reason.
+pub fn bsd_media(args: &[&str]) -> Result<String, String> {
+    let o = std::process::Command::new("sudo").arg("-n").arg(BSD_MEDIA).args(args).output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
+    }
+    let e = String::from_utf8_lossy(&o.stderr).into_owned();
+    Err(if e.contains("password is required") || e.contains("not allowed") {
+        tr!("Esta conta não pode montar discos (falta o grupo operator).").into()
+    } else {
+        e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
+    })
 }
 
 pub fn parse_mounts(text: &str, user: &str) -> Vec<Mount> {
@@ -96,6 +134,9 @@ pub fn disconnect(path: &Path) -> Result<(), String> {
 /// Disco inteiro de uma partição ("/dev/sdb1" → "sdb"; "/dev/mmcblk0p1" → "mmcblk0").
 fn parent_disk(dev: &str) -> String {
     let name = dev.trim_start_matches("/dev/");
+    if cfg!(target_os = "freebsd") {
+        return bsd_disk(name);
+    }
     let sys = Path::new("/sys/class/block").join(name);
     if sys.join("partition").exists() {
         if let Ok(real) = std::fs::canonicalize(&sys) {
@@ -160,10 +201,19 @@ pub fn take_ejected(dev: &str) -> bool {
     found
 }
 
+/// FreeBSD: "da0p1", "da0s1a", "mmcsd0s1" → "da0", "mmcsd0".
+pub fn bsd_disk(name: &str) -> String {
+    let digits_end = |s: &str, from: usize| s[from..].find(|c: char| !c.is_ascii_digit()).map_or(s.len(), |k| from + k);
+    let start = name.find(|c: char| c.is_ascii_digit()).unwrap_or(name.len());
+    name[..digits_end(name, start)].to_string()
+}
+
 /// "/dev/sdb1" → "/dev/sdb" pelo nome (o aparelho já pode ter sumido do /sys).
 fn parent_disk_name_only(dev: &str) -> String {
     let name = dev.trim_start_matches("/dev/");
-    let base = if name.starts_with("mmcblk") || name.starts_with("nvme") {
+    let base = if cfg!(target_os = "freebsd") {
+        return format!("/dev/{}", bsd_disk(name));
+    } else if name.starts_with("mmcblk") || name.starts_with("nvme") {
         name.rsplit_once('p').map(|(a, b)| if b.chars().all(|c| c.is_ascii_digit()) && !b.is_empty() { a } else { name }).unwrap_or(name)
     } else {
         name.trim_end_matches(|c: char| c.is_ascii_digit())
@@ -184,6 +234,18 @@ pub fn eject(mount: &Path) -> Result<String, String> {
     let disk = parent_disk(&m.dev);
     let parts: Vec<&Mount> = all.iter().filter(|x| parent_disk(&x.dev) == disk).collect();
     mark_ejected(&format!("/dev/{disk}"));
+    if cfg!(target_os = "freebsd") {
+        for p in &parts {
+            mark_ejected(&p.dev);
+        }
+        return bsd_media(&["eject", &disk]).map(|_| m.name.clone()).map_err(|e| {
+            if e.contains("busy") {
+                tr!("O disco “{}” está em uso. Feche os arquivos e os apps que usam o disco e tente de novo.", m.name)
+            } else {
+                tr!("Não foi possível ejetar “{}”: {}", m.name, e)
+            }
+        });
+    }
     for p in &parts {
         mark_ejected(&p.dev);
         let o = std::process::Command::new("udisksctl").args(["unmount", "-b", &p.dev]).output().map_err(|e| format!("Não foi possível usar o udisksctl: {e}"))?;
@@ -206,6 +268,14 @@ pub fn eject(mount: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discos_do_freebsd() {
+        assert_eq!(bsd_disk("da0p1"), "da0");
+        assert_eq!(bsd_disk("da12s1a"), "da12");
+        assert_eq!(bsd_disk("mmcsd0s1"), "mmcsd0");
+        assert_eq!(bsd_disk("cd0"), "cd0");
+    }
 
     #[test]
     fn pendrives() {

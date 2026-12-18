@@ -965,3 +965,6 @@ msgstr "analog"
 
 msgid "digital"
 msgstr "digital"
+
+msgid "Esta conta não pode montar discos (falta o grupo operator)."
+msgstr "This account cannot mount disks (it is not in the operator group)."
