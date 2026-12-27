@@ -1052,11 +1052,31 @@ fn cpu_audit<A: App>(opts: &WindowOptions, mut app: A, out: std::path::PathBuf) 
     Ok(())
 }
 
+/// Os apps do kit usam a sincronia implícita no driver da NVIDIA (o `wl_buffer.release`).
+///
+/// Com a explícita (`wp_linux_drm_syncobj`), o eglSwapBuffers do libnvidia-egl-wayland espera o
+/// ponto de liberação de um buffer antigo. As faixas das listas que rolam são subsuperfícies
+/// sincronizadas, que entram, saem e são reaproveitadas, e numa delas esse ponto não chegava
+/// nunca: o app congelava parado nessa espera (o Arquivos, ao abrir pastas na lista).
+/// Com a implícita, o driver espera o `wl_buffer.release`, que o compositor manda ao deixar
+/// de usar o buffer, e a espera sempre termina.
+///
+/// Só vale para os apps do glove-ui: jogos e outros programas seguem com a explícita. Quem
+/// quiser a explícita mesmo assim põe `__NV_DISABLE_EXPLICIT_SYNC=0` no ambiente.
+fn no_nvidia_explicit_sync() {
+    if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
+        // SAFETY: no começo do `run`, antes do EGL e das linhas de execução do kit; o app
+        // não lê o ambiente ao mesmo tempo.
+        unsafe { std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1") };
+    }
+}
+
 pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(out) = std::env::var_os("GLOVE_CPU_AUDIT") {
         return cpu_audit(&opts, app, std::path::PathBuf::from(out));
     }
     glove_config::tune_memory();
+    no_nvidia_explicit_sync();
     let conn = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
