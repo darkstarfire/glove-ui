@@ -9,6 +9,8 @@ pub enum Icon {
     Terminal,
     /// The Glove Code (the code editor and IDE).
     Code,
+    /// Glove Forms (the designer of the screens of Glove apps).
+    Forms,
     Folder,
     /// O app Arquivos: pasta de gel azul com um rosto sorrindo.
     Files,
@@ -189,6 +191,7 @@ impl Icon {
         match s {
             "terminal" => Icon::Terminal,
             "code" | "gcode" => Icon::Code,
+            "forms" | "gforms" => Icon::Forms,
             "folder" => Icon::Folder,
             "files" => Icon::Files,
             "globe" | "browser" => Icon::Globe,
@@ -741,6 +744,7 @@ fn draw_raw(pm: &mut Canvas, fonts: &Fonts, icon: Icon, x: f32, y: f32, s: f32, 
     match icon {
         Icon::Terminal => crate::tiger_real::terminal(pm, x, y, s),
         Icon::Code => crate::tiger_real::code_app(pm, x, y, s),
+        Icon::Forms => crate::tiger_real::forms_app(pm, x, y, s),
         Icon::Folder => folder(pm, x, y, s),
         Icon::Files => crate::tiger_real::files_app(pm, x, y, s),
         Icon::Globe => crate::tiger_real::compass(pm, fonts, x, y, s),
@@ -1503,6 +1507,7 @@ pub fn theme_entries() -> Vec<(Icon, &'static str, &'static [&'static str])> {
         // Apps
         (Icon::Files, "apps", &["system-file-manager", "org.gnome.Nautilus", "nautilus", "glove-files"]),
         (Icon::Code, "apps", &["glove-code", "gcode"]),
+        (Icon::Forms, "apps", &["glove-forms", "gforms"]),
         (Icon::Terminal, "apps", &["utilities-terminal", "org.gnome.Terminal", "org.gnome.Ptyxis", "org.gnome.Console", "glove-term"]),
         // The Browser (the Firefox, by the glove-browser) is the compass; the Jangada, being
         // developed apart, has only its own name.

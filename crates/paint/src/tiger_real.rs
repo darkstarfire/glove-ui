@@ -1456,3 +1456,44 @@ pub(crate) fn code_app(pm: &mut Canvas, x: f32, y: f32, s: f32) {
     glyph(pm, 0.0, 0.012, &solid(rgba(10, 26, 80, 150)), u.lw(0.07));
     glyph(pm, 0.0, 0.0, &solid(rgba(255, 255, 255, 255)), u.lw(0.06));
 }
+
+/// Glove Forms: the gel tile of Glove Code, in violet, with a screen being designed in it: a
+/// small window with fields and a button, the button selected with the handles of the designer.
+pub(crate) fn forms_app(pm: &mut Canvas, x: f32, y: f32, s: f32) {
+    let u = U { x, y, s };
+    let body = u.rr(0.1, 0.1, 0.8, 0.8, 0.19);
+    soft_shadow(pm, body.clone(), s, 1.0);
+    pm.fill(body.clone(), &linear(0.0, u.py(0.1), 0.0, u.py(0.9), &[(0.0, rgba(168, 118, 240, 255)), (0.55, rgba(112, 62, 206, 255)), (1.0, rgba(70, 34, 150, 255))]));
+    pm.stroke(body, &solid(rgba(44, 18, 100, 200)), u.lw(0.012));
+    // The window being designed: white, with its title strip and the three lights.
+    let win = u.rr(0.22, 0.25, 0.56, 0.5, 0.05);
+    pm.fill(u.rr(0.22, 0.262, 0.56, 0.5, 0.05), &solid(rgba(30, 10, 80, 90)));
+    pm.fill(win.clone(), &linear(0.0, u.py(0.25), 0.0, u.py(0.75), &[(0.0, rgba(255, 255, 255, 255)), (1.0, rgba(232, 234, 242, 255))]));
+    pm.fill(u.rr(0.22, 0.25, 0.56, 0.085, 0.05), &solid(rgba(214, 216, 228, 255)));
+    pm.fill(u.rr(0.22, 0.31, 0.56, 0.025, 0.0), &solid(rgba(214, 216, 228, 255)));
+    if s >= 24.0 {
+        for (i, c) in [rgba(236, 92, 84, 255), rgba(242, 184, 50, 255), rgba(80, 196, 84, 255)].iter().enumerate() {
+            pm.fill(u.ov(0.255 + i as f32 * 0.05, 0.275, 0.032, 0.032), &solid(*c));
+        }
+    }
+    // Two fields (a label and its box).
+    for yy in [0.39f32, 0.48] {
+        if s >= 32.0 {
+            pm.fill(u.rr(0.27, yy + 0.012, 0.1, 0.028, 0.012), &solid(rgba(150, 156, 176, 255)));
+        }
+        pm.fill(u.rr(0.4, yy, 0.33, 0.055, 0.015), &solid(rgba(255, 255, 255, 255)));
+        pm.stroke(u.rr(0.4, yy, 0.33, 0.055, 0.015), &solid(rgba(150, 156, 176, 255)), u.lw(0.008));
+    }
+    // The button, anchored at the bottom right, selected: the outline and the handles.
+    let (bx, by, bw, bh) = (0.53f32, 0.6f32, 0.2f32, 0.075f32);
+    pm.fill(u.rr(bx, by, bw, bh, 0.025), &linear(0.0, u.py(by), 0.0, u.py(by + bh), &[(0.0, rgba(90, 170, 255, 255)), (1.0, rgba(20, 110, 230, 255))]));
+    let sel = rgba(255, 190, 40, 255);
+    pm.stroke(u.rr(bx - 0.02, by - 0.02, bw + 0.04, bh + 0.04, 0.02), &solid(sel), u.lw(0.012));
+    let h = 0.042;
+    for (hx, hy) in [(bx - 0.02, by - 0.02), (bx + bw + 0.02, by - 0.02), (bx - 0.02, by + bh + 0.02), (bx + bw + 0.02, by + bh + 0.02)] {
+        pm.fill(u.rr(hx - h / 2.0, hy - h / 2.0, h, h, 0.008), &solid(rgba(255, 255, 255, 255)));
+        pm.stroke(u.rr(hx - h / 2.0, hy - h / 2.0, h, h, 0.008), &solid(sel), u.lw(0.009));
+    }
+    // Gloss on the upper half, over everything, as the gel of Glove Code.
+    pm.fill(u.rr(0.14, 0.125, 0.72, 0.34, 0.15), &linear(0.0, u.py(0.125), 0.0, u.py(0.465), &[(0.0, rgba(255, 255, 255, 110)), (1.0, rgba(255, 255, 255, 6))]));
+}
