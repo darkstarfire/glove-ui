@@ -47,7 +47,7 @@ impl std::error::Error for FormError {}
 
 /// As tags que a tela conhece e os atributos próprios de cada uma (os comuns valem para
 /// todas: `id`, `visivel`, `ativo`, `dica`, `largura`, `altura`).
-const TAGS: &[(&str, &[&str])] = &[
+pub const TAGS: &[(&str, &[&str])] = &[
     ("tela", &["titulo", "margem", "espaco"]),
     ("coluna", &["espaco"]),
     ("linha", &["espaco"]),
@@ -75,9 +75,9 @@ const TAGS: &[(&str, &[&str])] = &[
     ("espaco", &["tamanho"]),
 ];
 
-const COMMON: &[&str] = &["id", "visivel", "ativo", "dica", "largura", "altura"];
+pub const COMMON: &[&str] = &["id", "visivel", "ativo", "dica", "largura", "altura"];
 
-const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", "rolagem", "abas", "aba"];
+pub const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", "rolagem", "abas", "aba"];
 
 /// Um nó da tela: a tag, os atributos (na ordem do arquivo) e os filhos.
 #[derive(Clone, Debug)]
@@ -89,6 +89,24 @@ pub struct Node {
     pub line: u32,
     pub col: u32,
     pub start: usize,
+    /// O byte logo depois do fim do nó (o `/>` ou o `</tag>`): o nó inteiro é `start..end`.
+    pub end: usize,
+    /// Onde está, no texto, o valor de cada atributo (sem as aspas), na ordem de `attrs`.
+    pub values: Vec<std::ops::Range<usize>>,
+    /// Onde um atributo novo entra na tag de abertura (antes do `>` ou do `/>`).
+    pub attr_at: usize,
+    /// Onde um filho novo entra no fim de um contêiner (antes do `</tag>`); sem filhos e
+    /// fechado com `/>`, o próprio `/>` (o desenhador o troca por `>…</tag>`).
+    pub inner_end: usize,
+    /// O contêiner do nó (a tela não tem).
+    pub parent: Option<usize>,
+}
+
+impl Node {
+    /// O valor de um atributo.
+    pub fn attr(&self, k: &str) -> Option<&str> {
+        self.get(k)
+    }
 }
 
 impl Node {
@@ -134,6 +152,9 @@ pub struct Form {
     sizes: HashMap<usize, (f32, f32)>,
     scroll: HashMap<usize, f32>,
     events: Vec<(usize, EventKind)>,
+    /// O modo do desenhador: guarda a área de cada nó desenhado no quadro (`rects`).
+    design: bool,
+    rects: Vec<(usize, Rect)>,
 }
 
 impl Form {
@@ -143,13 +164,13 @@ impl Form {
             let p = e.pos();
             FormError { line: p.row, col: p.col, msg: e.to_string() }
         })?;
-        let mut form = Form { nodes: Vec::new(), ids: HashMap::new(), state: HashMap::new(), sizes: HashMap::new(), scroll: HashMap::new(), events: Vec::new() };
+        let mut form = Form { nodes: Vec::new(), ids: HashMap::new(), state: HashMap::new(), sizes: HashMap::new(), scroll: HashMap::new(), events: Vec::new(), design: false, rects: Vec::new() };
         let root = doc.root_element();
         if root.tag_name().name() != "tela" {
             let p = doc.text_pos_at(root.range().start);
             return Err(FormError { line: p.row, col: p.col, msg: format!("a raiz é <tela>, não <{}>", root.tag_name().name()) });
         }
-        form.read(&doc, root)?;
+        form.read(&doc, root, None, src)?;
         Ok(form)
     }
 
@@ -159,7 +180,7 @@ impl Form {
         Form::parse(&src)
     }
 
-    fn read(&mut self, doc: &roxmltree::Document, n: roxmltree::Node) -> Result<usize, FormError> {
+    fn read(&mut self, doc: &roxmltree::Document, n: roxmltree::Node, parent: Option<usize>, src: &str) -> Result<usize, FormError> {
         let tag = n.tag_name().name().to_string();
         let start = n.range().start;
         let p = doc.text_pos_at(start);
@@ -168,15 +189,26 @@ impl Form {
             return Err(err(format!("tag desconhecida: <{tag}>")));
         };
         let mut attrs = Vec::new();
+        let mut values = Vec::new();
+        // O fim da tag de abertura: depois do último atributo (ou do nome), o `>`.
+        let mut after = start + 1 + tag.len();
         for a in n.attributes() {
             let k = a.name();
             if !COMMON.contains(&k) && !own.contains(&k) {
                 return Err(err(format!("<{tag}> não tem o atributo \"{k}\"")));
             }
             attrs.push((k.to_string(), a.value().to_string()));
+            values.push(a.range_value());
+            after = a.range().end;
         }
+        let end = n.range().end;
+        let gt = src[after..end].find('>').map_or(end, |k| after + k);
+        let self_closing = gt > 0 && src.as_bytes()[gt - 1] == b'/';
+        let attr_at = if self_closing { gt - 1 } else { gt };
+        let attr_at = src[..attr_at].trim_end().len();
+        let inner_end = if self_closing { attr_at } else { src[..end].rfind("</").unwrap_or(end) };
         let idx = self.nodes.len();
-        self.nodes.push(Node { tag: tag.clone(), attrs, children: Vec::new(), line: p.row, col: p.col, start });
+        self.nodes.push(Node { tag: tag.clone(), attrs, children: Vec::new(), line: p.row, col: p.col, start, end, values, attr_at, inner_end, parent });
         if let Some(id) = self.nodes[idx].get("id").map(str::to_string) {
             if self.ids.insert(id.clone(), idx).is_some() {
                 return Err(err(format!("o id \"{id}\" aparece duas vezes")));
@@ -193,7 +225,7 @@ impl Form {
                     let q = doc.text_pos_at(c.range().start);
                     return Err(FormError { line: q.row, col: q.col, msg: "dentro de <abas> só vai <aba>".into() });
                 }
-                kids.push(self.read(doc, c)?);
+                kids.push(self.read(doc, c, Some(idx), src)?);
             } else if c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty()) {
                 return Err(err(format!("texto solto dentro de <{tag}>: use o atributo texto")));
             }
@@ -314,8 +346,20 @@ impl Form {
 
     /// Desenha a tela no lugar do layout em que o `ui` está. Os eventos do quadro anterior
     /// são esquecidos.
+    /// Liga o modo do desenhador: cada quadro guarda a área de cada nó desenhado.
+    pub fn set_design(&mut self, on: bool) {
+        self.design = on;
+    }
+
+    /// No modo do desenhador, a área de cada nó desenhado no último quadro (índice em `nodes`),
+    /// dos de fora para os de dentro. A tela (índice 0) vem primeiro.
+    pub fn rects(&self) -> &[(usize, Rect)] {
+        &self.rects
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         self.events.clear();
+        self.rects.clear();
         if self.nodes.is_empty() {
             return;
         }
@@ -332,6 +376,9 @@ impl Form {
                 self.draw(ui, c);
             }
         });
+        if self.design {
+            self.rects.insert(0, (0, Rect::new(x, y, w, h + 2.0 * pad)));
+        }
         let _ = ui.alloc(w, h + 2.0 * pad);
         // Houve um evento: o app quase sempre muda a tela em resposta (depois do `show`),
         // e isso aparece já no próximo passe, sem esperar outro movimento do mouse.
@@ -359,7 +406,16 @@ impl Form {
         }
         let tip = n.get("dica").map(str::to_string);
         let before = ui.cursor();
+        let slot = self.rects.len();
+        if self.design {
+            ui.begin_bounds();
+        }
         let event = self.draw_inner(ui, i);
+        if self.design {
+            // A área no lugar do nó, antes das dos filhos (que entraram durante o desenho).
+            let r = ui.end_bounds().unwrap_or(Rect::new(before.0, before.1, 0.0, 0.0));
+            self.rects.insert(slot, (i, r));
+        }
         if let Some(k) = event {
             self.events.push((i, k));
         }
@@ -377,6 +433,16 @@ impl Form {
     fn children(&mut self, ui: &mut Ui, i: usize) {
         if let Some(s) = self.nodes[i].num("espaco") {
             ui.spacing(s);
+        }
+        // No desenhador, um contêiner vazio ocupa um lugar à vista, para receber componentes.
+        if self.design && self.nodes[i].children.is_empty() {
+            let r = ui.alloc(140.0, 30.0);
+            let c = ui.theme.text_dim;
+            ui.c.stroke(glove_paint::draw::rrect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 4.0), &glove_paint::draw::solid(c), 1.0);
+            let t = format!("<{}> vazio", self.nodes[i].tag);
+            let tw = ui.fonts.measure(&t, 11.0, false);
+            ui.fonts.draw(ui.c, &t, r.x + (r.w - tw) / 2.0, r.y + 19.0, 11.0, false, c);
+            return;
         }
         for c in self.nodes[i].children.clone() {
             self.draw(ui, c);
@@ -611,6 +677,26 @@ mod tests {
         let salvar = f.node("salvar").unwrap();
         assert_eq!((salvar.line, salvar.col), (8, 10));
         assert_eq!(&CADASTRO[salvar.start..salvar.start + 6], "<botao");
+    }
+
+    #[test]
+    fn sabe_onde_cada_parte_esta_no_texto() {
+        // O desenhador edita o texto nesses lugares, sem reescrever o arquivo.
+        let src = "<tela titulo=\"T\">\n  <linha>\n    <botao id=\"ok\" texto=\"OK\"/>\n  </linha>\n  <separador />\n</tela>\n";
+        let f = Form::parse(src).unwrap();
+        let ok = f.node("ok").unwrap();
+        assert_eq!(&src[ok.start..ok.end], "<botao id=\"ok\" texto=\"OK\"/>");
+        assert_eq!(&src[ok.values[1].clone()], "OK");
+        assert_eq!(&src[ok.attr_at..ok.attr_at + 2], "/>");
+        let linha = &f.nodes()[ok.parent.unwrap()];
+        assert_eq!(linha.tag, "linha");
+        assert_eq!(&src[linha.inner_end..linha.inner_end + 8], "</linha>");
+        let sep = &f.nodes()[2 + 1];
+        assert_eq!(sep.tag, "separador");
+        assert_eq!(&src[sep.attr_at..sep.end], " />");
+        let tela = &f.nodes()[0];
+        assert_eq!(&src[tela.attr_at..tela.attr_at + 1], ">");
+        assert_eq!(&src[tela.inner_end..tela.end], "</tela>");
     }
 
     #[test]

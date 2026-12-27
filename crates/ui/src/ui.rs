@@ -885,6 +885,8 @@ pub struct Ui<'a> {
     /// The scrolling of this frame was taken (Ctrl with the wheel zooms): nothing scrolls.
     scroll_taken: bool,
     ptr_used: std::cell::Cell<bool>,
+    /// As medições abertas por `begin_bounds`: a área de tudo o que foi alocado desde então.
+    bounds: Vec<Option<Rect>>,
 }
 
 const TEXT: f32 = 13.0;
@@ -950,7 +952,7 @@ impl<'a> Ui<'a> {
         mem.file_want = None;
         mem.layer_out.clear();
         mem.mouse_cursor = Cursor::Arrow;
-        let mut ui = Self { c, theme, fonts, doc_fonts, resizable, input, mem, stack: Vec::new(), seed: 0, counter: 0, captured, disabled: false, sheet_blocked: false, clip_blocked: false, text_dropped: false, reserved: false, dimmed: false, redraw: false, close: false, hover_log: Default::default(), scroll_taken: false, ptr_used: Default::default() };
+        let mut ui = Self { c, theme, fonts, doc_fonts, resizable, input, mem, stack: Vec::new(), seed: 0, counter: 0, captured, disabled: false, sheet_blocked: false, clip_blocked: false, text_dropped: false, reserved: false, dimmed: false, redraw: false, close: false, hover_log: Default::default(), scroll_taken: false, ptr_used: Default::default(), bounds: Vec::new() };
         ui.stack.push(Layout { horizontal: false, x0: 0.0, y0: 0.0, cx: 0.0, cy: 0.0, width: w, used_w: 0.0, used_h: 0.0, spacing: 8.0 });
         let _ = h;
         ui
@@ -996,9 +998,32 @@ impl<'a> Ui<'a> {
     }
 
     /// Reserva um espaço e devolve onde desenhar.
+    /// Começa a medir a área do que for alocado a partir daqui (aninhável): o desenhador do
+    /// Glove Forms sabe assim onde cada componente da tela ficou.
+    pub fn begin_bounds(&mut self) {
+        self.bounds.push(None);
+    }
+
+    /// Termina a medição aberta por último: a área de tudo o que foi alocado desde ela.
+    pub fn end_bounds(&mut self) -> Option<Rect> {
+        self.bounds.pop().flatten()
+    }
+
     pub fn alloc(&mut self, w: f32, h: f32) -> Rect {
         let l = self.top();
         let r = Rect::new(l.cx, l.cy, w, h);
+        if !self.bounds.is_empty() {
+            for b in self.bounds.iter_mut() {
+                *b = Some(match *b {
+                    Some(o) => {
+                        let (x0, y0) = (o.x.min(r.x), o.y.min(r.y));
+                        Rect::new(x0, y0, (o.x + o.w).max(r.x + r.w) - x0, (o.y + o.h).max(r.y + r.h) - y0)
+                    }
+                    None => r,
+                });
+            }
+        }
+        let l = self.top();
         if l.horizontal {
             l.cx += w + l.spacing;
             l.used_w = l.cx - l.x0 - l.spacing;
