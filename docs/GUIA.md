@@ -186,6 +186,45 @@ da própria glove-ui (Abrir, Salvar, Cancelar…) já vêm traduzidos.
 Os apps do Glove escrevem em português e trazem `en.po`; um app escrito em inglês pode trazer um
 `pt.po` do mesmo jeito.
 
+## Telas em XML (Glove Forms)
+
+Uma tela pode vir de um arquivo `.gform`, em vez de ser escrita em Rust. O código fala com ela
+pelos ids, do mesmo jeito do modo imediato:
+
+```xml
+<tela titulo="Cadastro">
+  <grade colunas="2" largura-rotulo="90">
+    <rotulo texto="Nome:"/> <campo id="nome" largura="240"/>
+    <rotulo texto="Plano:"/> <menu id="plano" itens="Grátis|Pro"/>
+  </grade>
+  <caixa id="avisos" texto="Receber avisos" marcado="sim"/>
+  <botao id="salvar" texto="Salvar" padrao="sim"/>
+</tela>
+```
+
+```rust
+let mut form = glove_ui::form::Form::load("cadastro.gform")?; // uma vez
+// a cada quadro, no `ui` do App:
+form.show(ui);
+if form.clicked("salvar") {
+    salvar(form.text("nome"), form.selected("plano"), form.checked("avisos"));
+}
+form.set("plano", "ativo", "nao");
+```
+
+- **Contêineres:** `coluna`, `linha`, `grade` (`colunas`, `largura-rotulo`), `painel` (`titulo`),
+  `rolagem` (`altura`) e `abas` com `aba` (`titulo`).
+- **Componentes:** `rotulo`, `titulo`, `pequeno`, `paragrafo`, `botao` (`padrao`), `campo`,
+  `senha`, `busca`, `texto`, `caixa` (`marcado`), `opcoes` e `menu` (`itens="a|b"`,
+  `selecionado`), `deslizante` (`min`, `max`, `valor`), `lista`, `progresso`, `separador` e
+  `espaco`.
+- **Em todos:** `id`, `visivel`, `ativo`, `dica`, `largura` (em pontos, ou `*` para preencher) e
+  `altura`.
+- **Cores:** `cor="tema.acento"` (ou `tema.texto`, `tema.texto-apagado`, `#rrggbb`). Sem estilo,
+  tudo segue o tema do usuário.
+- **Erros:** um atributo ou uma tag que não existe dá um `FormError` com a linha e a coluna.
+- **Experimentar:** `cargo run --release -p glove-ui --example gforms -- crates/ui/examples/forms/cadastro.gform`.
+
 ## Desenho próprio
 
 `ui.c` é o canvas da janela (`glove_ui::paint`): retângulos arredondados, gradientes, gel,

@@ -1,0 +1,25 @@
+<tela titulo="Cadastro" margem="20">
+  <titulo texto="Novo cliente"/>
+  <pequeno texto="Os campos com * são obrigatórios."/>
+  <espaco tamanho="6"/>
+  <grade colunas="2" largura-rotulo="90" espaco="6">
+    <rotulo texto="Nome *:"/>   <campo id="nome" largura="240"/>
+    <rotulo texto="E-mail:"/>   <campo id="email" largura="240" dica="Para os avisos"/>
+    <rotulo texto="Senha:"/>    <senha id="senha" largura="240"/>
+    <rotulo texto="Plano:"/>    <menu id="plano" itens="Grátis|Pessoal|Empresa" largura="160"/>
+    <rotulo texto="Limite:"/>   <deslizante id="limite" min="0" max="100" valor="40" largura="200"/>
+  </grade>
+  <espaco tamanho="6"/>
+  <painel titulo="Avisos">
+    <caixa id="avisos" texto="Receber avisos por e-mail" marcado="sim"/>
+    <opcoes id="frequencia" itens="Todo dia|Toda semana"/>
+  </painel>
+  <espaco tamanho="10"/>
+  <linha>
+    <rotulo id="estado" texto="" cor="tema.acento"/>
+  </linha>
+  <linha espaco="8">
+    <botao id="limpar" texto="Limpar"/>
+    <botao id="salvar" texto="Salvar" padrao="sim"/>
+  </linha>
+</tela>

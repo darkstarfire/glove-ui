@@ -185,6 +185,46 @@ Glove UI's own texts (Open, Save, Cancel…) come translated.
 Glove's apps are written in Portuguese and ship `en.po`; an app written in English can ship a
 `pt.po` the same way.
 
+## Screens in XML (Glove Forms)
+
+A screen can come from a `.gform` file instead of being written in Rust. Code talks to it by ids,
+the immediate-mode way. The tags and attributes are in Portuguese, like the rest of Glove:
+
+```xml
+<tela titulo="Sign up">
+  <grade colunas="2" largura-rotulo="90">
+    <rotulo texto="Name:"/> <campo id="nome" largura="240"/>
+    <rotulo texto="Plan:"/> <menu id="plano" itens="Free|Pro"/>
+  </grade>
+  <caixa id="avisos" texto="Get notices" marcado="sim"/>
+  <botao id="salvar" texto="Save" padrao="sim"/>
+</tela>
+```
+
+```rust
+let mut form = glove_ui::form::Form::load("signup.gform")?; // once
+// every frame, in the App's `ui`:
+form.show(ui);
+if form.clicked("salvar") {
+    save(form.text("nome"), form.selected("plano"), form.checked("avisos"));
+}
+form.set("plano", "ativo", "nao");
+```
+
+- **Containers:** `coluna` (column), `linha` (row), `grade` (grid: `colunas`, `largura-rotulo`),
+  `painel` (panel: `titulo`), `rolagem` (scroll: `altura`) and `abas` with `aba` (tabs: `titulo`).
+- **Components:** `rotulo` (label), `titulo` (heading), `pequeno` (small), `paragrafo`, `botao`
+  (button; `padrao` = default), `campo` (text field), `senha` (password), `busca` (search),
+  `texto` (text area), `caixa` (checkbox; `marcado`), `opcoes` (radio) and `menu` (popup) with
+  `itens="a|b"` and `selecionado`, `deslizante` (slider: `min`, `max`, `valor`), `lista`,
+  `progresso`, `separador` and `espaco` (space).
+- **On all:** `id`, `visivel` (visible), `ativo` (enabled), `dica` (tooltip), `largura` (width, in
+  points or `*` to fill) and `altura` (height).
+- **Colors:** `cor="tema.acento"` (or `tema.texto`, `tema.texto-apagado`, `#rrggbb`). Without
+  style, everything follows the user's theme.
+- **Errors:** an unknown tag or attribute gives a `FormError` with the line and column.
+- **Try it:** `cargo run --release -p glove-ui --example gforms -- crates/ui/examples/forms/cadastro.gform`.
+
 ## Custom drawing
 
 `ui.c` is the window canvas (`glove_ui::paint`): rounded rectangles, gradients, gel, metal,

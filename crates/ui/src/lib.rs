@@ -10,6 +10,7 @@ pub mod admin;
 pub mod code;
 pub mod clipfiles;
 pub mod filebrowser;
+pub mod form;
 pub mod image;
 pub mod links;
 pub mod menu;

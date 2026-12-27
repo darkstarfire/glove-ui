@@ -1,0 +1,660 @@
+//! Glove Forms: telas descritas em XML (`.gform`), desenhadas com os widgets do glove-ui.
+//!
+//! ```xml
+//! <tela titulo="Cadastro" margem="20">
+//!   <grade colunas="2" largura-rotulo="90">
+//!     <rotulo texto="Nome:"/>  <campo id="nome" largura="220"/>
+//!     <rotulo texto="Plano:"/> <menu id="plano" itens="Grátis|Pro"/>
+//!   </grade>
+//!   <caixa id="avisos" texto="Receber avisos" marcado="sim"/>
+//!   <linha><botao id="cancelar" texto="Cancelar"/><botao id="salvar" texto="Salvar" padrao="sim"/></linha>
+//! </tela>
+//! ```
+//!
+//! O código fala com a tela pelos ids, no modo imediato do glove-ui:
+//!
+//! ```ignore
+//! form.show(ui);
+//! if form.clicked("salvar") { salvar(form.text("nome")); }
+//! form.set("aviso", "texto", "Salvo");
+//! ```
+//!
+//! O arquivo é lido uma vez (a árvore fica guardada, com a linha e a coluna de cada tag) e,
+//! a cada quadro, `show` a percorre chamando os mesmos widgets que um app escrito à mão
+//! chamaria. Sem estilo nenhum, tudo fica com a cara do Glove e segue o tema do usuário.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::{Rect, TextBuffer, Ui};
+use glove_paint::Color;
+
+/// Um erro no `.gform`, com o lugar (linha e coluna a partir de 1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormError {
+    pub line: u32,
+    pub col: u32,
+    pub msg: String,
+}
+
+impl std::fmt::Display for FormError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}: {}", self.line, self.col, self.msg)
+    }
+}
+
+impl std::error::Error for FormError {}
+
+/// As tags que a tela conhece e os atributos próprios de cada uma (os comuns valem para
+/// todas: `id`, `visivel`, `ativo`, `dica`, `largura`, `altura`).
+const TAGS: &[(&str, &[&str])] = &[
+    ("tela", &["titulo", "margem", "espaco"]),
+    ("coluna", &["espaco"]),
+    ("linha", &["espaco"]),
+    ("grade", &["colunas", "largura-rotulo", "espaco"]),
+    ("painel", &["titulo", "margem", "espaco"]),
+    ("rolagem", &["espaco"]),
+    ("abas", &["selecionada"]),
+    ("aba", &["titulo", "espaco"]),
+    ("rotulo", &["texto", "cor", "negrito", "tamanho"]),
+    ("titulo", &["texto", "cor"]),
+    ("pequeno", &["texto", "cor"]),
+    ("paragrafo", &["texto"]),
+    ("botao", &["texto", "padrao"]),
+    ("campo", &["valor"]),
+    ("senha", &["valor"]),
+    ("busca", &["valor", "dica-vazia"]),
+    ("texto", &["valor"]),
+    ("caixa", &["texto", "marcado"]),
+    ("opcoes", &["itens", "selecionado"]),
+    ("menu", &["itens", "selecionado"]),
+    ("deslizante", &["min", "max", "valor"]),
+    ("lista", &["itens", "selecionado"]),
+    ("progresso", &["valor"]),
+    ("separador", &[]),
+    ("espaco", &["tamanho"]),
+];
+
+const COMMON: &[&str] = &["id", "visivel", "ativo", "dica", "largura", "altura"];
+
+const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", "rolagem", "abas", "aba"];
+
+/// Um nó da tela: a tag, os atributos (na ordem do arquivo) e os filhos.
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+    pub children: Vec<usize>,
+    /// Onde a tag começa no texto: linha e coluna (a partir de 1) e o byte.
+    pub line: u32,
+    pub col: u32,
+    pub start: usize,
+}
+
+impl Node {
+    fn get(&self, k: &str) -> Option<&str> {
+        self.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+    }
+    fn yes(&self, k: &str, default: bool) -> bool {
+        match self.get(k) {
+            Some(v) => matches!(v, "sim" | "true" | "1" | "yes"),
+            None => default,
+        }
+    }
+    fn num(&self, k: &str) -> Option<f32> {
+        self.get(k).and_then(|v| v.trim().parse().ok())
+    }
+}
+
+/// O estado de um componente com id (o que o usuário muda).
+#[derive(Debug)]
+enum State {
+    Text(String),
+    Buf(TextBuffer),
+    Bool(bool),
+    Num(f32),
+    Index(usize),
+    Pick(Option<usize>),
+}
+
+/// O que aconteceu num componente neste quadro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Clicked,
+    Changed,
+}
+
+/// Uma tela carregada de um `.gform`.
+pub struct Form {
+    nodes: Vec<Node>,
+    ids: HashMap<String, usize>,
+    state: HashMap<usize, State>,
+    /// O tamanho que o conteúdo de um contêiner usou no quadro anterior (o painel desenha a
+    /// moldura antes do conteúdo, e a rolagem precisa da altura dele).
+    sizes: HashMap<usize, (f32, f32)>,
+    scroll: HashMap<usize, f32>,
+    events: Vec<(usize, EventKind)>,
+}
+
+impl Form {
+    /// Lê uma tela do texto de um `.gform`.
+    pub fn parse(src: &str) -> Result<Form, FormError> {
+        let doc = roxmltree::Document::parse(src).map_err(|e| {
+            let p = e.pos();
+            FormError { line: p.row, col: p.col, msg: e.to_string() }
+        })?;
+        let mut form = Form { nodes: Vec::new(), ids: HashMap::new(), state: HashMap::new(), sizes: HashMap::new(), scroll: HashMap::new(), events: Vec::new() };
+        let root = doc.root_element();
+        if root.tag_name().name() != "tela" {
+            let p = doc.text_pos_at(root.range().start);
+            return Err(FormError { line: p.row, col: p.col, msg: format!("a raiz é <tela>, não <{}>", root.tag_name().name()) });
+        }
+        form.read(&doc, root)?;
+        Ok(form)
+    }
+
+    /// Lê uma tela de um arquivo `.gform`.
+    pub fn load(path: impl AsRef<Path>) -> Result<Form, FormError> {
+        let src = std::fs::read_to_string(path.as_ref()).map_err(|e| FormError { line: 0, col: 0, msg: format!("{}: {e}", path.as_ref().display()) })?;
+        Form::parse(&src)
+    }
+
+    fn read(&mut self, doc: &roxmltree::Document, n: roxmltree::Node) -> Result<usize, FormError> {
+        let tag = n.tag_name().name().to_string();
+        let start = n.range().start;
+        let p = doc.text_pos_at(start);
+        let err = |msg: String| FormError { line: p.row, col: p.col, msg };
+        let Some((_, own)) = TAGS.iter().find(|(t, _)| *t == tag) else {
+            return Err(err(format!("tag desconhecida: <{tag}>")));
+        };
+        let mut attrs = Vec::new();
+        for a in n.attributes() {
+            let k = a.name();
+            if !COMMON.contains(&k) && !own.contains(&k) {
+                return Err(err(format!("<{tag}> não tem o atributo \"{k}\"")));
+            }
+            attrs.push((k.to_string(), a.value().to_string()));
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(Node { tag: tag.clone(), attrs, children: Vec::new(), line: p.row, col: p.col, start });
+        if let Some(id) = self.nodes[idx].get("id").map(str::to_string) {
+            if self.ids.insert(id.clone(), idx).is_some() {
+                return Err(err(format!("o id \"{id}\" aparece duas vezes")));
+            }
+        }
+        let container = CONTAINERS.contains(&tag.as_str());
+        let mut kids = Vec::new();
+        for c in n.children() {
+            if c.is_element() {
+                if !container {
+                    return Err(err(format!("<{tag}> não leva componentes dentro")));
+                }
+                if tag == "abas" && c.tag_name().name() != "aba" {
+                    let q = doc.text_pos_at(c.range().start);
+                    return Err(FormError { line: q.row, col: q.col, msg: "dentro de <abas> só vai <aba>".into() });
+                }
+                kids.push(self.read(doc, c)?);
+            } else if c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty()) {
+                return Err(err(format!("texto solto dentro de <{tag}>: use o atributo texto")));
+            }
+        }
+        self.nodes[idx].children = kids;
+        self.init_state(idx);
+        Ok(idx)
+    }
+
+    fn init_state(&mut self, i: usize) {
+        let n = &self.nodes[i];
+        let s = match n.tag.as_str() {
+            "campo" | "senha" | "busca" => State::Text(n.get("valor").unwrap_or("").to_string()),
+            "texto" => State::Buf(TextBuffer::new(n.get("valor").unwrap_or(""))),
+            "caixa" => State::Bool(n.yes("marcado", false)),
+            "deslizante" => State::Num(n.num("valor").unwrap_or(n.num("min").unwrap_or(0.0))),
+            "opcoes" | "menu" => State::Index(n.num("selecionado").map_or(0, |v| v as usize)),
+            "abas" => State::Index(n.num("selecionada").map_or(0, |v| v as usize)),
+            "lista" => State::Pick(n.num("selecionado").map(|v| v as usize)),
+            _ => return,
+        };
+        self.state.insert(i, s);
+    }
+
+    /// O título da tela (`<tela titulo="…">`), para a janela.
+    pub fn title(&self) -> &str {
+        self.nodes.first().and_then(|n| n.get("titulo")).unwrap_or("")
+    }
+
+    /// Os nós, na ordem do arquivo (o primeiro é a `<tela>`).
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// O nó de um id.
+    pub fn node(&self, id: &str) -> Option<&Node> {
+        self.ids.get(id).map(|&i| &self.nodes[i])
+    }
+
+    // ---- A API por id -------------------------------------------------------------
+
+    /// O componente foi clicado neste quadro (um botão).
+    pub fn clicked(&self, id: &str) -> bool {
+        self.ids.get(id).is_some_and(|i| self.events.contains(&(*i, EventKind::Clicked)))
+    }
+
+    /// O valor do componente mudou neste quadro (pelo usuário).
+    pub fn changed(&self, id: &str) -> bool {
+        self.ids.get(id).is_some_and(|i| self.events.contains(&(*i, EventKind::Changed)))
+    }
+
+    /// Os eventos deste quadro: o id e o que aconteceu (para um backend).
+    pub fn events(&self) -> impl Iterator<Item = (&str, EventKind)> {
+        self.events.iter().filter_map(|(i, k)| self.nodes[*i].get("id").map(|id| (id, *k)))
+    }
+
+    /// O texto de um campo (ou de um rótulo, de um botão).
+    pub fn text(&self, id: &str) -> &str {
+        let Some(&i) = self.ids.get(id) else { return "" };
+        match self.state.get(&i) {
+            Some(State::Text(t)) => t,
+            Some(State::Buf(b)) => b.text(),
+            _ => self.nodes[i].get("texto").unwrap_or(""),
+        }
+    }
+
+    /// A caixa está marcada.
+    pub fn checked(&self, id: &str) -> bool {
+        self.ids.get(id).is_some_and(|i| matches!(self.state.get(i), Some(State::Bool(true))))
+    }
+
+    /// O valor de um deslizante.
+    pub fn value(&self, id: &str) -> f32 {
+        match self.ids.get(id).and_then(|i| self.state.get(i)) {
+            Some(State::Num(v)) => *v,
+            _ => 0.0,
+        }
+    }
+
+    /// A escolha de uma lista, de um menu, das opções ou das abas.
+    pub fn selected(&self, id: &str) -> Option<usize> {
+        match self.ids.get(id).and_then(|i| self.state.get(i)) {
+            Some(State::Index(v)) => Some(*v),
+            Some(State::Pick(v)) => *v,
+            _ => None,
+        }
+    }
+
+    /// Muda uma propriedade de um componente (`texto`, `itens`, `visivel`, `ativo`, `valor`,
+    /// `marcado`, `selecionado`…). `false`: o id não existe.
+    pub fn set(&mut self, id: &str, prop: &str, value: &str) -> bool {
+        let Some(&i) = self.ids.get(id) else { return false };
+        match (prop, self.state.get_mut(&i)) {
+            ("valor", Some(State::Text(t))) => *t = value.to_string(),
+            ("valor", Some(State::Buf(b))) => *b = TextBuffer::new(value),
+            ("valor", Some(State::Num(v))) => *v = value.trim().parse().unwrap_or(*v),
+            ("marcado", Some(State::Bool(b))) => *b = matches!(value, "sim" | "true" | "1" | "yes"),
+            ("selecionado" | "selecionada", Some(State::Index(v))) => *v = value.trim().parse().unwrap_or(*v),
+            ("selecionado", Some(State::Pick(v))) => *v = value.trim().parse().ok(),
+            _ => {
+                let n = &mut self.nodes[i];
+                match n.attrs.iter_mut().find(|(k, _)| k == prop) {
+                    Some(a) => a.1 = value.to_string(),
+                    None => n.attrs.push((prop.to_string(), value.to_string())),
+                }
+            }
+        }
+        true
+    }
+
+    /// Muda o texto de um componente (o valor de um campo; o texto de um rótulo ou botão).
+    pub fn set_text(&mut self, id: &str, text: &str) -> bool {
+        let field = self.ids.get(id).is_some_and(|i| matches!(self.state.get(i), Some(State::Text(_) | State::Buf(_))));
+        self.set(id, if field { "valor" } else { "texto" }, text)
+    }
+
+    // ---- O desenho -------------------------------------------------------------------
+
+    /// Desenha a tela no lugar do layout em que o `ui` está. Os eventos do quadro anterior
+    /// são esquecidos.
+    pub fn show(&mut self, ui: &mut Ui) {
+        self.events.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let pad = self.nodes[0].num("margem").unwrap_or(20.0);
+        let (x, y) = ui.cursor();
+        let w = ui.available_width();
+        let spacing = self.nodes[0].num("espaco");
+        let r = Rect::new(x + pad, y + pad, (w - 2.0 * pad).max(0.0), 0.0);
+        let (_, h) = ui.area_size(r, |ui| {
+            if let Some(s) = spacing {
+                ui.spacing(s);
+            }
+            for c in self.nodes[0].children.clone() {
+                self.draw(ui, c);
+            }
+        });
+        let _ = ui.alloc(w, h + 2.0 * pad);
+        // Houve um evento: o app quase sempre muda a tela em resposta (depois do `show`),
+        // e isso aparece já no próximo passe, sem esperar outro movimento do mouse.
+        if !self.events.is_empty() {
+            ui.redraw = true;
+        }
+    }
+
+    fn width(&self, ui: &Ui, n: &Node, default: f32) -> f32 {
+        match n.get("largura") {
+            Some("*") => ui.available_width(),
+            Some(v) => v.trim().parse().unwrap_or(default),
+            None => default,
+        }
+    }
+
+    fn draw(&mut self, ui: &mut Ui, i: usize) {
+        let n = &self.nodes[i];
+        if !n.yes("visivel", true) {
+            return;
+        }
+        let active = n.yes("ativo", true);
+        if !active {
+            ui.set_active(false);
+        }
+        let tip = n.get("dica").map(str::to_string);
+        let before = ui.cursor();
+        let event = self.draw_inner(ui, i);
+        if let Some(k) = event {
+            self.events.push((i, k));
+        }
+        if let Some(t) = tip {
+            let after = ui.cursor();
+            // A área do componente: do cursor de antes ao de depois (um deles avança).
+            let r = Rect::new(before.0, before.1, (after.0 - before.0).max(ui.available_width().min(200.0)), (after.1 - before.1).max(22.0));
+            ui.tooltip(r, &t);
+        }
+        if !active {
+            ui.set_active(true);
+        }
+    }
+
+    fn children(&mut self, ui: &mut Ui, i: usize) {
+        if let Some(s) = self.nodes[i].num("espaco") {
+            ui.spacing(s);
+        }
+        for c in self.nodes[i].children.clone() {
+            self.draw(ui, c);
+        }
+    }
+
+    fn draw_inner(&mut self, ui: &mut Ui, i: usize) -> Option<EventKind> {
+        let n = &self.nodes[i];
+        let text = n.get("texto").unwrap_or("").to_string();
+        match n.tag.as_str() {
+            "coluna" => {
+                let w = self.width(ui, n, ui.available_width());
+                ui.column(w, |ui| self.children(ui, i));
+            }
+            "linha" => ui.horizontal(|ui| self.children(ui, i)),
+            "grade" => {
+                let cols = n.num("colunas").map_or(2, |v| (v as usize).max(1));
+                let first = n.num("largura-rotulo");
+                let kids = n.children.clone();
+                let total = ui.available_width();
+                let gap = 8.0;
+                let rest = match first {
+                    Some(f) if cols > 1 => ((total - f - gap * (cols - 1) as f32) / (cols - 1) as f32).max(0.0),
+                    _ => ((total - gap * (cols - 1) as f32) / cols as f32).max(0.0),
+                };
+                let spacing = n.num("espaco");
+                for row in kids.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing(gap);
+                        for (k, &c) in row.iter().enumerate() {
+                            let w = if k == 0 { first.unwrap_or(rest) } else { rest };
+                            ui.column(w, |ui| {
+                                if let Some(s) = spacing {
+                                    ui.spacing(s);
+                                }
+                                // A primeira coluna com largura própria: os rótulos alinham à direita.
+                                if k == 0 && first.is_some() && self.nodes[c].tag == "rotulo" {
+                                    let t = self.nodes[c].get("texto").unwrap_or("").to_string();
+                                    ui.label_right(&t, w);
+                                } else {
+                                    self.draw(ui, c);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            "painel" => {
+                let title = n.get("titulo").map(str::to_string);
+                let pad = n.num("margem").unwrap_or(12.0);
+                if let Some(t) = &title {
+                    ui.heading(t);
+                }
+                let (x, y) = ui.cursor();
+                let w = self.width(ui, n, ui.available_width());
+                let (_, last_h) = self.sizes.get(&i).copied().unwrap_or((0.0, 0.0));
+                ui.group_box(Rect::new(x, y, w, last_h + 2.0 * pad));
+                let (cw, ch) = ui.area_size(Rect::new(x + pad, y + pad, w - 2.0 * pad, 0.0), |ui| self.children(ui, i));
+                if (ch - last_h).abs() > 0.5 {
+                    ui.redraw = true;
+                }
+                self.sizes.insert(i, (cw, ch));
+                ui.alloc(w, ch + 2.0 * pad);
+            }
+            "rolagem" => {
+                let (x, y) = ui.cursor();
+                let w = self.width(ui, n, ui.available_width());
+                let h = n.num("altura").unwrap_or(200.0);
+                let area = Rect::new(x, y, w, h);
+                let content = self.sizes.get(&i).map_or(h, |s| s.1);
+                let mut off = self.scroll.get(&i).copied().unwrap_or(0.0);
+                let mut used = 0.0;
+                ui.scroll_view(area, &mut off, content, |ui| {
+                    let (x0, y0) = ui.cursor();
+                    let (_, ch) = ui.area_size(Rect::new(x0, y0, w - crate::SCROLLBAR_W, 0.0), |ui| self.children(ui, i));
+                    used = ch;
+                });
+                if (used - content).abs() > 0.5 {
+                    ui.redraw = true;
+                }
+                self.sizes.insert(i, (w, used));
+                self.scroll.insert(i, off);
+                ui.alloc(w, h);
+            }
+            "abas" => {
+                let labels: Vec<String> = n.children.iter().map(|&c| self.nodes[c].get("titulo").unwrap_or("").to_string()).collect();
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let mut sel = match self.state.get(&i) {
+                    Some(State::Index(v)) => *v,
+                    _ => 0,
+                };
+                let changed = ui.tabs(&mut sel, &refs);
+                let sel = sel.min(n.children.len().saturating_sub(1));
+                self.state.insert(i, State::Index(sel));
+                if let Some(&c) = self.nodes[i].children.get(sel) {
+                    ui.space(8.0);
+                    self.children(ui, c);
+                }
+                return changed.then_some(EventKind::Changed);
+            }
+            "aba" => self.children(ui, i),
+            "rotulo" => {
+                let color = n.get("cor").and_then(|c| color_of(ui, c));
+                let px = n.num("tamanho");
+                let bold = n.yes("negrito", false);
+                if color.is_none() && px.is_none() && !bold {
+                    ui.label(&text);
+                } else {
+                    let c = color.unwrap_or(ui.theme.text);
+                    ui.label_ex(&text, px.unwrap_or(13.0), bold, c);
+                }
+            }
+            "titulo" => match n.get("cor").and_then(|c| color_of(ui, c)) {
+                Some(c) => ui.label_ex(&text, 13.0, true, c),
+                None => ui.heading(&text),
+            },
+            "pequeno" => match n.get("cor").and_then(|c| color_of(ui, c)) {
+                Some(c) => ui.label_ex(&text, 11.0, false, c),
+                None => ui.small(&text),
+            },
+            "paragrafo" => ui.paragraph(&text),
+            "botao" => {
+                let clicked = if n.yes("padrao", false) { ui.default_button(&text) } else { ui.button(&text) };
+                return clicked.then_some(EventKind::Clicked);
+            }
+            "campo" | "senha" | "busca" => {
+                let tag = n.tag.clone();
+                let w = self.width(ui, n, 200.0);
+                let empty = n.get("dica-vazia").unwrap_or("").to_string();
+                let Some(State::Text(v)) = self.state.get_mut(&i) else { return None };
+                let changed = match tag.as_str() {
+                    "campo" => ui.text_field(v, w),
+                    "busca" => ui.search_field(v, &empty, w),
+                    _ => {
+                        let r = ui.alloc(w, 22.0);
+                        ui.password_field_in(r, v, false)
+                    }
+                };
+                return changed.then_some(EventKind::Changed);
+            }
+            "texto" => {
+                let w = self.width(ui, n, ui.available_width());
+                let h = n.num("altura").unwrap_or(120.0);
+                let r = ui.alloc(w, h);
+                let Some(State::Buf(b)) = self.state.get_mut(&i) else { return None };
+                return ui.text_area(b, r).then_some(EventKind::Changed);
+            }
+            "caixa" => {
+                let Some(State::Bool(v)) = self.state.get_mut(&i) else { return None };
+                return ui.checkbox(v, &text).then_some(EventKind::Changed);
+            }
+            "opcoes" | "menu" => {
+                let items: Vec<String> = n.get("itens").unwrap_or("").split('|').map(str::to_string).collect();
+                let popup = n.tag == "menu";
+                let w = self.width(ui, n, 160.0);
+                let Some(State::Index(v)) = self.state.get_mut(&i) else { return None };
+                let changed = if popup {
+                    ui.popup(v, &items, w)
+                } else {
+                    let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+                    ui.radio_group(v, &refs)
+                };
+                return changed.then_some(EventKind::Changed);
+            }
+            "deslizante" => {
+                let (min, max) = (n.num("min").unwrap_or(0.0), n.num("max").unwrap_or(1.0));
+                let w = self.width(ui, n, 160.0);
+                let Some(State::Num(v)) = self.state.get_mut(&i) else { return None };
+                return ui.slider(v, min, max, w).then_some(EventKind::Changed);
+            }
+            "lista" => {
+                let items: Vec<String> = n.get("itens").unwrap_or("").split('|').filter(|s| !s.is_empty()).map(str::to_string).collect();
+                let w = self.width(ui, n, ui.available_width());
+                let h = n.num("altura").unwrap_or(160.0);
+                let Some(State::Pick(v)) = self.state.get_mut(&i) else { return None };
+                return ui.list(v, &items, w, h).then_some(EventKind::Changed);
+            }
+            "progresso" => {
+                let v = n.num("valor");
+                let w = self.width(ui, n, 200.0);
+                ui.progress(v, w);
+            }
+            "separador" => ui.separator(),
+            "espaco" => ui.space(n.num("tamanho").unwrap_or(8.0)),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Uma cor do `.gform`: uma variável do tema (`tema.acento`, `tema.texto`, `tema.texto-apagado`)
+/// ou `#rrggbb`.
+fn color_of(ui: &Ui, s: &str) -> Option<Color> {
+    let t = &ui.theme;
+    match s.trim() {
+        "tema.acento" => Some(t.accent),
+        "tema.texto" => Some(t.text),
+        "tema.texto-apagado" => Some(t.text_dim),
+        "tema.separador" => Some(t.separator),
+        h => {
+            let h = h.strip_prefix('#')?;
+            if h.len() != 6 {
+                return None;
+            }
+            let v = u32::from_str_radix(h, 16).ok()?;
+            Some(Color::from_rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CADASTRO: &str = r#"<tela titulo="Cadastro">
+  <!-- os dados -->
+  <grade colunas="2" largura-rotulo="90">
+    <rotulo texto="Nome:"/> <campo id="nome" valor="Ana"/>
+    <rotulo texto="Plano:"/> <menu id="plano" itens="Grátis|Pro" selecionado="1"/>
+  </grade>
+  <caixa id="avisos" texto="Receber avisos" marcado="sim"/>
+  <linha><botao id="salvar" texto="Salvar" padrao="sim"/></linha>
+</tela>"#;
+
+    #[test]
+    fn le_a_tela_com_ids_e_posicoes() {
+        let f = Form::parse(CADASTRO).unwrap();
+        assert_eq!(f.title(), "Cadastro");
+        assert_eq!(f.text("nome"), "Ana");
+        assert_eq!(f.selected("plano"), Some(1));
+        assert!(f.checked("avisos"));
+        let salvar = f.node("salvar").unwrap();
+        assert_eq!((salvar.line, salvar.col), (8, 10));
+        assert_eq!(&CADASTRO[salvar.start..salvar.start + 6], "<botao");
+    }
+
+    #[test]
+    fn os_erros_dizem_onde() {
+        let e = Form::parse("<tela>\n  <botao txt=\"x\"/>\n</tela>").err().unwrap();
+        assert_eq!((e.line, e.col), (2, 3));
+        assert!(e.msg.contains("txt"), "{}", e.msg);
+        let e = Form::parse("<tela>\n<janela/></tela>").err().unwrap();
+        assert!(e.msg.contains("janela"));
+        let e = Form::parse("<tela><campo id=\"a\"/><campo id=\"a\"/></tela>").err().unwrap();
+        assert!(e.msg.contains("duas vezes"));
+        let e = Form::parse("<coluna/>").err().unwrap();
+        assert!(e.msg.contains("raiz"));
+        let e = Form::parse("<tela><botao></tela>").err().unwrap();
+        assert_eq!(e.line, 1);
+    }
+
+    #[test]
+    fn muda_pelo_id() {
+        let mut f = Form::parse(CADASTRO).unwrap();
+        assert!(f.set_text("nome", "Bia"));
+        assert_eq!(f.text("nome"), "Bia");
+        assert!(f.set("avisos", "marcado", "nao"));
+        assert!(!f.checked("avisos"));
+        assert!(f.set_text("salvar", "Gravar"));
+        assert_eq!(f.text("salvar"), "Gravar");
+        assert!(!f.set("nada", "texto", "x"));
+    }
+
+    #[test]
+    fn le_cem_componentes_rapido() {
+        let mut src = String::from("<tela><coluna>");
+        for k in 0..100 {
+            src.push_str(&format!("<campo id=\"c{k}\" valor=\"{k}\" largura=\"200\" dica=\"campo {k}\"/>\n"));
+        }
+        src.push_str("</coluna></tela>");
+        let t = std::time::Instant::now();
+        let n = 20;
+        for _ in 0..n {
+            Form::parse(&src).unwrap();
+        }
+        let each = t.elapsed() / n;
+        // A meta é menos de 1 ms, no build otimizado (`cargo test --release`); sem otimização e com os
+        // outros testes em paralelo, só um limite largo.
+        assert!(each.as_micros() < if cfg!(debug_assertions) { 50_000 } else { 1000 }, "{each:?}");
+    }
+}

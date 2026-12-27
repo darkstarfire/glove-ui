@@ -2174,7 +2174,7 @@ impl<'a> Ui<'a> {
             *value = !*value;
         }
         let (bx, by, s) = (r.x + 1.0, r.y + 2.0, 14.0);
-        let base = if *value { self.theme.accent } else { rgba(240, 240, 242, 255) };
+        let base = if *value && self.dimmed { rgba(178, 178, 184, 255) } else if *value { self.theme.accent } else { rgba(240, 240, 242, 255) };
         gel_rect(self.c, bx, by, s, s, 3.5, if down { darken(base, 0.2) } else { base });
         if *value {
             let mut pb = glove_paint::tiny_skia::PathBuilder::new();
@@ -2194,13 +2194,15 @@ impl<'a> Ui<'a> {
         let (lines, r) = self.toggle_label(t);
         let (_, down, clicked) = self.interact(id, r);
         let (cx, cy) = (r.x + 8.0, r.y + 9.0);
-        let base = if selected { self.theme.accent } else { rgba(240, 240, 242, 255) };
+        // Desligado (`set_active(false)`): cinza, a escolha ainda à vista.
+        let base = if selected && self.dimmed { rgba(178, 178, 184, 255) } else if selected { self.theme.accent } else { rgba(240, 240, 242, 255) };
         gel_circle(self.c, cx, cy, 7.0, if down { darken(base, 0.2) } else { base });
         if selected {
             let dot = if self.theme.modern { Color::WHITE } else { rgba(20, 30, 60, 230) };
             self.c.fill(circle(cx, cy + if self.theme.modern { 0.0 } else { 0.5 }, 2.8), &solid(dot));
         }
-        self.draw_toggle_label(&lines, r, ink());
+        let col = if self.dimmed { rgba(150, 150, 154, 255) } else { ink() };
+        self.draw_toggle_label(&lines, r, col);
         clicked && !selected
     }
 
