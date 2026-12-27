@@ -2609,6 +2609,13 @@ pub fn power_command(verb: &str) -> std::process::Command {
     }
     #[cfg(not(target_os = "freebsd"))]
     {
+        // Booted by the Glove Init (the Testes channel): its supervisor does it (there is no
+        // systemd to ask).
+        if std::path::Path::new("/run/glove/init").exists() && std::path::Path::new("/usr/lib/glove/glove-init").exists() {
+            let mut c = std::process::Command::new("/usr/lib/glove/glove-init");
+            c.args(["ctl", verb]);
+            return c;
+        }
         let mut c = std::process::Command::new("systemctl");
         c.arg(verb);
         c
