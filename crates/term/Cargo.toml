@@ -1,0 +1,18 @@
+[package]
+name = "glove-term"
+# The Terminal of the Glove as a library (its grid also serves the terminal panel of Glove Code);
+# the program is glove-apps, in the Glove repository.
+autobins = false
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/main.rs"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+glove-config = { path = "../config" }
+glove-ui = { path = "../ui" }
+libc = "0.2"

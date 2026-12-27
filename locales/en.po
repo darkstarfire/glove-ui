@@ -968,3 +968,43 @@ msgstr "digital"
 
 msgid "Esta conta não pode montar discos (falta o grupo operator)."
 msgstr "This account cannot mount disks (it is not in the operator group)."
+
+# O Terminal (crates/term).
+msgid "Fonte"
+msgstr "Font"
+
+msgid "Nova janela"
+msgstr "New window"
+
+msgid "Fechar"
+msgstr "Close"
+
+msgid "sem fonte monoespaçada"
+msgstr "no monospaced font"
+
+msgid "[Processo concluído]"
+msgstr "[Process completed]"
+
+msgid "Limpar histórico"
+msgstr "Clear scrollback"
+
+msgid "Aumentar"
+msgstr "Bigger"
+
+msgid "Diminuir"
+msgstr "Smaller"
+
+msgid "Nova aba"
+msgstr "New Tab"
+
+msgid "Próxima aba"
+msgstr "Next Tab"
+
+msgid "Aba anterior"
+msgstr "Previous Tab"
+
+msgid "Fechar aba"
+msgstr "Close Tab"
+
+msgid "terminal"
+msgstr "terminal"
