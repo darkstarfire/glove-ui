@@ -452,6 +452,16 @@ pub fn theme_name() -> String {
     THEME.lock().map(|t| t.clone()).unwrap_or_default()
 }
 
+/// The theme in use (or the system's, for the apps from outside) has the icon `name` (a name
+/// of the theme or the path of a picture): the Dock asks before showing it, so that a name
+/// with no picture does not end in the white window with the letter when another source has
+/// the real one.
+pub fn has_system_icon(name: &str) -> bool {
+    let chosen = theme_name();
+    let theme = if chosen.is_empty() { system_theme() } else { chosen };
+    crate::sysicons::find(&theme, name, 64).is_some()
+}
+
 /// Tema do sistema para os apps de fora quando o Glove usa os próprios ícones:
 /// o do GTK (o que o resto do sistema mostra), senão o Adwaita.
 fn system_theme() -> String {
