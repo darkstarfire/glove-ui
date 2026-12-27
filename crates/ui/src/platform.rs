@@ -1502,6 +1502,13 @@ impl<A: App> Runner<A> {
             if !w.tiles.contains_key(&p.tid) {
                 let (sub, surface) = subc.create_subsurface(parent.clone(), qh);
                 sub.place_below(&parent);
+                // Dessincronizada: o buffer novo da faixa vale assim que chega, sem esperar o
+                // commit da janela. Sincronizada, a faixa trocava de buffer de novo antes desse
+                // commit (a janela só o fazia no quadro seguinte), e o eglSwapBuffers do driver
+                // da NVIDIA esperava para sempre um buffer que só ele liberaria: o Arquivos
+                // congelava ao abrir ou fechar uma pasta na lista. A posição continua indo com
+                // o commit da janela (é estado dela), e rolar não descola as faixas.
+                sub.set_desync();
                 // The window receives the mouse (the tiles are only a picture).
                 if let Ok(empty) = Region::new(&self.shells.compositor) {
                     surface.set_input_region(Some(empty.wl_region()));
