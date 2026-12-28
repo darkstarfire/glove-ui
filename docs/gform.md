@@ -27,13 +27,14 @@ fixed coordinates.
 
 ```xml
 <screen title="Sign in" width="420" height="300" min-width="320" min-height="260" padding="0">
-  <constraints width="fill" height="fill" padding="24">
-    <title  id="logo" text="Glove" top="parent.top" start="parent.start" end="parent.end"/>
-    <field  id="user" width="match" top="logo.bottom" start="parent.start" end="parent.end" margin-top="24"/>
+  <constraints width="fill" height="fill">
+    <title  id="logo" text="Glove" top="parent.top" start="parent.start" end="parent.end" margin-top="24"/>
+    <field  id="user" width="match" top="logo.bottom" start="parent.start" end="parent.end"
+            margin-top="24" margin-start="24" margin-end="24"/>
     <password id="pass" width="match" top="user.bottom" start="user.start" end="user.end" margin-top="12"/>
     <label  id="forgot" text="Forgot the password?" top="pass.bottom" end="pass.end" margin-top="8"/>
-    <button id="cancel" text="Cancel" bottom="parent.bottom" end="enter.start" margin-end="8"/>
-    <button id="enter"  text="Enter" default="yes" bottom="parent.bottom" end="parent.end"/>
+    <button id="cancel" text="Cancel" bottom="parent.bottom" end="enter.start" margin-end="8" margin-bottom="24"/>
+    <button id="enter"  text="Enter" default="yes" bottom="parent.bottom" end="parent.end" margin-end="24" margin-bottom="24"/>
   </constraints>
 </screen>
 ```
@@ -132,6 +133,14 @@ the parent, of a sibling or of a guide.
 | `baseline` | `ID`: the baseline of my text on the baseline of the text of `ID` (a label beside a field). |
 
 The side after the dot can be left out: `top="logo"` means `logo.top`.
+
+**`parent` and the padding.** `parent.start` is the inner edge of the `<constraints>`: its edge
+minus its `padding`. With `padding="20"`, a component at `start="parent.start"` and no margin
+still sits 20 from the window. The Android way is a `<constraints>` with no padding and a
+margin on each component, so the edge of the parent is the edge of the window. New screens are
+made that way. In the designer, the padding band is shaded green with its value, and
+**Organize ▸ Remove the padding** moves the padding into the margins of the children held to
+the parent: nothing moves on the screen, and from then on the rules go to the window edge.
 
 - **One anchor on an axis:** the component sits there, moved by its margin.
   `top="logo.bottom" margin-top="12"` means "12 below the logo".

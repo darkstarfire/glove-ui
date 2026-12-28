@@ -10,7 +10,6 @@ edition = "2024"
 # O mínimo que as dependências pedem (calloop, smithay-client-toolkit).
 rust-version = "1.86"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/fabioaacarneiro/glove-ui"
 
 [profile.release]
 opt-level = 3

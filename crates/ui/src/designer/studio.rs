@@ -654,6 +654,7 @@ impl Studio {
                 ],
             )
             .enabled(!g.is_empty()),
+            one("unpad", tr!("Tirar o recuo do contêiner (as regras vão até a borda)"), self.padded_container().is_some()),
             M::Separator,
             one("clear", tr!("Limpar as regras da seleção"), in_c),
             one("clear.all", tr!("Limpar todas as regras"), self.form.as_ref().is_some_and(|f| f.nodes().iter().any(|n| n.tag == "constraints"))),
@@ -782,12 +783,42 @@ impl Studio {
                 }
             }
             "wrap" => return self.wrap(arg, &g),
+            "unpad" => {
+                // The padding goes into the margins of the children held to the parent: nothing
+                // moves, and `parent.start` becomes the edge of the container.
+                let Some(k) = self.padded_container() else { return };
+                let pad = padding_of(&nodes[k]);
+                for key in ["padding", "padding-h", "padding-v", "padding-top", "padding-bottom", "padding-start", "padding-end", "padding-left", "padding-right"] {
+                    ch.push((k, key, String::new()));
+                }
+                let mk = ["margin-start", "margin-top", "margin-end", "margin-bottom"];
+                for &c in &nodes[k].children {
+                    if matches!(nodes[c].tag.as_str(), "guide" | "barrier" | "group" | "flow") {
+                        continue;
+                    }
+                    for slot in 0..4 {
+                        if let Some((who, side)) = anchor_of(&nodes[c], slot) {
+                            if who == "parent" && side == slot && pad[slot] > 0.5 {
+                                ch.push((c, mk[slot], (margin_of(&nodes[c], slot) + pad[slot]).round().to_string()));
+                            }
+                        }
+                    }
+                }
+            }
             "infer" => return self.infer(None),
             _ => return,
         }
         // Only the attributes there: an empty value of one not there changes nothing.
         ch.retain(|(k, a, v)| !v.is_empty() || nodes[*k].attr(a).is_some());
         self.set_attrs(ch, None);
+    }
+
+    /// The `<constraints>` of the selection (itself, or its parent) when it has a padding.
+    fn padded_container(&self) -> Option<usize> {
+        let f = self.form.as_ref()?;
+        let i = self.sel_index()?;
+        let k = if f.nodes()[i].tag == "constraints" { i } else { self.constraint_parent(i)? };
+        padding_of(&f.nodes()[k]).iter().any(|v| *v > 0.5).then_some(k)
     }
 
     /// Puts the selection inside a new container (`column`, `row`, `stack`, `constraints`). In
@@ -1620,6 +1651,24 @@ impl Studio {
             }
         }
         if let Some(c) = self.content_rect(parent) {
+            // The padding of the parent: the band between its edge and where its rules start,
+            // shaded and with its value (`parent.start` is the inner line, not the window).
+            if let Some(o) = self.rect(parent) {
+                let pad = padding_of(&f.nodes()[parent]);
+                if pad.iter().any(|v| *v > 0.5) {
+                    let band = rgba(40, 200, 90, 40);
+                    ui.c.fill_rect(o.x, o.y, o.w, c.y - o.y, &solid(band));
+                    ui.c.fill_rect(o.x, c.y + c.h, o.w, o.y + o.h - c.y - c.h, &solid(band));
+                    ui.c.fill_rect(o.x, c.y, c.x - o.x, c.h, &solid(band));
+                    ui.c.fill_rect(c.x + c.w, c.y, o.x + o.w - c.x - c.w, c.h, &solid(band));
+                    let same = pad.iter().all(|v| (*v - pad[0]).abs() < 0.5);
+                    let label = if same { format!("padding {}", pad[0]) } else { format!("padding {} {} {} {}", pad[1], pad[2], pad[3], pad[0]) };
+                    let tw = ui.fonts.measure(&label, 10.0, false);
+                    let (lx, ly) = (o.x + o.w - tw - 10.0, o.y + o.h - 16.0);
+                    ui.c.fill(rrect(lx - 4.0, ly - 1.0, tw + 8.0, 14.0, 3.0), &solid(rgba(40, 160, 80, 230)));
+                    ui.fonts.draw(ui.c, &label, lx, ly + 10.0, 10.0, false, rgba(255, 255, 255, 255));
+                }
+            }
             ui.c.stroke(rrect(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0, 0.0), &solid(col), 1.0);
         }
     }
