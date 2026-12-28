@@ -586,7 +586,8 @@ impl Studio {
         g
     }
 
-    fn organize_items(&self) -> Vec<crate::menu::MenuItem> {
+    /// The Organize menu for the selection now (the owner can put it in its menu bar too).
+    pub fn organize_items(&self) -> Vec<crate::menu::MenuItem> {
         use crate::menu::MenuItem as M;
         let g = self.group();
         let in_c = !g.is_empty() && g.iter().all(|&k| self.constraint_parent(k).is_some());
