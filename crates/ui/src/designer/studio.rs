@@ -22,7 +22,7 @@ use crate::form::{COMMON, Form, FormError, LAYOUT, Node, TAGS};
 use crate::layout::Problem;
 use crate::paint::draw::{circle, rgba, rrect, solid};
 use crate::paint::tiny_skia::{Path, PathBuilder};
-use crate::{Rect, Ui};
+use crate::{Rect, Ui, SCROLLBAR_W};
 use std::collections::HashMap;
 
 mod menus;
@@ -231,6 +231,9 @@ pub struct Studio {
     zoom_last: f32,
     /// How far the view is moved, in points of the window, when the screen is larger than it.
     pan: (f32, f32),
+    /// How far the open menus go past the window, right and down from its corner (points
+    /// of the window, the last frame): the view scrolls to them too.
+    menu_ext: (f32, f32),
     /// The rulers along the screen.
     pub rulers: bool,
     zoom_ask: Option<ZoomAsk>,
@@ -389,6 +392,7 @@ impl Studio {
             zoom: None,
             zoom_last: 1.0,
             pan: (0.0, 0.0),
+            menu_ext: (0.0, 0.0),
             rulers: true,
             zoom_ask: None,
             left_w: 210.0,
@@ -1778,18 +1782,34 @@ impl Studio {
         let warn_h = if warns.is_empty() { 0.0 } else { (warns.len().min(4) as f32 * 22.0 + 12.0).min(100.0) };
         let area = Rect::new(r.x, r.y + BAR_H, r.w, r.h - BAR_H - warn_h);
         let ruler = if self.rulers { RULER } else { 0.0 };
-        let view = Rect::new(area.x + ruler, area.y + ruler, (area.w - ruler).max(40.0), (area.h - ruler).max(40.0));
+        let mut view = Rect::new(area.x + ruler, area.y + ruler, (area.w - ruler).max(40.0), (area.h - ruler).max(40.0));
         // The window in points of the screen: the screen, its frame and its title bar.
         let (ww, wh) = (w.max(160.0) + 2.0, h.max(60.0) + WIN_BAR + 2.0 + mbh);
+        // What there is to see: the window and the menus open past it.
+        let (cw, chh) = (ww.max(self.menu_ext.0), wh.max(self.menu_ext.1));
         let fit = ((view.w - 2.0 * VIEW_M) / ww).min((view.h - 2.0 * VIEW_M) / wh).clamp(ZOOM_MIN, 1.0);
         let mut z = match self.drag {
             Some(Drag::Preview { z, .. }) => z,
             _ => self.zoom.unwrap_or(fit),
         };
+        // The scroll bars, when what there is to see does not fit (the room they take first).
+        let (mut bar_h, mut bar_v) = (false, false);
+        for _ in 0..2 {
+            bar_h = cw * z + 2.0 * VIEW_M > view.w - if bar_v { SCROLLBAR_W } else { 0.0 };
+            bar_v = chh * z + 2.0 * VIEW_M > view.h - if bar_h { SCROLLBAR_W } else { 0.0 };
+        }
+        if bar_v {
+            view.w -= SCROLLBAR_W;
+        }
+        if bar_h {
+            view.h -= SCROLLBAR_W;
+        }
         let place = |z: f32, pan: (f32, f32)| -> ((f32, f32), (f32, f32)) {
-            let (sw, sh) = (ww * z, wh * z);
+            let (sw, sh) = (cw * z, chh * z);
             let (x, px) = if sw + 2.0 * VIEW_M <= view.w {
-                ((view.x + (view.w - sw) / 2.0).round(), 0.0)
+                // In the middle by the window, moved left only as much as the menus need.
+                let mid = (view.x + (view.w - ww * z) / 2.0).round();
+                (mid.min(view.x + view.w - VIEW_M - sw).max(view.x + VIEW_M).round(), 0.0)
             } else {
                 let px = pan.0.clamp(0.0, sw + 2.0 * VIEW_M - view.w);
                 (view.x + VIEW_M - px, px)
@@ -1878,6 +1898,14 @@ impl Studio {
             let wr = Rect::new(ox / z, oy / z + mbh, ww, wh - mbh);
             let body = self.window(ui, wr, &title);
             let lay = if show_mb { Some(self.menu_layout(ui, wr)) } else { None };
+            // How far the open menus go, for the scroll of the next frame.
+            let ext = lay.as_ref().map_or((0.0, 0.0), |l| {
+                l.panels.iter().fold((0.0f32, 0.0f32), |(a, b), p| (a.max(p.rect.x + p.rect.w + 12.0 - ox / z), b.max(p.rect.y + p.rect.h + 12.0 - oy / z)))
+            });
+            if (ext.0 - self.menu_ext.0).abs() > 0.5 || (ext.1 - self.menu_ext.1).abs() > 0.5 {
+                self.menu_ext = ext;
+                ui.redraw = true;
+            }
             let k = ui.c.scale;
             let clip = [((body.x * k).round() as i32).max(vclip[0]), ((body.y * k).round() as i32).max(vclip[1]), (((body.x + body.w) * k).round() as i32).min(vclip[2]), (((body.y + body.h) * k).round() as i32).min(vclip[3])];
             let p = ui.pointer();
@@ -1932,6 +1960,19 @@ impl Studio {
             self.draw_rulers(ui, area, view, screen_body, z, p0);
         }
         self.zoom_box(ui, zbox, z);
+        // The scroll bars: dragged, or a click in the track, move the view like the wheel.
+        if bar_h {
+            let sb = Rect::new(view.x, view.y + view.h, view.w, SCROLLBAR_W);
+            ui.hscrollbar(sb, &mut self.pan.0, cw * z + 2.0 * VIEW_M, view.w, 40.0);
+        }
+        if bar_v {
+            let sb = Rect::new(view.x + view.w, view.y, SCROLLBAR_W, view.h);
+            ui.vscrollbar_in(sb, &mut self.pan.1, chh * z + 2.0 * VIEW_M, view.h, 40.0);
+        }
+        if bar_h && bar_v {
+            let t = ui.theme.clone();
+            ui.c.fill_rect(view.x + view.w, view.y + view.h, SCROLLBAR_W, SCROLLBAR_W, &solid(if t.dark { rgba(40, 40, 44, 255) } else { rgba(236, 236, 238, 255) }));
+        }
         if !warns.is_empty() {
             self.warnings_ui(ui, Rect::new(r.x, r.y + r.h - warn_h, r.w, warn_h), &warns);
         }
