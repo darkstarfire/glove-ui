@@ -66,6 +66,7 @@ screen.set_text("forgot", "Ask the administrator");
 | `min-width`, `min-height` | number | The smallest size of the window (`Form::window().min`). |
 | `resizable` | `yes` / `no` | Whether the window can change size (default `yes`). |
 | `padding` | number | The space between the edge of the window and the content (default **20**). `0` lets a `<constraints>` reach the edge. |
+| `<variant>` children | — | Other values for other sizes (§10). |
 | `spacing` | number | The space between the children, one below the other (default 8). |
 
 `<screen>` lays its children out as a column. To place them by rules, put a
@@ -268,13 +269,56 @@ a picture, or a button floating over a list.
 
 ## 9. `<panel>`, `<scroll>`, `<tabs>`
 
-- **`<panel title="…">`** is a box with a title. Its children form a column.
+- **`<panel title="…">`** is a box with a title. Its children form a column, `padding`
+  (default 12) is the space inside the box, and in a `<constraints>` the box fills the height
+  the rules give it.
 - **`<scroll height="200">`** scrolls its content. Add `direction="horizontal"` to scroll sideways.
 - **`<tabs selected="0">`** holds only `<tab title="…">` children. One tab is shown at a time.
 
 ---
 
-## 10. The components
+## 10. Variants: another layout for another size
+
+The alternative layouts of Android (`layout-sw600dp`…), inside the same file. A `<variant>` goes
+right inside `<screen>` and holds only `<set>` tags. Each `<set id="…">` changes attributes of
+the component with that id **while the screen fits the variant**:
+
+```xml
+<screen title="Contacts" width="760" height="420" padding="0">
+  <constraints width="fill" height="fill">
+    <list  id="people" top="parent.top" bottom="parent.bottom" start="parent.start"
+           width="220" height="match" margin="16"/>
+    <panel id="detail" title="Detail" top="parent.top" bottom="parent.bottom"
+           start="people.end" end="parent.end" width="match" height="match" margin="16"/>
+  </constraints>
+  <variant max-width="599">
+    <set id="detail" visible="gone"/>
+    <set id="people" start="parent.start" end="parent.end" width="match"/>
+  </variant>
+</screen>
+```
+
+| Attribute of `<variant>` | Holds when the screen is… |
+|---|---|
+| `min-width` | at least this wide |
+| `max-width` | at most this wide |
+| `min-height`, `max-height` | the same, for the height |
+
+- Conditions combine: `min-width="600" max-width="839"` is the Medium class of Android.
+- Several variants can hold at once. They apply in the order of the file, and a later one wins
+  on the same attribute.
+- The screen switches by itself when the window changes size; the app does nothing.
+- `<set>` takes any attribute of any component, but not `id`, which names the target. An id
+  that is not in the screen is an error when the file is read.
+- `Form::variants()` gives the variants and the ones that hold now; `Form::variants_for(w, h)`
+  gives the ones that would hold at a size.
+
+In the designer, the bar over the screen shows which variant holds at the size of the preview.
+**Organize ▸ Narrow screens (up to 599)** writes the `<set>` tags for you: hide the selection,
+stretch it from edge to edge, or put it below the first one. The editing of the screen always
+changes the base attributes, never the ones of a variant.
+
+## 11. The components
 
 | Tag | Own attributes | The code reads |
 |---|---|---|
@@ -300,7 +344,7 @@ a picture, or a button floating over a list.
 `theme.text-dim`, `theme.separator`. With the theme colors, the screen follows the light and
 dark modes.
 
-## 11. The API (`glove_ui::form::Form`)
+## 12. The API (`glove_ui::form::Form`)
 
 | Call | Does |
 |---|---|
@@ -314,7 +358,7 @@ dark modes.
 | `set_rtl(true)` | Lays the screen out right to left. |
 | `build_problems()`, `layout_problems()` | What the engine could not understand: an unknown id, a bad value, a circle of rules. |
 
-## 12. Errors
+## 13. Errors
 
 - **Reading errors stop the load.** These are an unknown tag, an attribute a tag doesn't have,
   an id used twice, or loose text inside a tag. The error gives the line and the column, and
@@ -323,7 +367,7 @@ dark modes.
   wrong value, a component without anchors, or a circle of rules. The screen is still drawn,
   and the designer lists the problems with a **Fix** button.
 
-## 13. Portuguese aliases (old files)
+## 14. Portuguese aliases (old files)
 
 | Portuguese | English |
 |---|---|
@@ -334,4 +378,6 @@ dark modes.
 | sides `topo`, `baixo`, `inicio`, `fim`, `esquerda`, `direita`, `base`; target `pai` | `top`, `bottom`, `start`, `end`, `left`, `right`, `baseline`; `parent` |
 | values `conteudo`, `preencher`, `restricao`, `sim`, `nao`, `invisivel`, `some`, `espalhada`, `dentro`, `agrupada`, `centro`, `esticar` | `wrap`, `fill`, `match`, `yes`, `no`, `invisible`, `gone`, `spread`, `spread-inside`, `packed`, `center`, `stretch` |
 
-The table in code is `glove_layout::vocab`.
+The table in code is `glove_layout::vocab`. One exception: on `<tela>` and `<painel>` the old
+`margem` was their **padding**, and it is read as `padding`. In English, `margin` is always the
+space outside a component.

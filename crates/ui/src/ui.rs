@@ -887,6 +887,9 @@ pub struct Ui<'a> {
     ptr_used: std::cell::Cell<bool>,
     /// As medições abertas por `begin_bounds`: a área de tudo o que foi alocado desde então.
     bounds: Vec<Option<Rect>>,
+    /// The magnification of `zoomed` (1: none): a point drawn here is `view` points of the
+    /// window, at the same place.
+    view: f32,
 }
 
 const TEXT: f32 = 13.0;
@@ -952,7 +955,7 @@ impl<'a> Ui<'a> {
         mem.file_want = None;
         mem.layer_out.clear();
         mem.mouse_cursor = Cursor::Arrow;
-        let mut ui = Self { c, theme, fonts, doc_fonts, resizable, input, mem, stack: Vec::new(), seed: 0, counter: 0, captured, disabled: false, sheet_blocked: false, clip_blocked: false, text_dropped: false, reserved: false, dimmed: false, redraw: false, close: false, hover_log: Default::default(), scroll_taken: false, ptr_used: Default::default(), bounds: Vec::new() };
+        let mut ui = Self { c, theme, fonts, doc_fonts, resizable, input, mem, stack: Vec::new(), seed: 0, counter: 0, captured, disabled: false, sheet_blocked: false, clip_blocked: false, text_dropped: false, reserved: false, dimmed: false, redraw: false, close: false, hover_log: Default::default(), scroll_taken: false, ptr_used: Default::default(), bounds: Vec::new(), view: 1.0 };
         ui.stack.push(Layout { horizontal: false, x0: 0.0, y0: 0.0, cx: 0.0, cy: 0.0, width: w, used_w: 0.0, used_h: 0.0, spacing: 8.0 });
         let _ = h;
         ui
@@ -1114,8 +1117,8 @@ impl<'a> Ui<'a> {
     /// widgets desenhados antes não recebem o mouse ali (o clique não atravessa).
     /// Desenhe o menu dentro de `unreserved`.
     pub fn reserve(&mut self, r: Rect) {
-        self.hover_log.borrow_mut().push(r);
-        if r.contains(self.input.pos) {
+        self.hover_log.borrow_mut().push(self.out(r));
+        if r.contains(self.ipos()) {
             self.reserved = true;
         }
     }
@@ -1251,7 +1254,7 @@ impl<'a> Ui<'a> {
     pub fn window_buttons(&mut self, x: f32, cy: f32) -> bool {
         use glove_paint::chrome::{self, TitleBarState, TitleButton};
         let group = Rect::new(x + 4.0, cy - 10.0, 62.0, 20.0);
-        let (px, py) = self.input.pos;
+        let (px, py) = self.ipos();
         let over = self.input.inside && group.contains((px, py));
         let at = if over { chrome::title_button_at(px - x, py - cy + glove_paint::theme::TITLE_H as f32 / 2.0) } else { None };
         // Os botões não deixam a área ser "da barra" (arrastar) neste quadro.
@@ -1307,6 +1310,8 @@ impl<'a> Ui<'a> {
         if items.is_empty() {
             return false;
         }
+        // In the points of the window (out of a `zoomed`).
+        let at = (at.0 * self.view, at.1 * self.view);
         // Backend GTK fora do Glove: um menu do GTK no lugar.
         #[cfg(feature = "gtk")]
         if !native_menus() {
@@ -1585,7 +1590,7 @@ impl<'a> Ui<'a> {
     /// The pinch of two fingers on the touchpad over `r` in this frame, as the factor of zoom
     /// (1 = none; more than 1 = the fingers opened: zoom in).
     pub fn pinch_in(&self, r: Rect) -> f32 {
-        if self.input.pinch != 0.0 && r.contains(self.input.pos) { self.input.pinch.exp() } else { 1.0 }
+        if self.input.pinch != 0.0 && r.contains(self.ipos()) { self.input.pinch.exp() } else { 1.0 }
     }
 
     pub fn drag_hovering(&self) -> bool {
@@ -1613,14 +1618,45 @@ impl<'a> Ui<'a> {
     // -----------------------------------------------------------------------
 
     fn hovered(&self, r: Rect) -> bool {
-        self.hover_log.borrow_mut().push(r);
-        !self.blocked() && self.input.inside && r.contains(self.input.pos)
+        self.hover_log.borrow_mut().push(self.out(r));
+        !self.blocked() && self.input.inside && r.contains(self.ipos())
     }
 
     /// A posição do mouse lida direto (marca o quadro como dependente do ponteiro).
     fn pos(&self) -> (f32, f32) {
         self.ptr_used.set(true);
-        self.input.pos
+        self.ipos()
+    }
+
+    /// The pointer in the points of this place (divided by the magnification of `zoomed`).
+    fn ipos(&self) -> (f32, f32) {
+        (self.input.pos.0 / self.view, self.input.pos.1 / self.view)
+    }
+
+    /// A rectangle of this place in the points of the window (what is kept for later: the
+    /// lists, the tips, the areas the mouse wakes).
+    fn out(&self, r: Rect) -> Rect {
+        let k = self.view;
+        Rect::new(r.x * k, r.y * k, r.w * k, r.h * k)
+    }
+
+    /// Runs `f` magnified by `z`: a rectangle `r` drawn in it lands on `r × z` of the window,
+    /// the lines and letters sharp (painted at the larger scale), and the mouse is read in
+    /// the same points. The zoom of a designer.
+    pub fn zoomed<R>(&mut self, z: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let (scale, w, h, view) = (self.c.scale, self.c.w, self.c.h, self.view);
+        self.c.scale = scale * z;
+        self.c.w = w / z;
+        self.c.h = h / z;
+        self.view = view * z;
+        let r = f(self);
+        (self.c.scale, self.c.w, self.c.h, self.view) = (scale, w, h, view);
+        r
+    }
+
+    /// The magnification of the `zoomed` this runs in (1 outside).
+    pub fn view_zoom(&self) -> f32 {
+        self.view
     }
 
     /// Lógica de clique comum: devolve (hover, pressionado agora, clicado).
@@ -2374,8 +2410,10 @@ impl<'a> Ui<'a> {
         if clicked && !open {
             let item_h = 20.0;
             let h = options.len() as f32 * item_h + 8.0;
-            let y = (r.y - (*value as f32) * item_h - 4.0).clamp(2.0, (self.c.h - h - 2.0).max(2.0));
-            self.mem.popup = Some(PopupState { fresh: true, id, rect: Rect::new(r.x, y, r.w, h), items: options.to_vec(), selected: *value, anchor: r, native: None });
+            // Kept in the points of the window: the list is drawn at the end, unmagnified.
+            let o = self.out(r);
+            let y = (o.y - (*value as f32) * item_h - 4.0).clamp(2.0, (self.c.h * self.view - h - 2.0).max(2.0));
+            self.mem.popup = Some(PopupState { fresh: true, id, rect: Rect::new(o.x, y, o.w, h), items: options.to_vec(), selected: *value, anchor: o, native: None });
             self.redraw = true;
         }
 
@@ -3376,6 +3414,7 @@ impl<'a> Ui<'a> {
             return;
         }
         self.mem.tip_seen = true;
+        let r = self.out(r);
         let same = self.mem.tip.as_ref().is_some_and(|(t, rr, _)| t == text && *rr == r);
         if !same || self.input.pressed {
             self.mem.tip = Some((text.to_string(), r, std::time::Instant::now()));
@@ -3398,7 +3437,7 @@ impl<'a> Ui<'a> {
     /// manda para a tela só essa área (pulso do botão, listras do progresso…).
     pub fn wake_after_in(&mut self, d: std::time::Duration, r: Rect) {
         self.mem.wake_after = Some(self.mem.wake_after.map_or(d, |w| w.min(d)));
-        self.mem.anim_rects.push(r);
+        self.mem.anim_rects.push(self.out(r));
     }
 
     /// O retângulo cai na área que está sendo redesenhada? (Fora dela, o
@@ -3675,8 +3714,8 @@ impl<'a> Ui<'a> {
         let old_clip = self.c.clip();
         self.c.set_clip(Some([(inner.x * s).floor() as i32, (inner.y * s).floor() as i32, ((inner.x + inner.w) * s).ceil() as i32, ((inner.y + inner.h) * s).ceil() as i32]));
         let was = self.clip_blocked;
-        self.hover_log.borrow_mut().push(inner);
-        if !inner.contains(self.input.pos) {
+        self.hover_log.borrow_mut().push(self.out(inner));
+        if !inner.contains(self.ipos()) {
             self.clip_blocked = true;
         }
         let (_, h) = self.child(false, inner.x, inner.y - *offset, inner.w, f);
@@ -4621,7 +4660,7 @@ impl<'a> Ui<'a> {
         self.grip_marks(w - 2.0, h - 2.0);
         // Vale também com uma folha aberta (controles desligados): a janela Abrir/Salvar
         // é uma folha que ocupa a janela toda, e a folha de um app cresce com a janela dele.
-        if !self.captured && !self.reserved && r.contains(self.input.pos) {
+        if !self.captured && !self.reserved && r.contains(self.ipos()) {
             self.set_cursor(Cursor::ResizeNwse);
             if self.input.pressed {
                 self.mem.resize_req = true;
@@ -4729,7 +4768,7 @@ impl<'a> Ui<'a> {
         let r = p.rect;
         let fresh = std::mem::replace(&mut p.fresh, false);
         let item_h = 20.0;
-        let hover = if r.contains(self.input.pos) { Some(((self.input.pos.1 - r.y - 4.0) / item_h).floor() as isize) } else { None };
+        let hover = if r.contains(self.ipos()) { Some(((self.ipos().1 - r.y - 4.0) / item_h).floor() as isize) } else { None };
         let mut keep = true;
         if !fresh && (self.input.released || self.input.pressed) {
             if let Some(h) = hover {

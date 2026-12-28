@@ -29,6 +29,33 @@ const SIDE: [&str; 4] = ["start", "top", "end", "bottom"];
 /// How near (points) a drag snaps to an edge, a center or a guide.
 const SNAP: f32 = 8.0;
 const BAR_H: f32 = 34.0;
+/// The title bar of the preview window.
+const WIN_BAR: f32 = 26.0;
+/// The width of the rulers.
+const RULER: f32 = 22.0;
+/// The room around the window in the view.
+const VIEW_M: f32 = 20.0;
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 8.0;
+
+/// The zoom asked by a key or a button, done in the next frame of the canvas.
+#[derive(Clone, Copy, Debug)]
+enum ZoomAsk {
+    In,
+    Out,
+    Actual,
+    Fit,
+}
+
+/// The next step of the zoom: the usual ones (25%, 33%, 50%, 67%, 100%, 150%, 200%…).
+fn zoom_step(z: f32, larger: bool) -> f32 {
+    const STEPS: [f32; 13] = [0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0];
+    if larger {
+        STEPS.iter().copied().find(|s| *s > z + 0.005).unwrap_or(ZOOM_MAX)
+    } else {
+        STEPS.iter().rev().copied().find(|s| *s < z - 0.005).unwrap_or(ZOOM_MIN)
+    }
+}
 
 /// The sizes of the preview ready to pick (the size classes of Android, and full HD).
 const PRESETS: [(&str, f32, f32); 4] = [("Compacta", 360.0, 800.0), ("Média", 700.0, 900.0), ("Expandida", 1280.0, 800.0), ("Full HD", 1920.0, 1080.0)];
@@ -118,8 +145,10 @@ enum Drag {
     AnchorPress { node: usize, slot: usize, at: (f32, f32) },
     /// A handle of the size: its direction in each axis (-1, 0, 1).
     Resize { node: usize, dir: (i8, i8), at: (f32, f32), r0: Rect, m0: [f32; 4] },
-    /// The corner of the preview window.
-    Preview { at: (f32, f32), s0: (f32, f32) },
+    /// The corner of the preview window (the zoom kept while it is dragged).
+    Preview { at: (f32, f32), s0: (f32, f32), z: f32 },
+    /// The view dragged with the middle button (or Space): the pointer and the offset then.
+    Pan { at: (f32, f32), pan0: (f32, f32) },
 }
 
 /// Where an anchor being dragged would go.
@@ -171,6 +200,15 @@ pub struct Studio {
     /// A copy just put in a `<constraints>`: moved a little once it is drawn (not over the
     /// original).
     offset_new: bool,
+    /// The zoom of the screen (1 = 100%); `None`: fit, the window whole in view (at most 100%).
+    zoom: Option<f32>,
+    /// The zoom of the last frame (what "fit" came to).
+    zoom_last: f32,
+    /// How far the view is moved, in points of the window, when the screen is larger than it.
+    pan: (f32, f32),
+    /// The rulers along the screen.
+    pub rulers: bool,
+    zoom_ask: Option<ZoomAsk>,
 }
 
 impl Default for Studio {
@@ -285,6 +323,11 @@ impl Studio {
             filter: String::new(),
             palette_filter: String::new(),
             preview: None,
+            zoom: None,
+            zoom_last: 1.0,
+            pan: (0.0, 0.0),
+            rulers: true,
+            zoom_ask: None,
             testing: false,
             content_h: 0.0,
             out: None,
@@ -520,6 +563,9 @@ impl Studio {
                 continue;
             }
             match k.combo.as_str() {
+                "Ctrl+equal" | "Ctrl+plus" | "Ctrl+Shift+plus" | "Ctrl+Shift+equal" | "Ctrl+KP_Add" => self.zoom_ask = Some(ZoomAsk::In),
+                "Ctrl+minus" | "Ctrl+KP_Subtract" => self.zoom_ask = Some(ZoomAsk::Out),
+                "Ctrl+0" | "Ctrl+KP_0" => self.zoom_ask = Some(ZoomAsk::Fit),
                 "Ctrl+C" | "Ctrl+X" => {
                     let t = self.selection_text();
                     if !t.is_empty() {
@@ -548,6 +594,17 @@ impl Studio {
                 _ => {}
             }
         }
+    }
+
+    /// The zoom from a menu of the owner: `in`, `out`, `actual` (100%) or `fit`.
+    pub fn zoom(&mut self, what: &str) {
+        self.zoom_ask = match what {
+            "in" => Some(ZoomAsk::In),
+            "out" => Some(ZoomAsk::Out),
+            "actual" => Some(ZoomAsk::Actual),
+            "fit" => Some(ZoomAsk::Fit),
+            _ => None,
+        };
     }
 
     /// The arrows: moves the selection in its `<constraints>` (its margins or biases follow).
@@ -1398,12 +1455,11 @@ impl Studio {
     // ---- the screen ----
 
     /// The window around the screen, as the app will have it; gives the area of the screen.
-    fn window(&self, ui: &mut Ui, r: Rect, title: &str, w: f32, h: f32) -> (Rect, Rect) {
+    /// The frame of the preview window at `wr` (its corner and size), drawn: the area of the
+    /// screen inside it.
+    fn window(&self, ui: &mut Ui, wr: Rect, title: &str) -> Rect {
         let t = ui.theme.clone();
-        let bar = 26.0;
-        let ww = w.min(r.w - 40.0).max(160.0);
-        let wh = (h + bar).min(r.h - 40.0).max(80.0);
-        let wr = Rect::new((r.x + (r.w - ww) / 2.0).round().max(r.x + 20.0), (r.y + 20.0).round(), ww, wh);
+        let bar = WIN_BAR;
         ui.c.fill(rrect(wr.x + 2.0, wr.y + 4.0, wr.w, wr.h, 9.0), &solid(rgba(0, 0, 0, 40)));
         ui.c.fill(rrect(wr.x, wr.y, wr.w, wr.h, 8.0), &solid(t.body_a));
         ui.c.stroke(rrect(wr.x + 0.5, wr.y + 0.5, wr.w - 1.0, wr.h - 1.0, 8.0), &solid(t.separator), 1.0);
@@ -1414,7 +1470,7 @@ impl Studio {
         let title = ui.fonts.ellipsize(title, 12.5, true, wr.w - 140.0);
         let tw = ui.fonts.measure(&title, 12.5, true);
         ui.fonts.draw(ui.c, &title, wr.x + (wr.w - tw) / 2.0, wr.y + 17.0, 12.5, true, t.title_text);
-        (Rect::new(wr.x + 1.0, wr.y + bar + 1.0, wr.w - 2.0, wr.h - bar - 2.0), wr)
+        Rect::new(wr.x + 1.0, wr.y + bar + 1.0, wr.w - 2.0, wr.h - bar - 2.0)
     }
 
     fn top_bar(&mut self, ui: &mut Ui, r: Rect, size: (f32, f32), from_file: Option<(f32, f32)>) {
@@ -1509,55 +1565,265 @@ impl Studio {
         let warns = if self.testing { Vec::new() } else { self.warnings() };
         let warn_h = if warns.is_empty() { 0.0 } else { (warns.len().min(4) as f32 * 22.0 + 12.0).min(100.0) };
         let area = Rect::new(r.x, r.y + BAR_H, r.w, r.h - BAR_H - warn_h);
-        let (body, frame) = self.window(ui, area, &title, w, h);
-        let sc = ui.c.scale;
-        let old_clip = ui.c.clip();
-        let mut clip = [(body.x * sc).round() as i32, (body.y * sc).round() as i32, ((body.x + body.w) * sc).round() as i32, ((body.y + body.h) * sc).round() as i32];
-        if let Some(o) = old_clip {
-            clip = [clip[0].max(o[0]), clip[1].max(o[1]), clip[2].min(o[2]), clip[3].min(o[3])];
+        let ruler = if self.rulers { RULER } else { 0.0 };
+        let view = Rect::new(area.x + ruler, area.y + ruler, (area.w - ruler).max(40.0), (area.h - ruler).max(40.0));
+        // The window in points of the screen: the screen, its frame and its title bar.
+        let (ww, wh) = (w.max(160.0) + 2.0, h.max(60.0) + WIN_BAR + 2.0);
+        let fit = ((view.w - 2.0 * VIEW_M) / ww).min((view.h - 2.0 * VIEW_M) / wh).clamp(ZOOM_MIN, 1.0);
+        let mut z = match self.drag {
+            Some(Drag::Preview { z, .. }) => z,
+            _ => self.zoom.unwrap_or(fit),
+        };
+        let place = |z: f32, pan: (f32, f32)| -> ((f32, f32), (f32, f32)) {
+            let (sw, sh) = (ww * z, wh * z);
+            let (x, px) = if sw + 2.0 * VIEW_M <= view.w {
+                ((view.x + (view.w - sw) / 2.0).round(), 0.0)
+            } else {
+                let px = pan.0.clamp(0.0, sw + 2.0 * VIEW_M - view.w);
+                (view.x + VIEW_M - px, px)
+            };
+            let (y, py) = if sh + 2.0 * VIEW_M <= view.h {
+                (view.y + VIEW_M, 0.0)
+            } else {
+                let py = pan.1.clamp(0.0, sh + 2.0 * VIEW_M - view.h);
+                (view.y + VIEW_M - py, py)
+            };
+            ((x, y), (px, py))
+        };
+        // The zoom: Ctrl with the wheel or the pinch about the pointer, the keys and the box.
+        let p0 = ui.pointer();
+        let mut want: Option<f32> = self.zoom_ask.take().map(|a| match a {
+            ZoomAsk::In => zoom_step(z, true),
+            ZoomAsk::Out => zoom_step(z, false),
+            ZoomAsk::Actual => 1.0,
+            ZoomAsk::Fit => f32::NAN,
+        });
+        if let Some((d, steps)) = ui.take_ctrl_scroll_in(view) {
+            let k = if steps != 0.0 { steps } else { d / 40.0 };
+            want = Some(z * 1.15f32.powf(-k));
         }
-        let p = ui.pointer();
-        let over = body.contains(p);
-        let testing = self.testing;
-        let form = self.form.as_mut().unwrap();
-        form.set_fill_height(Some(body.h));
-        if !testing {
-            // The screen does not take the mouse while it is designed: the designer takes it.
-            ui.reserve(body);
+        let pinch = ui.pinch_in(view);
+        if pinch != 1.0 {
+            want = Some(z * pinch);
         }
-        ui.c.set_clip(Some(clip));
-        let (_, ch) = ui.area_size(body, |ui| form.show(ui));
-        ui.c.set_clip(old_clip);
-        if (ch - self.content_h).abs() > 0.5 {
-            self.content_h = ch;
+        if let Some(nz) = want {
+            if nz.is_nan() {
+                self.zoom = None;
+                self.pan = (0.0, 0.0);
+                z = fit;
+            } else {
+                let nz = nz.clamp(ZOOM_MIN, ZOOM_MAX);
+                // The point under the pointer (or the middle of the view) stays where it is.
+                let anchor = if view.contains(p0) { p0 } else { (view.x + view.w / 2.0, view.y + view.h / 2.0) };
+                let ((ox, oy), pan) = place(z, self.pan);
+                let (fx, fy) = ((anchor.0 - ox) / z, (anchor.1 - oy) / z);
+                self.pan = (pan.0 + fx * (nz - z), pan.1 + fy * (nz - z));
+                self.zoom = Some(nz);
+                z = nz;
+            }
             ui.redraw = true;
         }
-        // The corner of the window: its size (only the preview, not the file).
-        let grip = Rect::new(frame.x + frame.w - 14.0, frame.y + frame.h - 14.0, 14.0, 14.0);
-        for k in 0..3 {
-            let o = 4.0 + k as f32 * 3.5;
-            ui.c.stroke(seg(grip.x + grip.w - 2.0, grip.y + o, grip.x + o, grip.y + grip.h - 2.0), &solid(rgba(120, 120, 126, 200)), 1.0);
+        // Moving the view: the wheel, and the middle button dragged.
+        if !self.testing {
+            let (mut dy, mut dx) = (ui.scroll_in(view), ui.scroll_x_in(view));
+            // Shift with the wheel: to the sides.
+            if ui.mods().shift && dx == 0.0 {
+                (dx, dy) = (dy, 0.0);
+            }
+            if dy != 0.0 || dx != 0.0 {
+                self.pan = (self.pan.0 + dx, self.pan.1 + dy);
+            }
         }
-        let on_grip = grip.contains(p);
-        if on_grip || matches!(self.drag, Some(Drag::Preview { .. })) {
+        if self.drag.is_none() && ui.middle_button(view) == Some(true) {
+            self.drag = Some(Drag::Pan { at: p0, pan0: self.pan });
+        }
+        if let Some(Drag::Pan { at, pan0 }) = self.drag {
+            self.pan = (pan0.0 - (p0.0 - at.0), pan0.1 - (p0.1 - at.1));
             ui.set_cursor(Cursor::Hand);
+            if ui.middle_button(Rect::new(-1e6, -1e6, 2e6, 2e6)) == Some(false) || ui.mouse_released() {
+                self.drag = None;
+            }
         }
-        if ui.mouse_pressed() && on_grip && self.drag.is_none() {
-            self.drag = Some(Drag::Preview { at: p, s0: (w, h) });
+        let ((ox, oy), pan) = place(z, self.pan);
+        self.pan = pan;
+        if (z - self.zoom_last).abs() > 1e-4 {
+            self.zoom_last = z;
         }
-        if let Some(Drag::Preview { at, s0 }) = self.drag {
-            // The window is centered: half of the move on each side.
-            let nw = (s0.0 + 2.0 * (p.0 - at.0)).round().max(200.0);
-            let nh = (s0.1 + (p.1 - at.1)).round().max(120.0);
-            self.preview = Some((nw, nh));
+        // The box of the zoom, in the corner of the view: the mouse there is not the screen's.
+        let zbox = Rect::new(view.x + view.w - 212.0, view.y + view.h - 34.0, 204.0, 26.0);
+        ui.reserve(zbox);
+        let sc = ui.c.scale;
+        let old_clip = ui.c.clip();
+        let mut vclip = [(view.x * sc).round() as i32, (view.y * sc).round() as i32, ((view.x + view.w) * sc).round() as i32, ((view.y + view.h) * sc).round() as i32];
+        if let Some(o) = old_clip {
+            vclip = [vclip[0].max(o[0]), vclip[1].max(o[1]), vclip[2].min(o[2]), vclip[3].min(o[3])];
         }
+        let testing = self.testing;
+        let in_view = view.contains(p0) && !zbox.contains(p0);
+        ui.c.set_clip(Some(vclip));
+        let body = ui.zoomed(z, |ui| {
+            let wr = Rect::new(ox / z, oy / z, ww, wh);
+            let body = self.window(ui, wr, &title);
+            let k = ui.c.scale;
+            let clip = [((body.x * k).round() as i32).max(vclip[0]), ((body.y * k).round() as i32).max(vclip[1]), (((body.x + body.w) * k).round() as i32).min(vclip[2]), (((body.y + body.h) * k).round() as i32).min(vclip[3])];
+            let p = ui.pointer();
+            let over = body.contains(p) && in_view;
+            let form = self.form.as_mut().unwrap();
+            form.set_fill_height(Some(body.h));
+            if !testing {
+                // The screen does not take the mouse while it is designed: the designer takes it.
+                ui.reserve(body);
+            }
+            ui.c.set_clip(Some(clip));
+            let (_, ch) = ui.area_size(body, |ui| form.show(ui));
+            ui.c.set_clip(Some(vclip));
+            if (ch - self.content_h).abs() > 0.5 {
+                self.content_h = ch;
+                ui.redraw = true;
+            }
+            // The corner of the window: its size (only the preview, not the file).
+            let grip = Rect::new(wr.x + wr.w - 14.0, wr.y + wr.h - 14.0, 14.0, 14.0);
+            for k in 0..3 {
+                let o = 4.0 + k as f32 * 3.5;
+                ui.c.stroke(seg(grip.x + grip.w - 2.0, grip.y + o, grip.x + o, grip.y + grip.h - 2.0), &solid(rgba(120, 120, 126, 200)), 1.0);
+            }
+            let on_grip = grip.contains(p) && in_view;
+            if on_grip || matches!(self.drag, Some(Drag::Preview { .. })) {
+                ui.set_cursor(Cursor::Hand);
+            }
+            if ui.mouse_pressed() && on_grip && self.drag.is_none() {
+                self.drag = Some(Drag::Preview { at: p, s0: (w, h), z });
+            }
+            if let Some(Drag::Preview { at, s0, .. }) = self.drag {
+                // A window in the middle of the view grows on both sides: twice the move.
+                let k = if ww * z + 2.0 * VIEW_M <= view.w { 2.0 } else { 1.0 };
+                let nw = (s0.0 + k * (p.0 - at.0)).round().max(200.0);
+                let nh = (s0.1 + (p.1 - at.1)).round().max(120.0);
+                self.preview = Some((nw, nh));
+            }
+            if !testing {
+                self.edit_layer(ui, body, over);
+            }
+            body
+        });
+        ui.c.set_clip(old_clip);
+        let screen_body = Rect::new(body.x * z, body.y * z, body.w * z, body.h * z);
+        if self.rulers {
+            self.draw_rulers(ui, area, view, screen_body, z, p0);
+        }
+        self.zoom_box(ui, zbox, z);
         if !warns.is_empty() {
             self.warnings_ui(ui, Rect::new(r.x, r.y + r.h - warn_h, r.w, warn_h), &warns);
         }
-        if testing {
-            return;
+    }
+
+    /// The rulers along the top and the left of the view, in points of the screen from its
+    /// corner: the span of the selection in the color of the accent, and where the pointer is.
+    fn draw_rulers(&self, ui: &mut Ui, area: Rect, view: Rect, body: Rect, z: f32, p: (f32, f32)) {
+        let t = ui.theme.clone();
+        let bg = if t.dark { rgba(40, 40, 44, 255) } else { rgba(244, 244, 246, 255) };
+        let ink = if t.dark { rgba(170, 170, 178, 255) } else { rgba(110, 110, 118, 255) };
+        let top = Rect::new(view.x, area.y, view.w, RULER);
+        let left = Rect::new(area.x, view.y, RULER, view.h);
+        ui.c.fill_rect(area.x, area.y, area.w, RULER, &solid(bg));
+        ui.c.fill_rect(area.x, area.y, RULER, area.h, &solid(bg));
+        ui.c.fill_rect(area.x, area.y + RULER - 1.0, area.w, 1.0, &solid(t.separator));
+        ui.c.fill_rect(area.x + RULER - 1.0, area.y, 1.0, area.h, &solid(t.separator));
+        // The step with a number: at least 50 points of the view apart.
+        let major = [1.0f32, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0].into_iter().find(|s| s * z >= 50.0).unwrap_or(5000.0);
+        let minor = if major / 10.0 * z >= 5.0 { major / 10.0 } else if major / 5.0 * z >= 5.0 { major / 5.0 } else { major / 2.0 };
+        let sel = self.sel_index().and_then(|i| self.rect(i)).map(|r| Rect::new(r.x * z, r.y * z, r.w * z, r.h * z));
+        let sc = ui.c.scale;
+        let old = ui.c.clip();
+        for horizontal in [true, false] {
+            let strip = if horizontal { top } else { left };
+            let mut clip = [(strip.x * sc).round() as i32, (strip.y * sc).round() as i32, ((strip.x + strip.w) * sc).round() as i32, ((strip.y + strip.h) * sc).round() as i32];
+            if let Some(o) = old {
+                clip = [clip[0].max(o[0]), clip[1].max(o[1]), clip[2].min(o[2]), clip[3].min(o[3])];
+            }
+            ui.c.set_clip(Some(clip));
+            let (o, lo, hi) = if horizontal { (body.x, view.x, view.x + view.w) } else { (body.y, view.y, view.y + view.h) };
+            // The selection.
+            if let Some(r) = sel {
+                if horizontal {
+                    ui.c.fill_rect(r.x, strip.y, r.w, RULER - 1.0, &solid(fade(t.accent, 50)));
+                } else {
+                    ui.c.fill_rect(strip.x, r.y, RULER - 1.0, r.h, &solid(fade(t.accent, 50)));
+                }
+            }
+            let mut v = ((lo - o) / z / minor).floor() * minor;
+            while o + v * z <= hi {
+                let at = (o + v * z).round() + 0.5;
+                let k = (v / major).round();
+                let is_major = (v - k * major).abs() < minor * 0.01;
+                let half = !is_major && ((v / (major / 2.0)).round() * (major / 2.0) - v).abs() < minor * 0.01;
+                let len = if is_major { RULER - 2.0 } else if half { 7.0 } else { 4.0 };
+                if horizontal {
+                    ui.c.fill_rect(at - 0.5, strip.y + RULER - 1.0 - len, 1.0, len, &solid(ink));
+                    if is_major {
+                        let label = format!("{}", v.round() as i64);
+                        ui.fonts.draw(ui.c, &label, at + 3.0, strip.y + 10.0, 9.0, false, ink);
+                    }
+                } else {
+                    ui.c.fill_rect(strip.x + RULER - 1.0 - len, at - 0.5, len, 1.0, &solid(ink));
+                    if is_major {
+                        // Up the strip, one figure under the other when it does not fit across.
+                        let label = format!("{}", v.round() as i64);
+                        if ui.fonts.measure(&label, 8.5, false) <= RULER - 4.0 {
+                            ui.fonts.draw(ui.c, &label, strip.x + 2.0, at + 10.0, 8.5, false, ink);
+                        } else {
+                            for (n, ch) in label.chars().enumerate() {
+                                ui.fonts.draw(ui.c, &ch.to_string(), strip.x + 3.0, at + 10.0 + n as f32 * 9.0, 9.0, false, ink);
+                            }
+                        }
+                    }
+                }
+                v += minor;
+            }
+            // The pointer.
+            if view.contains(p) {
+                if horizontal {
+                    ui.c.fill_rect(p.0.round(), strip.y, 1.0, RULER - 1.0, &solid(t.accent));
+                } else {
+                    ui.c.fill_rect(strip.x, p.1.round(), RULER - 1.0, 1.0, &solid(t.accent));
+                }
+            }
         }
-        self.edit_layer(ui, body, over);
+        ui.c.set_clip(old);
+    }
+
+    /// The box of the zoom: smaller, the percentage (a click: 100%), larger, and fit.
+    fn zoom_box(&mut self, ui: &mut Ui, r: Rect, z: f32) {
+        let t = ui.theme.clone();
+        ui.c.fill(rrect(r.x + 1.0, r.y + 2.0, r.w, r.h, 8.0), &solid(rgba(0, 0, 0, 30)));
+        ui.c.fill(rrect(r.x, r.y, r.w, r.h, 8.0), &solid(if t.dark { rgba(50, 50, 55, 245) } else { rgba(255, 255, 255, 245) }));
+        ui.c.stroke(rrect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0), &solid(t.separator), 1.0);
+        let pct = format!("{}%", (z * 100.0).round());
+        let mut ask = None;
+        ui.unreserved(|ui| {
+            ui.area(Rect::new(r.x + 4.0, r.y + 2.0, r.w - 8.0, 22.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing(4.0);
+                    if ui.small_button("−") {
+                        ask = Some(ZoomAsk::Out);
+                    }
+                    if ui.small_button(&pct) {
+                        ask = Some(ZoomAsk::Actual);
+                    }
+                    if ui.small_button("+") {
+                        ask = Some(ZoomAsk::In);
+                    }
+                    if ui.small_button(tr!("Ajustar")) {
+                        ask = Some(ZoomAsk::Fit);
+                    }
+                });
+            });
+        });
+        if ask.is_some() {
+            self.zoom_ask = ask;
+            self.keys_here = true;
+            ui.redraw = true;
+        }
     }
 
     fn warnings_ui(&mut self, ui: &mut Ui, r: Rect, warns: &[(usize, String, bool)]) {
