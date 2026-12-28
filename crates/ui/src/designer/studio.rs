@@ -150,6 +150,9 @@ pub struct Studio {
     keys_here: bool,
     /// Ctrl+V asked for the clipboard: where its components go when it comes.
     paste_to: Option<Drop>,
+    /// A copy just put in a `<constraints>`: moved a little once it is drawn (not over the
+    /// original).
+    offset_new: bool,
 }
 
 impl Default for Studio {
@@ -281,6 +284,7 @@ impl Studio {
             extra: Vec::new(),
             keys_here: false,
             paste_to: None,
+            offset_new: false,
         }
     }
 
@@ -468,8 +472,10 @@ impl Studio {
                 snippet = snippet.replacen(&format!(" id=\"{id}\""), "", 1);
             }
         }
+        let in_c = f.nodes()[drop.parent].tag == "constraints";
         let e = edit::insert(&self.src, f, drop, &snippet);
         self.emit(e.text, None, None, Some(e.start));
+        self.offset_new = in_c;
     }
 
     /// The keys of the designer (when the keyboard is its own).
@@ -477,6 +483,10 @@ impl Studio {
         if let (Some(d), Some(t)) = (self.paste_to, ui.take_paste()) {
             self.paste_to = None;
             self.paste_at(&t, d);
+        }
+        if self.offset_new && self.sel_index().and_then(|i| self.rect(i)).is_some() {
+            self.offset_new = false;
+            self.nudge(16.0, 16.0);
         }
         if !self.keys_here || self.testing || ui.has_focus() {
             return;
