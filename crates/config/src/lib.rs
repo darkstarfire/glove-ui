@@ -165,6 +165,17 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 #[cfg(test)]
+mod own_app_icon_tests {
+    /// The windows of Glove Code and Glove Forms have their icon by the app_id alone,
+    /// with or without a .desktop.
+    #[test]
+    fn code_and_forms_have_their_icon() {
+        assert_eq!(super::app_icon_name(&[], "glove.Code"), "code");
+        assert_eq!(super::app_icon_name(&[], "glove.Forms"), "forms");
+    }
+}
+
+#[cfg(test)]
 mod search_template_tests {
     use super::*;
 
@@ -597,14 +608,19 @@ impl Default for Appearance {
 pub fn desktop_icon(app_id: &str) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    use std::time::{Duration, Instant};
+    // A "none" is kept only a few seconds: an app installed (or its .desktop changed) while
+    // the session runs gets its icon, without logging out (Glove Forms had none until then).
+    static CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Instant)>>> = OnceLock::new();
     let key = app_id.to_lowercase();
     if key.is_empty() {
         return None;
     }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(v) = cache.lock().ok()?.get(&key) {
-        return v.clone();
+    if let Some((v, at)) = cache.lock().ok()?.get(&key) {
+        if v.is_some() || at.elapsed() < Duration::from_secs(10) {
+            return v.clone();
+        }
     }
     let mut found = None;
     'all: for d in desktop_dirs() {
@@ -624,7 +640,7 @@ pub fn desktop_icon(app_id: &str) -> Option<String> {
         }
     }
     if let Ok(mut c) = cache.lock() {
-        c.insert(key, found.clone());
+        c.insert(key, (found.clone(), Instant::now()));
     }
     found
 }
@@ -1544,6 +1560,7 @@ pub fn default_dock_apps() -> Vec<DockApp> {
 pub fn extra_apps() -> Vec<DockApp> {
     vec![
         app("Glove Code", "code", "gcode", "glove.Code"),
+        app("Glove Forms", "forms", "gforms", "glove.Forms"),
         app(tr!("Vídeo"), "video", "glove-video", "glove.Video"),
         app(tr!("Registros"), "logs", "glove-console", "glove.Console"),
         app(tr!("Informações do Sistema"), "info", "glove-info", "glove.Info"),
