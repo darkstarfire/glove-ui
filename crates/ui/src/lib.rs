@@ -11,6 +11,8 @@ pub mod code;
 pub mod clipfiles;
 pub mod filebrowser;
 pub mod form;
+/// The designer of the `.gform` screens (Glove Forms and the tab of Glove Code).
+pub mod designer;
 pub mod image;
 pub mod links;
 pub mod menu;

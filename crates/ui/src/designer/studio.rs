@@ -1,0 +1,1792 @@
+//! The designer of a screen (`Studio`): the palette and the component tree on the left, the
+//! screen in the middle (drawn by the same loader the apps use, `glove_ui::form`, inside a
+//! window whose size can be dragged) and the attributes on the right.
+//!
+//! In a `<restricoes>` it works like the layout editor of Android Studio: the selected
+//! component shows a circle on each side; dragging a circle to the edge of the parent, to a
+//! side of another component or to a guide makes the rule (`topo="logo.baixo"`) with the
+//! margin of where it is, so nothing jumps; dragging the component changes its margins (or
+//! its bias, when it is held between two anchors); the eight handles change its size.
+//!
+//! The Studio does not own the text: `show` takes it and gives back an edit, and the owner
+//! (the window of `gforms`, or the tab of Glove Code) keeps the undo. Every edit touches only
+//! its place in the text (edit.rs).
+
+use super::edit::{self, Drop, is_container};
+use crate::tr;
+use crate::Cursor;
+use crate::form::{COMMON, Form, FormError, LAYOUT, Node, TAGS};
+use crate::layout::Problem;
+use crate::paint::draw::{circle, rgba, rrect, solid};
+use crate::paint::tiny_skia::{Path, PathBuilder};
+use crate::{Rect, Ui};
+use std::collections::HashMap;
+
+const SIDE: [&str; 4] = ["inicio", "topo", "fim", "baixo"];
+/// How near (points) a drag snaps to an edge, a center or a guide.
+const SNAP: f32 = 8.0;
+const BAR_H: f32 = 34.0;
+
+/// The sizes of the preview ready to pick (the size classes of Android, and full HD).
+const PRESETS: [(&str, f32, f32); 4] = [("Compacta", 360.0, 800.0), ("Média", 700.0, 900.0), ("Expandida", 1280.0, 800.0), ("Full HD", 1920.0, 1080.0)];
+
+/// The palette: groups of (tag, name). `guia-v`/`guia-h` are guides with their orientation.
+pub fn palette() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    vec![
+        (
+            tr!("Disposição"),
+            vec![
+                ("restricoes", tr!("Restrições")),
+                ("coluna", tr!("Coluna")),
+                ("linha", tr!("Linha")),
+                ("grade", tr!("Grade")),
+                ("camadas", tr!("Camadas")),
+                ("painel", tr!("Painel")),
+                ("rolagem", tr!("Rolagem")),
+                ("abas", tr!("Abas")),
+            ],
+        ),
+        (tr!("Ajudantes"), vec![("guia-v", tr!("Guia vertical")), ("guia-h", tr!("Guia horizontal")), ("barreira", tr!("Barreira")), ("fluxo", tr!("Fluxo"))]),
+        (tr!("Texto"), vec![("titulo", tr!("Título")), ("rotulo", tr!("Rótulo")), ("pequeno", tr!("Texto pequeno")), ("paragrafo", tr!("Parágrafo"))]),
+        (
+            tr!("Entrada"),
+            vec![
+                ("botao", tr!("Botão")),
+                ("campo", tr!("Campo")),
+                ("senha", tr!("Senha")),
+                ("busca", tr!("Busca")),
+                ("texto", tr!("Texto longo")),
+                ("caixa", tr!("Caixa de marcar")),
+                ("opcoes", tr!("Opções")),
+                ("menu", tr!("Menu")),
+                ("deslizante", tr!("Deslizante")),
+                ("lista", tr!("Lista")),
+            ],
+        ),
+        (tr!("Outros"), vec![("progresso", tr!("Progresso")), ("separador", tr!("Separador")), ("espaco", tr!("Espaço"))]),
+    ]
+}
+
+/// A change of the Studio for its owner to apply (and keep in the undo). `coalesce`: changes
+/// with the same key in a row are one step of undo (typing in a field, a drag).
+pub struct StudioEdit {
+    pub text: String,
+    pub coalesce: Option<(usize, String)>,
+}
+
+/// Which panels the Studio draws (the split mode shows only the screen and the attributes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Panels {
+    pub left: bool,
+    pub right: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    /// A component of the palette being dragged.
+    New(&'static str),
+    /// A component pressed at a point: it starts to move after a few points.
+    Press(usize, (f32, f32)),
+    /// Moving in a container in flow (column, row…): it goes between the others.
+    Move(usize),
+    /// Moving in a `<restricoes>`: the rect at the press, and the margins and biases then.
+    Free { node: usize, at: (f32, f32), r0: Rect, m0: [f32; 4] },
+    /// The circle of a side being dragged to a target.
+    Anchor { node: usize, slot: usize },
+    /// A press on a circle that has a rule: a click takes the rule out, a drag moves it.
+    AnchorPress { node: usize, slot: usize, at: (f32, f32) },
+    /// A handle of the size: its direction in each axis (-1, 0, 1).
+    Resize { node: usize, dir: (i8, i8), at: (f32, f32), r0: Rect, m0: [f32; 4] },
+    /// The corner of the preview window.
+    Preview { at: (f32, f32), s0: (f32, f32) },
+}
+
+/// Where an anchor being dragged would go.
+#[derive(Clone, Debug)]
+struct Target {
+    /// `pai` or the index of a sibling.
+    who: Option<usize>,
+    side: usize,
+    /// The line to light.
+    line: Rect,
+}
+
+pub struct Studio {
+    src: String,
+    form: Option<Form>,
+    error: Option<FormError>,
+    /// The component selected: where it starts in the text.
+    sel: Option<usize>,
+    drag: Option<Drag>,
+    /// The fields of the attributes for the selection (attribute → text).
+    fields: HashMap<String, String>,
+    fields_for: Option<usize>,
+    filter: String,
+    palette_filter: String,
+    /// The size of the preview window (None: the size in the file).
+    preview: Option<(f32, f32)>,
+    pub testing: bool,
+    /// The height the screen used in the last frame (the window follows it without `altura`).
+    content_h: f32,
+    out: Option<StudioEdit>,
+    insp_scroll: f32,
+    insp_h: f32,
+    left_scroll: f32,
+    left_h: f32,
+    /// A message for the owner to show ("Salvo." and the like come from it).
+    pub notice: Option<String>,
+    rtl: bool,
+    tree_scroll: f32,
+    /// The height of the box of the rules in the last frame.
+    rules_h_last: f32,
+}
+
+impl Default for Studio {
+    fn default() -> Self {
+        Studio::new()
+    }
+}
+
+/// A color with another alpha.
+fn fade(c: crate::paint::Color, a: u8) -> crate::paint::Color {
+    let u = c.to_color_u8();
+    rgba(u.red(), u.green(), u.blue(), a)
+}
+
+fn preset_name(k: usize) -> &'static str {
+    match k {
+        0 => tr!("Compacta"),
+        1 => tr!("Média"),
+        2 => tr!("Expandida"),
+        _ => tr!("Full HD"),
+    }
+}
+
+fn seg(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    pb.finish()
+}
+
+fn num(n: &Node, k: &str) -> Option<f32> {
+    n.attr(k).and_then(|v| v.trim().parse().ok())
+}
+
+/// The margin of a side as the engine reads it (`margem-topo`, else `margem-v`, else `margem`).
+fn margin_of(n: &Node, slot: usize) -> f32 {
+    let alias = match slot {
+        0 => Some("margem-esquerda"),
+        2 => Some("margem-direita"),
+        _ => None,
+    };
+    num(n, &format!("margem-{}", SIDE[slot]))
+        .or_else(|| alias.and_then(|a| num(n, a)))
+        .or_else(|| num(n, if slot % 2 == 0 { "margem-h" } else { "margem-v" }))
+        .or_else(|| if matches!(n.tag.as_str(), "tela" | "painel") { None } else { num(n, "margem") })
+        .unwrap_or(0.0)
+}
+
+fn padding_of(n: &Node) -> [f32; 4] {
+    let mut p = if n.tag == "tela" { [20.0; 4] } else { [0.0; 4] };
+    let mut read = |base: &str| {
+        if let Some(v) = num(n, base) {
+            p = [v; 4];
+        }
+        if let Some(v) = num(n, &format!("{base}-h")) {
+            p[0] = v;
+            p[2] = v;
+        }
+        if let Some(v) = num(n, &format!("{base}-v")) {
+            p[1] = v;
+            p[3] = v;
+        }
+        for (k, s) in SIDE.iter().enumerate() {
+            if let Some(v) = num(n, &format!("{base}-{s}")) {
+                p[k] = v;
+            }
+        }
+    };
+    if matches!(n.tag.as_str(), "tela" | "painel") {
+        read("margem");
+    }
+    read("recuo");
+    p
+}
+
+/// The attribute of the anchor of a side, if any (`inicio`, or its alias `esquerda`).
+fn anchor_attr(n: &Node, slot: usize) -> Option<&'static str> {
+    let names: &[&'static str] = match slot {
+        0 => &["inicio", "esquerda"],
+        1 => &["topo"],
+        2 => &["fim", "direita"],
+        _ => &["baixo"],
+    };
+    names.iter().copied().find(|k| n.attr(k).is_some())
+}
+
+/// The anchor of a side: the target (`pai` or an id) and the side of the target.
+fn anchor_of(n: &Node, slot: usize) -> Option<(String, usize)> {
+    let v = n.attr(anchor_attr(n, slot)?)?.trim();
+    let (who, side) = match v.split_once('.') {
+        Some((w, s)) => (w.trim(), Some(s.trim())),
+        None => (v, None),
+    };
+    let side = match side {
+        None => slot,
+        Some("inicio" | "esquerda") => 0,
+        Some("topo") => 1,
+        Some("fim" | "direita") => 2,
+        Some("baixo") => 3,
+        Some(_) => return None,
+    };
+    Some((who.to_string(), side))
+}
+
+impl Studio {
+    pub fn new() -> Self {
+        Studio {
+            src: String::new(),
+            form: None,
+            error: None,
+            sel: None,
+            drag: None,
+            fields: HashMap::new(),
+            fields_for: None,
+            filter: String::new(),
+            palette_filter: String::new(),
+            preview: None,
+            testing: false,
+            content_h: 0.0,
+            out: None,
+            insp_scroll: 0.0,
+            insp_h: 0.0,
+            left_scroll: 0.0,
+            left_h: 0.0,
+            notice: None,
+            rtl: false,
+            tree_scroll: 0.0,
+            rules_h_last: 150.0,
+        }
+    }
+
+    /// The text changed (an undo, the code editor, the disk): it is read again.
+    pub fn sync(&mut self, src: &str) {
+        if src != self.src || (self.form.is_none() && self.error.is_none()) {
+            self.src = src.to_string();
+            self.reparse();
+            if self.sel_index().is_none() {
+                self.sel = None;
+            }
+        }
+    }
+
+    fn reparse(&mut self) {
+        match Form::parse(&self.src) {
+            Ok(mut f) => {
+                f.set_design(!self.testing);
+                f.set_rtl(self.rtl);
+                self.form = Some(f);
+                self.error = None;
+            }
+            Err(e) => {
+                self.form = None;
+                self.error = Some(e);
+            }
+        }
+        self.fields_for = None;
+    }
+
+    pub fn set_testing(&mut self, on: bool) {
+        if on != self.testing {
+            self.testing = on;
+            self.drag = None;
+            self.reparse();
+        }
+    }
+
+    pub fn error(&self) -> Option<&FormError> {
+        self.error.as_ref()
+    }
+
+    pub fn form(&self) -> Option<&Form> {
+        self.form.as_ref()
+    }
+
+    fn sel_index(&self) -> Option<usize> {
+        let f = self.form.as_ref()?;
+        let s = self.sel?;
+        f.nodes().iter().position(|n| n.start == s)
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.sel_index().is_some_and(|i| i != 0)
+    }
+
+    pub fn deselect(&mut self) {
+        self.sel = None;
+        self.drag = None;
+    }
+
+    /// A new text: the Studio reads it at once (the next frame already shows it) and gives it to
+    /// the owner. `keep`: the node (by index) to stay selected, when the edit only changed
+    /// attributes; `start`: where the selected node starts in the new text.
+    fn emit(&mut self, text: String, coalesce: Option<(usize, String)>, keep: Option<usize>, start: Option<usize>) {
+        if text == self.src {
+            return;
+        }
+        self.src = text.clone();
+        self.reparse();
+        if let Some(i) = keep {
+            self.sel = self.form.as_ref().and_then(|f| f.nodes().get(i)).map(|n| n.start);
+        } else if start.is_some() {
+            self.sel = start;
+        }
+        if self.sel_index().is_none() {
+            self.sel = None;
+        }
+        self.fields_for = None;
+        self.out = Some(StudioEdit { text, coalesce });
+    }
+
+    fn set_attrs(&mut self, changes: Vec<(usize, &str, String)>, coalesce: Option<(usize, String)>) {
+        let Some(f) = &self.form else { return };
+        if changes.is_empty() {
+            return;
+        }
+        let keep = self.sel_index();
+        let t = edit::set_many(&self.src, f, &changes);
+        self.emit(t, coalesce, keep, None);
+    }
+
+    /// Where the selection's new component goes: inside it when it is a container, after it
+    /// otherwise, at the end of the screen without a selection.
+    fn drop_for_click(&self) -> Drop {
+        let (Some(f), Some(i)) = (self.form.as_ref(), self.sel_index()) else {
+            let n = self.form.as_ref().map_or(0, |f| f.nodes()[0].children.len());
+            return Drop { parent: 0, index: n };
+        };
+        let n = &f.nodes()[i];
+        if is_container(&n.tag) {
+            return Drop { parent: i, index: n.children.len() };
+        }
+        let p = n.parent.unwrap_or(0);
+        let pos = f.nodes()[p].children.iter().position(|c| *c == i).map_or(0, |k| k + 1);
+        Drop { parent: p, index: pos }
+    }
+
+    /// Puts a new component; in a `<restricoes>`, at the point `at` (with its rules to the
+    /// parent, as the autoconnect of Android Studio).
+    fn insert(&mut self, tag: &str, drop: Drop, at: Option<(f32, f32)>) {
+        let Some(f) = &self.form else { return };
+        let e = edit::insert(&self.src, f, drop, &edit::snippet(tag));
+        let parent_is_constraint = f.nodes()[drop.parent].tag == "restricoes";
+        let content = self.content_rect(drop.parent);
+        let mut text = e.text;
+        let mut start = e.start;
+        if parent_is_constraint && !matches!(tag, "guia-v" | "guia-h" | "barreira" | "fluxo") {
+            if let (Ok(nf), Some(c)) = (Form::parse(&text), content) {
+                if let Some(i) = nf.nodes().iter().position(|n| n.start == start) {
+                    let (x, y) = at.unwrap_or((c.x + 16.0, c.y + 16.0));
+                    let mx = (x - c.x).max(0.0).round();
+                    let my = (y - c.y).max(0.0).round();
+                    let ch = vec![(i, "topo", "pai.topo".to_string()), (i, "inicio", "pai.inicio".to_string()), (i, "margem-topo", my.to_string()), (i, "margem-inicio", mx.to_string())];
+                    text = edit::set_many(&text, &nf, &ch);
+                    start = nf.nodes()[i].start;
+                }
+            }
+        }
+        self.emit(text, None, None, Some(start));
+    }
+
+    pub fn delete_sel(&mut self) {
+        let (Some(f), Some(i)) = (self.form.as_ref(), self.sel_index()) else { return };
+        if i == 0 {
+            return;
+        }
+        if let Some(t) = edit::remove(&self.src, f, i) {
+            self.emit(t, None, None, None);
+            self.sel = None;
+        }
+    }
+
+    /// The rect of a node in the last frame.
+    fn rect(&self, i: usize) -> Option<Rect> {
+        self.form.as_ref()?.rects().iter().find(|(k, _)| *k == i).map(|(_, r)| *r)
+    }
+
+    /// The area of a container without its padding (where the rules to `pai` go).
+    fn content_rect(&self, i: usize) -> Option<Rect> {
+        let r = self.rect(i)?;
+        let p = padding_of(&self.form.as_ref()?.nodes()[i]);
+        Some(Rect::new(r.x + p[0], r.y + p[1], (r.w - p[0] - p[2]).max(0.0), (r.h - p[1] - p[3]).max(0.0)))
+    }
+
+    fn sibling(&self, parent: usize, id: &str) -> Option<usize> {
+        let f = self.form.as_ref()?;
+        f.nodes()[parent].children.iter().copied().find(|&c| f.nodes()[c].attr("id") == Some(id))
+    }
+
+    /// The position of a side of the target of an anchor.
+    fn edge_of(&self, parent: usize, who: Option<usize>, side: usize) -> Option<f32> {
+        let r = match who {
+            None => self.content_rect(parent)?,
+            Some(j) => self.rect(j)?,
+        };
+        Some(match side {
+            0 => r.x,
+            1 => r.y,
+            2 => r.x + r.w,
+            _ => r.y + r.h,
+        })
+    }
+
+    fn who(&self, parent: usize, name: &str) -> Option<Option<usize>> {
+        if name == "pai" { Some(None) } else { self.sibling(parent, name).map(Some) }
+    }
+
+    /// The id of a node, made (and put in the text) when it has none.
+    fn id_for(&self, j: usize, changes: &mut Vec<(usize, &'static str, String)>) -> String {
+        let f = self.form.as_ref().unwrap();
+        if let Some(id) = f.nodes()[j].attr("id") {
+            return id.to_string();
+        }
+        if let Some((_, _, v)) = changes.iter().find(|(k, a, _)| *k == j && *a == "id") {
+            return v.clone();
+        }
+        let tag = &f.nodes()[j].tag;
+        let taken = |s: &str| f.nodes().iter().any(|n| n.attr("id") == Some(s)) || changes.iter().any(|(_, a, v)| *a == "id" && v == s);
+        let mut n = 1;
+        let id = loop {
+            let c = format!("{tag}{n}");
+            if !taken(&c) {
+                break c;
+            }
+            n += 1;
+        };
+        changes.push((j, "id", id.clone()));
+        id
+    }
+
+    /// The changes that make the rule of the side `slot` of `i` go to `t`, keeping `i` where it is.
+    fn link(&self, i: usize, slot: usize, t: &Target) -> Vec<(usize, &'static str, String)> {
+        let f = self.form.as_ref().unwrap();
+        let n = &f.nodes()[i];
+        let parent = n.parent.unwrap_or(0);
+        let Some(r) = self.rect(i) else { return Vec::new() };
+        let Some(edge) = self.edge_of(parent, t.who, t.side) else { return Vec::new() };
+        let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
+        let who = match t.who {
+            None => "pai".to_string(),
+            Some(j) => self.id_for(j, &mut ch),
+        };
+        let a = slot % 2;
+        // An alias of the side (`esquerda`) goes out, so the new rule is the one that counts.
+        if let Some(old) = anchor_attr(n, slot) {
+            if old != SIDE[slot] {
+                ch.push((i, old, String::new()));
+            }
+        }
+        ch.push((i, SIDE[slot], format!("{who}.{}", SIDE[t.side])));
+        let (start, len) = if a == 0 { (r.x, r.w) } else { (r.y, r.h) };
+        let opposite = (slot + 2) % 4;
+        let margin_key = |s: usize| -> &'static str { ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][s] };
+        match anchor_of(n, opposite).and_then(|(w, s)| Some((self.who(parent, &w)?, s))) {
+            Some((ow, os)) => {
+                // Held between two: the margin of the new side is 0, the bias keeps the place.
+                let oedge = self.edge_of(parent, ow, os).unwrap_or(edge);
+                let (lo, hi) = if slot < 2 { (edge, oedge - margin_of(n, opposite)) } else { (oedge + margin_of(n, opposite), edge) };
+                let free = hi - lo - len;
+                ch.push((i, margin_key(slot), String::new()));
+                if free > 0.5 {
+                    let b = ((start - lo) / free).clamp(0.0, 1.0);
+                    ch.push((i, if a == 0 { "vies-h" } else { "vies-v" }, format!("{:.2}", b).trim_end_matches('0').trim_end_matches('.').to_string()));
+                }
+            }
+            None => {
+                let d = if slot < 2 { start - edge } else { edge - (start + len) };
+                let d = d.max(0.0).round();
+                ch.push((i, margin_key(slot), if d == 0.0 { String::new() } else { d.to_string() }));
+            }
+        }
+        ch
+    }
+
+    /// The changes that take the rule of a side out.
+    fn unlink(&self, i: usize, slot: usize) -> Vec<(usize, &'static str, String)> {
+        let n = &self.form.as_ref().unwrap().nodes()[i];
+        let mut ch = Vec::new();
+        if let Some(k) = anchor_attr(n, slot) {
+            ch.push((i, k, String::new()));
+        }
+        ch.push((i, ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][slot], String::new()));
+        ch.push((i, if slot % 2 == 0 { "vies-h" } else { "vies-v" }, String::new()));
+        ch
+    }
+
+    /// The changes that put `i` at `pos` in the axis `a` (a drag): the margin of its rule, its
+    /// bias between two, or a new rule to the parent when it has none.
+    fn place(&self, i: usize, a: usize, pos: f32, size: f32, m0: [f32; 4], ch: &mut Vec<(usize, &'static str, String)>) {
+        let f = self.form.as_ref().unwrap();
+        let n = &f.nodes()[i];
+        let parent = n.parent.unwrap_or(0);
+        let s = anchor_of(n, a).and_then(|(w, sd)| Some((self.who(parent, &w)?, sd)));
+        let e = anchor_of(n, a + 2).and_then(|(w, sd)| Some((self.who(parent, &w)?, sd)));
+        let mk = |s: usize| -> &'static str { ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][s] };
+        let fmt = |v: f32| v.round().to_string();
+        match (s, e) {
+            (Some((sw, ss)), Some((ew, es))) => {
+                let lo = self.edge_of(parent, sw, ss).unwrap_or(0.0) + m0[a];
+                let hi = self.edge_of(parent, ew, es).unwrap_or(0.0) - m0[a + 2];
+                let free = hi - lo - size;
+                if free > 0.5 {
+                    let b = ((pos - lo) / free).clamp(0.0, 1.0);
+                    ch.push((i, if a == 0 { "vies-h" } else { "vies-v" }, format!("{:.2}", b)));
+                }
+            }
+            (Some((sw, ss)), None) => {
+                let edge = self.edge_of(parent, sw, ss).unwrap_or(0.0);
+                ch.push((i, mk(a), fmt(pos - edge)));
+            }
+            (None, Some((ew, es))) => {
+                let edge = self.edge_of(parent, ew, es).unwrap_or(0.0);
+                ch.push((i, mk(a + 2), fmt(edge - pos - size)));
+            }
+            (None, None) => {
+                if let Some(c) = self.content_rect(parent) {
+                    let edge = if a == 0 { c.x } else { c.y };
+                    ch.push((i, SIDE[a], format!("pai.{}", SIDE[a])));
+                    ch.push((i, mk(a), fmt((pos - edge).max(0.0))));
+                }
+            }
+        }
+    }
+
+    /// Infer the rules: each component of a `<restricoes>` without a rule in an axis gets one, to
+    /// the nearest neighbor before it in that axis (or the parent), with the margin of now.
+    /// `only`: just this component.
+    pub fn infer(&mut self, only: Option<usize>) {
+        let Some(f) = &self.form else { return };
+        let nodes = f.nodes().to_vec();
+        let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
+        for (p, pn) in nodes.iter().enumerate() {
+            if pn.tag != "restricoes" {
+                continue;
+            }
+            let Some(c) = self.content_rect(p) else { continue };
+            for &k in &pn.children {
+                if only.is_some_and(|o| o != k) || matches!(nodes[k].tag.as_str(), "guia" | "barreira" | "grupo" | "fluxo") {
+                    continue;
+                }
+                let Some(r) = self.rect(k) else { continue };
+                for a in 0..2 {
+                    if anchor_attr(&nodes[k], a).is_some() || anchor_attr(&nodes[k], a + 2).is_some() || (a == 1 && nodes[k].attr("base").is_some()) {
+                        continue;
+                    }
+                    let (start, cstart) = if a == 0 { (r.x, c.x) } else { (r.y, c.y) };
+                    // The nearest one before, overlapping in the other axis.
+                    let mut best: Option<(usize, f32)> = None;
+                    for &j in &pn.children {
+                        if j == k || matches!(nodes[j].tag.as_str(), "guia" | "barreira" | "grupo" | "fluxo") {
+                            continue;
+                        }
+                        let Some(q) = self.rect(j) else { continue };
+                        let (end, overlap) = if a == 0 { (q.x + q.w, q.y < r.y + r.h && r.y < q.y + q.h) } else { (q.y + q.h, q.x < r.x + r.w && r.x < q.x + q.w) };
+                        let d = start - end;
+                        if overlap && d >= -0.5 && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((j, d));
+                        }
+                    }
+                    let mk = ["margem-inicio", "margem-topo"][a];
+                    match best {
+                        Some((j, d)) if d < start - cstart => {
+                            let id = self.id_for(j, &mut ch);
+                            ch.push((k, SIDE[a], format!("{id}.{}", SIDE[a + 2])));
+                            ch.push((k, mk, d.max(0.0).round().to_string()));
+                        }
+                        _ => {
+                            ch.push((k, SIDE[a], format!("pai.{}", SIDE[a])));
+                            ch.push((k, mk, (start - cstart).max(0.0).round().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if ch.is_empty() {
+            self.notice = Some(tr!("Todos os componentes já têm regras.").to_string());
+        }
+        self.set_attrs(ch, None);
+    }
+
+    /// Draws the Studio in `r`. Gives the edit of the frame, if any.
+    pub fn show(&mut self, ui: &mut Ui, r: Rect, src: &str, panels: Panels) -> Option<StudioEdit> {
+        self.sync(src);
+        let lw = if panels.left { 210.0 } else { 0.0 };
+        let rw = if panels.right { 300.0 } else { 0.0 };
+        let canvas = Rect::new(r.x + lw, r.y, r.w - lw - rw, r.h);
+        if panels.left {
+            self.left(ui, Rect::new(r.x, r.y, lw, r.h));
+        }
+        self.canvas(ui, canvas);
+        if panels.right {
+            let ir = Rect::new(r.x + r.w - rw, r.y, rw, r.h);
+            ui.unreserved(|ui| self.inspector(ui, ir));
+        }
+        // The component being dragged from the palette, beside the pointer.
+        if let Some(Drag::New(tag)) = self.drag {
+            let p = ui.pointer();
+            let label = format!("<{tag}>");
+            let tw = ui.fonts.measure(&label, 12.0, false);
+            ui.c.fill(rrect(p.0 + 12.0, p.1 + 8.0, tw + 16.0, 22.0, 5.0), &solid(ui.theme.accent));
+            ui.fonts.draw(ui.c, &label, p.0 + 20.0, p.1 + 23.0, 12.0, false, rgba(255, 255, 255, 255));
+            ui.redraw = true;
+            if ui.mouse_released() {
+                self.drag = None;
+            }
+        }
+        if self.drag.is_some() {
+            ui.redraw = true;
+        }
+        if ui.mouse_released() && !matches!(self.drag, Some(Drag::New(_))) {
+            self.drag = None;
+        }
+        self.out.take()
+    }
+
+    // ---- the left: the palette and the tree ----
+
+    fn left(&mut self, ui: &mut Ui, r: Rect) {
+        let t = ui.theme.clone();
+        ui.c.fill_rect(r.x, r.y, r.w, r.h, &solid(t.list_bg));
+        ui.c.fill_rect(r.x + r.w - 1.0, r.y, 1.0, r.h, &solid(t.separator));
+        // The palette above, with a search; the tree below.
+        let tree_h = (r.h * 0.38).max(140.0);
+        let pr = Rect::new(r.x, r.y, r.w, r.h - tree_h);
+        ui.area(Rect::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 24.0), |ui| {
+            ui.search_field(&mut self.palette_filter, tr!("Buscar componente"), r.w - 16.0);
+        });
+        let body = Rect::new(pr.x, pr.y + 38.0, pr.w, pr.h - 38.0);
+        let mut add = None;
+        let filter = self.palette_filter.to_lowercase();
+        let mut off = self.left_scroll;
+        let content = self.left_h;
+        let mut used = 0.0;
+        let testing = self.testing;
+        let mut start_drag = None;
+        ui.scroll_view(body, &mut off, content, |ui| {
+            let (x0, y0) = ui.cursor();
+            let mut y = y0;
+            for (group, items) in palette() {
+                let items: Vec<_> = items.into_iter().filter(|(tag, name)| filter.is_empty() || name.to_lowercase().contains(&filter) || tag.contains(&filter)).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                ui.fonts.draw(ui.c, &group.to_uppercase(), x0 + 14.0, y + 12.0, 10.5, true, t.text_dim);
+                y += 18.0;
+                for (tag, name) in items {
+                    let ir = Rect::new(x0 + 6.0, y, body.w - 12.0, 22.0);
+                    let hit = ui.hit(ir);
+                    if hit.hover {
+                        ui.c.fill(rrect(ir.x, ir.y, ir.w, ir.h, 5.0), &solid(rgba(128, 128, 128, 40)));
+                        ui.set_cursor(Cursor::Hand);
+                    }
+                    ui.fonts.draw(ui.c, name, ir.x + 10.0, ir.y + 15.5, 12.5, false, t.text);
+                    let shown = if tag.starts_with("guia") { "guia" } else { tag };
+                    let tw = ui.fonts.measure(shown, 10.5, false);
+                    ui.fonts.draw(ui.c, shown, ir.x + ir.w - tw - 8.0, ir.y + 15.0, 10.5, false, t.text_dim);
+                    if hit.pressed && !testing {
+                        start_drag = Some(tag);
+                    }
+                    if hit.clicked && !testing {
+                        add = Some(tag);
+                    }
+                    y += 22.0;
+                }
+                y += 6.0;
+            }
+            used = y - y0;
+            ui.alloc(body.w, used);
+        });
+        self.left_scroll = off;
+        if (used - self.left_h).abs() > 0.5 {
+            self.left_h = used;
+            ui.redraw = true;
+        }
+        if let Some(tag) = start_drag {
+            self.drag = Some(Drag::New(tag));
+        }
+        // A click (without dragging out of the item): where the selection says.
+        if let Some(tag) = add {
+            if matches!(self.drag, Some(Drag::New(_)) | None) {
+                self.drag = None;
+                let d = self.drop_for_click();
+                self.insert(tag, d, None);
+            }
+        }
+        // The tree of the components.
+        let tr_ = Rect::new(r.x, r.y + r.h - tree_h, r.w, tree_h);
+        ui.c.fill_rect(tr_.x, tr_.y, tr_.w - 1.0, 1.0, &solid(t.separator));
+        ui.fonts.draw(ui.c, &tr!("Árvore").to_uppercase(), tr_.x + 14.0, tr_.y + 18.0, 10.5, true, t.text_dim);
+        let Some(f) = &self.form else { return };
+        let nodes = f.nodes().to_vec();
+        let problems = self.problem_nodes();
+        let sel = self.sel_index();
+        let mut rows = Vec::new();
+        fn walk(nodes: &[Node], i: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
+            out.push((i, depth));
+            for &c in &nodes[i].children {
+                walk(nodes, c, depth + 1, out);
+            }
+        }
+        walk(&nodes, 0, 0, &mut rows);
+        let area = Rect::new(tr_.x, tr_.y + 26.0, tr_.w - 1.0, tr_.h - 26.0);
+        let mut off = self.tree_scroll_get();
+        let mut pick = None;
+        ui.scroll_view(area, &mut off, rows.len() as f32 * 20.0, |ui| {
+            let (x0, y0) = ui.cursor();
+            for (k, &(i, depth)) in rows.iter().enumerate() {
+                let rr = Rect::new(x0, y0 + k as f32 * 20.0, area.w, 20.0);
+                let hit = ui.hit(rr);
+                if Some(i) == sel {
+                    ui.c.fill_rect(rr.x, rr.y, rr.w, rr.h, &solid(t.accent));
+                } else if hit.hover {
+                    ui.c.fill_rect(rr.x, rr.y, rr.w, rr.h, &solid(rgba(128, 128, 128, 40)));
+                }
+                let n = &nodes[i];
+                let fg = if Some(i) == sel { rgba(255, 255, 255, 255) } else { t.text };
+                let dim = if Some(i) == sel { rgba(235, 235, 255, 255) } else { t.text_dim };
+                let x = rr.x + 12.0 + depth as f32 * 14.0;
+                ui.fonts.draw(ui.c, &n.tag, x, rr.y + 14.0, 12.0, false, fg);
+                let tw = ui.fonts.measure(&n.tag, 12.0, false);
+                let extra = n.attr("id").map(|s| s.to_string()).or_else(|| n.attr("texto").map(|s| format!("\"{s}\""))).unwrap_or_default();
+                let extra = ui.fonts.ellipsize(&extra, 11.0, false, (rr.x + rr.w - x - tw - 30.0).max(0.0));
+                ui.fonts.draw(ui.c, &extra, x + tw + 6.0, rr.y + 14.0, 11.0, false, dim);
+                if problems.contains(&i) {
+                    ui.c.fill(circle(rr.x + rr.w - 12.0, rr.y + 10.0, 4.5), &solid(rgba(230, 160, 20, 255)));
+                }
+                ui.alloc(area.w, 20.0);
+                if hit.pressed {
+                    pick = Some(n.start);
+                }
+            }
+        });
+        self.tree_scroll_set(off);
+        if let Some(s) = pick {
+            self.sel = Some(s);
+            ui.drop_focus();
+        }
+    }
+
+    fn tree_scroll_get(&self) -> f32 {
+        self.tree_scroll
+    }
+    fn tree_scroll_set(&mut self, v: f32) {
+        self.tree_scroll = v;
+    }
+
+    /// The nodes with a warning (a rule missing, a cycle, an unknown id).
+    fn problem_nodes(&self) -> Vec<usize> {
+        let Some(f) = &self.form else { return Vec::new() };
+        let mut v: Vec<usize> = f
+            .layout_problems()
+            .iter()
+            .map(|p| match p {
+                Problem::Cycle { node, .. } | Problem::NoAnchors { node, .. } => *node,
+            })
+            .collect();
+        for p in f.build_problems() {
+            use crate::layout::build::BuildProblem as B;
+            v.push(match p {
+                B::UnknownId { node, .. } | B::DuplicateId { node, .. } | B::BadValue { node, .. } | B::WrongAxis { node, .. } => *node,
+            });
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The warnings, in words, with the node and whether "Infer" fixes it.
+    fn warnings(&self) -> Vec<(usize, String, bool)> {
+        let Some(f) = &self.form else { return Vec::new() };
+        let name = |i: usize| {
+            let n = &f.nodes()[i];
+            match n.attr("id") {
+                Some(id) => format!("<{}> \"{id}\"", n.tag),
+                None => format!("<{}>", n.tag),
+            }
+        };
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for p in f.layout_problems() {
+            match p {
+                Problem::NoAnchors { node, axis } => {
+                    if seen.contains(&(*node, *axis)) {
+                        continue;
+                    }
+                    seen.push((*node, *axis));
+                    let m = if *axis == 0 { tr!("{} não tem regra na horizontal: no app ele fica no começo.", name(*node)) } else { tr!("{} não tem regra na vertical: no app ele fica no topo.", name(*node)) };
+                    out.push((*node, m.to_string(), true));
+                }
+                Problem::Cycle { node, .. } => out.push((*node, tr!("As regras de {} dão uma volta (um depende do outro).", name(*node)).to_string(), false)),
+            }
+        }
+        for p in f.build_problems() {
+            use crate::layout::build::BuildProblem as B;
+            let (node, m) = match p {
+                B::UnknownId { node, attr, id } => (*node, tr!("{}: \"{}\" em {} não é um vizinho.", name(*node), id, attr).to_string()),
+                B::DuplicateId { node, id } => (*node, tr!("O id \"{}\" se repete.", id).to_string()),
+                B::BadValue { node, attr, value } => (*node, tr!("{}: o valor \"{}\" de {} não vale.", name(*node), value, attr).to_string()),
+                B::WrongAxis { node, attr } => (*node, tr!("{}: a regra {} aponta para um lado do outro eixo.", name(*node), attr).to_string()),
+            };
+            out.push((node, m, false));
+        }
+        out
+    }
+
+    // ---- the screen ----
+
+    /// The window around the screen, as the app will have it; gives the area of the screen.
+    fn window(&self, ui: &mut Ui, r: Rect, title: &str, w: f32, h: f32) -> (Rect, Rect) {
+        let t = ui.theme.clone();
+        let bar = 26.0;
+        let ww = w.min(r.w - 40.0).max(160.0);
+        let wh = (h + bar).min(r.h - 40.0).max(80.0);
+        let wr = Rect::new((r.x + (r.w - ww) / 2.0).round().max(r.x + 20.0), (r.y + 20.0).round(), ww, wh);
+        ui.c.fill(rrect(wr.x + 2.0, wr.y + 4.0, wr.w, wr.h, 9.0), &solid(rgba(0, 0, 0, 40)));
+        ui.c.fill(rrect(wr.x, wr.y, wr.w, wr.h, 8.0), &solid(t.body_a));
+        ui.c.stroke(rrect(wr.x + 0.5, wr.y + 0.5, wr.w - 1.0, wr.h - 1.0, 8.0), &solid(t.separator), 1.0);
+        ui.c.fill_rect(wr.x + 1.0, wr.y + bar, wr.w - 2.0, 1.0, &solid(t.separator));
+        for (i, c) in [t.close, t.minimize, t.zoom].iter().enumerate() {
+            ui.c.fill(circle(wr.x + 16.0 + i as f32 * 18.0, wr.y + bar / 2.0, 5.5), &solid(*c));
+        }
+        let title = ui.fonts.ellipsize(title, 12.5, true, wr.w - 140.0);
+        let tw = ui.fonts.measure(&title, 12.5, true);
+        ui.fonts.draw(ui.c, &title, wr.x + (wr.w - tw) / 2.0, wr.y + 17.0, 12.5, true, t.title_text);
+        (Rect::new(wr.x + 1.0, wr.y + bar + 1.0, wr.w - 2.0, wr.h - bar - 2.0), wr)
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, r: Rect, size: (f32, f32), from_file: Option<(f32, f32)>) {
+        let t = ui.theme.clone();
+        ui.c.fill_rect(r.x, r.y + r.h - 1.0, r.w, 1.0, &solid(t.separator));
+        let mut names: Vec<String> = vec![match from_file {
+            Some((w, h)) => tr!("Do arquivo ({} × {})", w, h).to_string(),
+            None => tr!("Do arquivo").to_string(),
+        }];
+        names.extend(PRESETS.iter().enumerate().map(|(k, (_, w, h))| format!("{} ({} × {})", preset_name(k), w, h)));
+        let mut pick = match self.preview {
+            None => 0,
+            Some(s) => PRESETS.iter().position(|(_, w, h)| (*w, *h) == s).map_or(usize::MAX, |k| k + 1),
+        };
+        let was = pick;
+        if pick == usize::MAX {
+            names.push(tr!("{} × {} (arrastado)", size.0.round(), size.1.round()).to_string());
+            pick = names.len() - 1;
+        }
+        let mut infer = false;
+        let mut rtl = self.rtl;
+        ui.area(Rect::new(r.x + 10.0, r.y + 6.0, r.w - 20.0, 24.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing(8.0);
+                ui.popup(&mut pick, &names, if r.w > 640.0 { 230.0 } else { 170.0 });
+                if !self.testing {
+                    if ui.small_button(tr!("Inferir regras")) {
+                        infer = true;
+                    }
+                }
+                // Without room (the split mode), the shorter name.
+                ui.checkbox(&mut rtl, if r.w > 640.0 { tr!("Direita para a esquerda") } else { tr!("RTL") });
+            });
+        });
+        if pick != was && !(was == usize::MAX && pick == names.len() - 1) {
+            self.preview = if pick == 0 { None } else { PRESETS.get(pick - 1).map(|(_, w, h)| (*w, *h)) };
+        }
+        if rtl != self.rtl {
+            self.rtl = rtl;
+            if let Some(f) = self.form.as_mut() {
+                f.set_rtl(rtl);
+            }
+        }
+        if infer {
+            self.infer(None);
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut Ui, r: Rect) {
+        let t = ui.theme.clone();
+        ui.c.fill_rect(r.x, r.y, r.w, r.h, &solid(if t.dark { rgba(28, 28, 31, 255) } else { rgba(226, 227, 231, 255) }));
+        if let Some(e) = &self.error {
+            // The message of the parser ends with the place again ("… at 16:3"): once is enough.
+            let m = e.msg.strip_suffix(&format!(" at {}:{}", e.line, e.col)).unwrap_or(&e.msg);
+            let msg = tr!("O XML tem um erro na linha {}, coluna {}: {}", e.line, e.col, m).to_string();
+            ui.area(Rect::new(r.x + 30.0, r.y + 30.0, r.w - 60.0, 120.0), |ui| {
+                ui.heading(tr!("A tela não abre"));
+                ui.small_wrapped(&msg);
+            });
+            return;
+        }
+        let Some(form) = self.form.as_ref() else { return };
+        let root = &form.nodes()[0];
+        let file = num(root, "largura").zip(num(root, "altura"));
+        // Without a height in the file, the window follows the screen; with a `<restricoes>` that
+        // fills it, that would be circular: a height like the one of a new screen, then.
+        let fills = form.nodes().iter().any(|n| matches!(n.tag.as_str(), "restricoes" | "camadas") && matches!(n.attr("altura").map(str::trim), Some("preencher" | "*")) || n.attr("altura").is_some_and(|v| v.trim().ends_with('%')));
+        let natural_h = if fills { 480.0 } else { self.content_h.max(120.0) };
+        let (w, h) = self.preview.unwrap_or_else(|| (num(root, "largura").unwrap_or(480.0), num(root, "altura").unwrap_or(natural_h)));
+        let title = form.title().to_string();
+        self.top_bar(ui, Rect::new(r.x, r.y, r.w, BAR_H), (w, h), file);
+        let warns = if self.testing { Vec::new() } else { self.warnings() };
+        let warn_h = if warns.is_empty() { 0.0 } else { (warns.len().min(4) as f32 * 22.0 + 12.0).min(100.0) };
+        let area = Rect::new(r.x, r.y + BAR_H, r.w, r.h - BAR_H - warn_h);
+        let (body, frame) = self.window(ui, area, &title, w, h);
+        let sc = ui.c.scale;
+        let old_clip = ui.c.clip();
+        let mut clip = [(body.x * sc).round() as i32, (body.y * sc).round() as i32, ((body.x + body.w) * sc).round() as i32, ((body.y + body.h) * sc).round() as i32];
+        if let Some(o) = old_clip {
+            clip = [clip[0].max(o[0]), clip[1].max(o[1]), clip[2].min(o[2]), clip[3].min(o[3])];
+        }
+        let p = ui.pointer();
+        let over = body.contains(p);
+        let testing = self.testing;
+        let form = self.form.as_mut().unwrap();
+        form.set_fill_height(Some(body.h));
+        if !testing {
+            // The screen does not take the mouse while it is designed: the designer takes it.
+            ui.reserve(body);
+        }
+        ui.c.set_clip(Some(clip));
+        let (_, ch) = ui.area_size(body, |ui| form.show(ui));
+        ui.c.set_clip(old_clip);
+        if (ch - self.content_h).abs() > 0.5 {
+            self.content_h = ch;
+            ui.redraw = true;
+        }
+        // The corner of the window: its size (only the preview, not the file).
+        let grip = Rect::new(frame.x + frame.w - 14.0, frame.y + frame.h - 14.0, 14.0, 14.0);
+        for k in 0..3 {
+            let o = 4.0 + k as f32 * 3.5;
+            ui.c.stroke(seg(grip.x + grip.w - 2.0, grip.y + o, grip.x + o, grip.y + grip.h - 2.0), &solid(rgba(120, 120, 126, 200)), 1.0);
+        }
+        let on_grip = grip.contains(p);
+        if on_grip || matches!(self.drag, Some(Drag::Preview { .. })) {
+            ui.set_cursor(Cursor::Hand);
+        }
+        if ui.mouse_pressed() && on_grip && self.drag.is_none() {
+            self.drag = Some(Drag::Preview { at: p, s0: (w, h) });
+        }
+        if let Some(Drag::Preview { at, s0 }) = self.drag {
+            // The window is centered: half of the move on each side.
+            let nw = (s0.0 + 2.0 * (p.0 - at.0)).round().max(200.0);
+            let nh = (s0.1 + (p.1 - at.1)).round().max(120.0);
+            self.preview = Some((nw, nh));
+        }
+        if !warns.is_empty() {
+            self.warnings_ui(ui, Rect::new(r.x, r.y + r.h - warn_h, r.w, warn_h), &warns);
+        }
+        if testing {
+            return;
+        }
+        self.edit_layer(ui, body, over);
+    }
+
+    fn warnings_ui(&mut self, ui: &mut Ui, r: Rect, warns: &[(usize, String, bool)]) {
+        let t = ui.theme.clone();
+        ui.c.fill_rect(r.x, r.y, r.w, r.h, &solid(if t.dark { rgba(48, 40, 20, 255) } else { rgba(255, 246, 220, 255) }));
+        ui.c.fill_rect(r.x, r.y, r.w, 1.0, &solid(t.separator));
+        let mut fix = None;
+        let mut pick = None;
+        let mut off = 0.0;
+        ui.scroll_view(Rect::new(r.x, r.y + 6.0, r.w, r.h - 6.0), &mut off, warns.len() as f32 * 22.0, |ui| {
+            let (x0, y0) = ui.cursor();
+            for (k, (node, msg, fixable)) in warns.iter().enumerate() {
+                let y = y0 + k as f32 * 22.0;
+                ui.c.fill(circle(x0 + 16.0, y + 10.0, 4.5), &solid(rgba(230, 160, 20, 255)));
+                let room = r.w - 40.0 - if *fixable { 90.0 } else { 0.0 };
+                let m = ui.fonts.ellipsize(msg, 11.5, false, room);
+                let hit = ui.hit(Rect::new(x0 + 26.0, y, room, 20.0));
+                ui.fonts.draw(ui.c, &m, x0 + 26.0, y + 14.0, 11.5, false, t.text);
+                if hit.clicked {
+                    pick = Some(*node);
+                }
+                if *fixable {
+                    let mut f = false;
+                    ui.area(Rect::new(x0 + r.w - 100.0, y, 86.0, 20.0), |ui| f = ui.small_button(tr!("Consertar")));
+                    if f {
+                        fix = Some(*node);
+                    }
+                }
+                ui.alloc(r.w, 22.0);
+            }
+        });
+        if let Some(n) = pick {
+            self.sel = self.form.as_ref().map(|f| f.nodes()[n].start);
+        }
+        if let Some(n) = fix {
+            self.infer(Some(n));
+        }
+    }
+
+    /// The parent `<restricoes>` of a node, if it is in one.
+    fn constraint_parent(&self, i: usize) -> Option<usize> {
+        let f = self.form.as_ref()?;
+        let p = f.nodes()[i].parent?;
+        (f.nodes()[p].tag == "restricoes").then_some(p)
+    }
+
+    /// The selection, the circles of the rules, the handles, the drags.
+    fn edit_layer(&mut self, ui: &mut Ui, body: Rect, over: bool) {
+        let t = ui.theme.clone();
+        let accent = t.accent;
+        let p = ui.pointer();
+        let rects = self.form.as_ref().map(|f| f.rects().to_vec()).unwrap_or_default();
+        let nodes = self.form.as_ref().map(|f| f.nodes().to_vec()).unwrap_or_default();
+        let sel = self.sel_index();
+        let rect_of = |i: usize| rects.iter().find(|(k, _)| *k == i).map(|(_, r)| *r);
+        // The guides of every `<restricoes>`: a dashed line.
+        for (i, n) in nodes.iter().enumerate() {
+            if n.tag == "guia" {
+                if let Some(g) = rect_of(i) {
+                    let vertical = g.w < 1.0;
+                    let len = if vertical { g.h } else { g.w };
+                    let mut k = 0.0;
+                    while k < len {
+                        let l = (len - k).min(5.0);
+                        let path = if vertical { seg(g.x, g.y + k, g.x, g.y + k + l) } else { seg(g.x + k, g.y, g.x + k + l, g.y) };
+                        ui.c.stroke(path, &solid(fade(accent, 200)), 1.0);
+                        k += 9.0;
+                    }
+                }
+            }
+        }
+        // The component under the pointer.
+        let under = rects.iter().filter(|(k, r)| r.contains(p) && !matches!(nodes[*k].tag.as_str(), "guia" | "barreira" | "grupo")).next_back().copied();
+        if over && self.drag.is_none() {
+            if let Some((i, hr)) = under {
+                if Some(i) != sel && i != 0 {
+                    ui.c.stroke(rrect(hr.x - 1.5, hr.y - 1.5, hr.w + 3.0, hr.h + 3.0, 3.0), &solid(rgba(128, 128, 128, 160)), 1.0);
+                }
+            }
+        }
+        // The selection: its outline, its rules and its handles.
+        let mut circles: Vec<(usize, (f32, f32), bool)> = Vec::new();
+        let mut handles: Vec<((i8, i8), Rect)> = Vec::new();
+        if let Some(i) = sel {
+            if let Some(sr) = rect_of(i) {
+                ui.c.stroke(rrect(sr.x - 1.5, sr.y - 1.5, sr.w + 3.0, sr.h + 3.0, 2.0), &solid(accent), 1.5);
+                if let Some(parent) = self.constraint_parent(i) {
+                    let n = &nodes[i];
+                    let mid = [(sr.x, sr.y + sr.h / 2.0), (sr.x + sr.w / 2.0, sr.y), (sr.x + sr.w, sr.y + sr.h / 2.0), (sr.x + sr.w / 2.0, sr.y + sr.h)];
+                    for slot in 0..4 {
+                        let anchored = anchor_of(n, slot);
+                        // The line of the rule to its target, with the margin.
+                        if let Some((who, side)) = &anchored {
+                            if let Some(w) = self.who(parent, who) {
+                                if let Some(e) = self.edge_of(parent, w, *side) {
+                                    let (x0, y0) = mid[slot];
+                                    let (x1, y1) = if slot % 2 == 0 { (e, y0) } else { (x0, e) };
+                                    self.rule_line(ui, (x0, y0), (x1, y1), margin_of(n, slot), slot % 2 == 0);
+                                }
+                            }
+                        }
+                        circles.push((slot, mid[slot], anchored.is_some()));
+                    }
+                }
+                if i != 0 {
+                    let (x0, x1, xm) = (sr.x - 4.0, sr.x + sr.w - 3.0, sr.x + sr.w / 2.0 - 3.5);
+                    let (y0, y1, ym) = (sr.y - 4.0, sr.y + sr.h - 3.0, sr.y + sr.h / 2.0 - 3.5);
+                    let free = self.constraint_parent(i).is_some();
+                    for (dir, x, y) in [((-1, -1), x0, y0), ((1, -1), x1, y0), ((-1, 1), x0, y1), ((1, 1), x1, y1), ((0, -1), xm, y0), ((0, 1), xm, y1), ((-1, 0), x0, ym), ((1, 0), x1, ym)] {
+                        // Outside a `<restricoes>`: only the right, the bottom and their corner.
+                        if !free && (dir.0 < 0 || dir.1 < 0) {
+                            continue;
+                        }
+                        // The side handles stay out of the way of the circles.
+                        if free && (dir.0 == 0 || dir.1 == 0) {
+                            continue;
+                        }
+                        let hr = Rect::new(x, y, 7.0, 7.0);
+                        ui.c.fill_rect(hr.x, hr.y, hr.w, hr.h, &solid(rgba(255, 255, 255, 255)));
+                        ui.c.stroke(rrect(hr.x + 0.5, hr.y + 0.5, hr.w - 1.0, hr.h - 1.0, 0.0), &solid(accent), 1.0);
+                        handles.push((dir, Rect::new(hr.x - 3.0, hr.y - 3.0, hr.w + 6.0, hr.h + 6.0)));
+                    }
+                }
+                for &(slot, (cx, cy), on) in &circles {
+                    let hover = (p.0 - cx).hypot(p.1 - cy) < 7.0;
+                    let rad = if hover { 6.0 } else { 4.5 };
+                    ui.c.fill(circle(cx, cy, rad), &solid(if on { accent } else { rgba(255, 255, 255, 255) }));
+                    ui.c.stroke(circle(cx, cy, rad), &solid(accent), 1.5);
+                    let _ = slot;
+                }
+            }
+        }
+        let on_circle = circles.iter().find(|(_, (cx, cy), _)| (p.0 - cx).hypot(p.1 - cy) < 7.0).copied();
+        let on_handle = handles.iter().find(|(_, r)| r.contains(p)).copied();
+        if on_circle.is_some() || on_handle.is_some() {
+            ui.set_cursor(Cursor::Hand);
+        }
+        // The press.
+        if ui.mouse_pressed() && self.drag.is_none() && (over || on_circle.is_some() || on_handle.is_some()) {
+            ui.drop_focus();
+            let i = sel.unwrap_or(0);
+            if let Some((slot, _, on)) = on_circle {
+                self.drag = Some(if on { Drag::AnchorPress { node: i, slot, at: p } } else { Drag::Anchor { node: i, slot } });
+            } else if let Some((dir, _)) = on_handle {
+                let r0 = rect_of(i).unwrap_or_default();
+                let m0 = [0, 1, 2, 3].map(|s| margin_of(&nodes[i], s));
+                self.drag = Some(Drag::Resize { node: i, dir, at: p, r0, m0 });
+            } else {
+                match under {
+                    Some((i, _)) => {
+                        self.sel = Some(nodes[i].start);
+                        if i != 0 {
+                            self.drag = Some(Drag::Press(i, p));
+                        }
+                    }
+                    None => self.sel = None,
+                }
+            }
+        }
+        match self.drag {
+            // A press that moves becomes a move.
+            Some(Drag::Press(i, at)) if (p.0 - at.0).abs() + (p.1 - at.1).abs() > 4.0 => {
+                self.drag = Some(match self.constraint_parent(i) {
+                    Some(_) => {
+                        let n = &nodes[i];
+                        Drag::Free { node: i, at, r0: rect_of(i).unwrap_or_default(), m0: [0, 1, 2, 3].map(|s| margin_of(n, s)) }
+                    }
+                    None => Drag::Move(i),
+                });
+            }
+            Some(Drag::AnchorPress { node, slot, at }) if (p.0 - at.0).abs() + (p.1 - at.1).abs() > 4.0 => {
+                self.drag = Some(Drag::Anchor { node, slot });
+            }
+            _ => {}
+        }
+        match self.drag {
+            Some(Drag::Free { node, at, r0, m0, .. }) => self.drag_free(ui, node, at, r0, m0, p),
+            Some(Drag::Resize { node, dir, at, r0, m0 }) => self.drag_resize(node, dir, at, r0, m0, p),
+            Some(Drag::Anchor { node, slot }) => {
+                let target = self.anchor_target(node, slot, p);
+                let from = circles.iter().find(|(s, _, _)| *s == slot).map(|c| c.1).unwrap_or(p);
+                ui.c.stroke(seg(from.0, from.1, p.0, p.1), &solid(accent), 1.5);
+                self.draw_targets(ui, node, slot);
+                if let Some(tg) = &target {
+                    ui.c.fill(rrect(tg.line.x, tg.line.y, tg.line.w, tg.line.h, 1.0), &solid(rgba(40, 200, 90, 255)));
+                }
+                if ui.mouse_released() {
+                    if let Some(tg) = target {
+                        let ch = self.link(node, slot, &tg);
+                        self.set_attrs(ch, None);
+                    }
+                    self.drag = None;
+                }
+            }
+            _ => {}
+        }
+        if ui.mouse_released() {
+            if let Some(Drag::AnchorPress { node, slot, .. }) = self.drag {
+                let ch = self.unlink(node, slot);
+                self.set_attrs(ch, None);
+            }
+        }
+        // Dragging a component of the palette, or moving one in a container in flow.
+        let dragging = matches!(self.drag, Some(Drag::New(_) | Drag::Move(_)));
+        let target = if dragging && over { self.drop_at(p, body) } else { None };
+        if let Some((_, line, _)) = target {
+            ui.c.fill(rrect(line.x, line.y, line.w, line.h, 1.0), &solid(accent));
+        }
+        if ui.mouse_released() {
+            match self.drag {
+                Some(Drag::New(tag)) => {
+                    if let Some((d, _, at)) = target {
+                        self.insert(tag, d, at);
+                    }
+                    self.drag = None;
+                }
+                Some(Drag::Move(i)) => {
+                    if let (Some((d, _, at)), Some(f)) = (target, self.form.as_ref()) {
+                        if at.is_none() {
+                            if let Some(e) = edit::move_node(&self.src, f, i, d) {
+                                self.emit(e.text, None, None, Some(e.start));
+                            }
+                        }
+                    }
+                    self.drag = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The line of a rule: from the side of the component to its target, with the margin.
+    fn rule_line(&self, ui: &mut Ui, a: (f32, f32), b: (f32, f32), margin: f32, horizontal: bool) {
+        let accent = ui.theme.accent;
+        let col = fade(accent, 220);
+        // A zigzag, as the springs of Android Studio: the rule pulls.
+        let len = if horizontal { (b.0 - a.0).abs() } else { (b.1 - a.1).abs() };
+        if len < 2.0 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(a.0, a.1);
+        let steps = (len / 6.0).floor().max(1.0) as i32;
+        for k in 1..=steps {
+            let f = k as f32 / steps as f32;
+            let off = if k == steps { 0.0 } else if k % 2 == 0 { 3.0 } else { -3.0 };
+            let (x, y) = if horizontal { (a.0 + (b.0 - a.0) * f, a.1 + off) } else { (a.0 + off, a.1 + (b.1 - a.1) * f) };
+            pb.line_to(x, y);
+        }
+        ui.c.stroke(pb.finish(), &solid(col), 1.0);
+        if margin != 0.0 {
+            let label = margin.round().to_string();
+            let tw = ui.fonts.measure(&label, 10.5, false);
+            let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let (lx, ly) = if horizontal { (mx - tw / 2.0, my - 6.0) } else { (mx + 6.0, my + 4.0) };
+            ui.c.fill(rrect(lx - 3.0, ly - 10.0, tw + 6.0, 13.0, 3.0), &solid(col));
+            ui.fonts.draw(ui.c, &label, lx, ly, 10.5, false, rgba(255, 255, 255, 255));
+        }
+    }
+
+    /// The sides an anchor can go to, lit while it is dragged.
+    fn draw_targets(&self, ui: &mut Ui, i: usize, slot: usize) {
+        let Some(f) = &self.form else { return };
+        let Some(parent) = f.nodes()[i].parent else { return };
+        let a = slot % 2;
+        let col = rgba(40, 200, 90, 200);
+        for &j in &f.nodes()[parent].children {
+            if j == i || matches!(f.nodes()[j].tag.as_str(), "grupo" | "fluxo") {
+                continue;
+            }
+            let Some(r) = self.rect(j) else { continue };
+            for s in [a, a + 2] {
+                let (cx, cy) = match s {
+                    0 => (r.x, r.y + r.h / 2.0),
+                    1 => (r.x + r.w / 2.0, r.y),
+                    2 => (r.x + r.w, r.y + r.h / 2.0),
+                    _ => (r.x + r.w / 2.0, r.y + r.h),
+                };
+                ui.c.stroke(circle(cx, cy, 4.0), &solid(col), 1.5);
+            }
+        }
+        if let Some(c) = self.content_rect(parent) {
+            ui.c.stroke(rrect(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0, 0.0), &solid(col), 1.0);
+        }
+    }
+
+    /// The target under the pointer for the anchor of `slot` of `i`.
+    fn anchor_target(&self, i: usize, slot: usize, p: (f32, f32)) -> Option<Target> {
+        let f = self.form.as_ref()?;
+        let parent = f.nodes()[i].parent?;
+        let a = slot % 2;
+        let c = self.content_rect(parent)?;
+        let pa = if a == 0 { p.0 } else { p.1 };
+        let mut best: Option<(f32, Target)> = None;
+        let mut consider = |d: f32, t: Target| {
+            if d < 12.0 && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                best = Some((d, t));
+            }
+        };
+        // The edges of the parent.
+        for s in [a, a + 2] {
+            let e = match s {
+                0 => c.x,
+                1 => c.y,
+                2 => c.x + c.w,
+                _ => c.y + c.h,
+            };
+            let line = if a == 0 { Rect::new(e - 1.0, c.y, 2.0, c.h) } else { Rect::new(c.x, e - 1.0, c.w, 2.0) };
+            consider((pa - e).abs(), Target { who: None, side: s, line });
+        }
+        // The sides of the others (and the guides of this axis).
+        for &j in &f.nodes()[parent].children {
+            if j == i || matches!(f.nodes()[j].tag.as_str(), "grupo" | "fluxo") {
+                continue;
+            }
+            let Some(r) = self.rect(j) else { continue };
+            let tag = f.nodes()[j].tag.as_str();
+            if tag == "guia" || tag == "barreira" {
+                let vertical = r.w < 1.0;
+                if vertical != (a == 0) {
+                    continue;
+                }
+                let e = if a == 0 { r.x } else { r.y };
+                let line = if a == 0 { Rect::new(e - 1.0, r.y, 2.0, r.h) } else { Rect::new(r.x, e - 1.0, r.w, 2.0) };
+                consider((pa - e).abs(), Target { who: Some(j), side: slot % 2, line });
+                continue;
+            }
+            let inside_other = if a == 0 { p.1 >= r.y - 12.0 && p.1 <= r.y + r.h + 12.0 } else { p.0 >= r.x - 12.0 && p.0 <= r.x + r.w + 12.0 };
+            if !inside_other {
+                continue;
+            }
+            for s in [a, a + 2] {
+                let e = match s {
+                    0 => r.x,
+                    1 => r.y,
+                    2 => r.x + r.w,
+                    _ => r.y + r.h,
+                };
+                let line = if a == 0 { Rect::new(e - 1.0, r.y, 2.0, r.h) } else { Rect::new(r.x, e - 1.0, r.w, 2.0) };
+                consider((pa - e).abs() * 0.9, Target { who: Some(j), side: s, line });
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Moving a component in a `<restricoes>`: it snaps to the edges and centers of the parent
+    /// and of the others, and its margins (or biases) follow.
+    fn drag_free(&mut self, ui: &mut Ui, i: usize, at: (f32, f32), r0: Rect, m0: [f32; 4], p: (f32, f32)) {
+        let Some(parent) = self.constraint_parent(i) else { return };
+        let mut x = r0.x + p.0 - at.0;
+        let mut y = r0.y + p.1 - at.1;
+        let accent = ui.theme.accent;
+        // The snap: the edges and the center of the parent and of the others.
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        if let Some(c) = self.content_rect(parent) {
+            xs.extend([c.x, c.x + c.w / 2.0, c.x + c.w]);
+            ys.extend([c.y, c.y + c.h / 2.0, c.y + c.h]);
+        }
+        let kids = self.form.as_ref().unwrap().nodes()[parent].children.clone();
+        for j in kids {
+            if j == i {
+                continue;
+            }
+            if let Some(q) = self.rect(j) {
+                xs.extend([q.x, q.x + q.w / 2.0, q.x + q.w]);
+                ys.extend([q.y, q.y + q.h / 2.0, q.y + q.h]);
+            }
+        }
+        let snap = |v: f32, size: f32, cands: &[f32]| -> (f32, Option<f32>) {
+            let mut best: Option<(f32, f32, f32)> = None;
+            for &c in cands {
+                for (k, off) in [0.0, size / 2.0, size].into_iter().enumerate() {
+                    let d = (v + off - c).abs();
+                    if d < SNAP && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, c - off, c));
+                    }
+                    let _ = k;
+                }
+            }
+            match best {
+                Some((_, nv, line)) => (nv, Some(line)),
+                None => (v, None),
+            }
+        };
+        let (sx, lx) = snap(x, r0.w, &xs);
+        let (sy, ly) = snap(y, r0.h, &ys);
+        x = sx;
+        y = sy;
+        let c = self.content_rect(parent).unwrap_or_default();
+        if let Some(l) = lx {
+            ui.c.fill_rect(l - 0.5, c.y, 1.0, c.h, &solid(rgba(230, 60, 140, 200)));
+        }
+        if let Some(l) = ly {
+            ui.c.fill_rect(c.x, l - 0.5, c.w, 1.0, &solid(rgba(230, 60, 140, 200)));
+        }
+        ui.c.stroke(rrect(x + 0.5, y + 0.5, r0.w - 1.0, r0.h - 1.0, 2.0), &solid(accent), 1.0);
+        let mut ch = Vec::new();
+        self.place(i, 0, x, r0.w, m0, &mut ch);
+        self.place(i, 1, y, r0.h, m0, &mut ch);
+        let start = self.form.as_ref().unwrap().nodes()[i].start;
+        self.set_attrs(ch, Some((start, "mover".into())));
+    }
+
+    /// A handle of the size: the width and the height become numbers; the left and top handles
+    /// also move the start (like a drag).
+    fn drag_resize(&mut self, i: usize, dir: (i8, i8), at: (f32, f32), r0: Rect, m0: [f32; 4], p: (f32, f32)) {
+        let dx = p.0 - at.0;
+        let dy = p.1 - at.1;
+        let mut ch = Vec::new();
+        let free = self.constraint_parent(i).is_some();
+        if dir.0 != 0 {
+            let w = (r0.w + dir.0 as f32 * dx).round().max(8.0);
+            ch.push((i, "largura", w.to_string()));
+            if dir.0 < 0 && free {
+                self.place(i, 0, r0.x + r0.w - w, w, m0, &mut ch);
+            }
+        }
+        if dir.1 != 0 {
+            let h = (r0.h + dir.1 as f32 * dy).round().max(8.0);
+            ch.push((i, "altura", h.to_string()));
+            if dir.1 < 0 && free {
+                self.place(i, 1, r0.y + r0.h - h, h, m0, &mut ch);
+            }
+        }
+        let start = self.form.as_ref().unwrap().nodes()[i].start;
+        self.set_attrs(ch, Some((start, "tamanho".into())));
+    }
+
+    /// Where something dropped at `p` goes, the line that shows it and, in a `<restricoes>`, the
+    /// point where it goes.
+    fn drop_at(&self, p: (f32, f32), body: Rect) -> Option<(Drop, Rect, Option<(f32, f32)>)> {
+        let f = self.form.as_ref()?;
+        let rects = f.rects();
+        let nodes = f.nodes();
+        // The deepest container under the pointer that is a `<restricoes>`: the new one goes
+        // where it is dropped.
+        if let Some(&(hit, hr)) = rects.iter().filter(|(k, r)| r.contains(p) && nodes[*k].tag == "restricoes").next_back() {
+            let deeper = rects.iter().filter(|(k, r)| r.contains(p) && is_container(&nodes[*k].tag) && edit::within(f, *k, hit) && *k != hit).next_back();
+            if deeper.is_none() {
+                return Some((Drop { parent: hit, index: nodes[hit].children.len() }, Rect::new(p.0 - 1.0, hr.y, 2.0, 0.0), Some(p)));
+            }
+        }
+        // The deepest component under the pointer (the rects come from the outer to the inner).
+        let Some(&(hit, hr)) = rects.iter().filter(|(_, r)| r.contains(p)).next_back() else {
+            // The empty part of the window, below what is there: the end of the screen.
+            let kids = &nodes[0].children;
+            let last = kids.last().and_then(|c| rects.iter().find(|(k, _)| k == c)).map(|(_, r)| *r);
+            let line = match last {
+                Some(l) => Rect::new(l.x, l.y + l.h + 1.0, l.w.max(40.0), 2.0),
+                None => Rect::new(body.x + 20.0, body.y + 20.0, body.w - 40.0, 2.0),
+            };
+            return Some((Drop { parent: 0, index: kids.len() }, line, None));
+        };
+        let horiz = |i: usize| matches!(nodes[i].tag.as_str(), "linha" | "grade");
+        let rect_of = |i: usize| rects.iter().find(|(k, _)| *k == i).map(|(_, r)| *r);
+        if is_container(&nodes[hit].tag) && nodes[hit].tag != "abas" {
+            let kids = &nodes[hit].children;
+            if kids.is_empty() {
+                return Some((Drop { parent: hit, index: 0 }, Rect::new(hr.x, hr.y, hr.w, 2.0), None));
+            }
+            for (k, &c) in kids.iter().enumerate() {
+                let Some(cr) = rect_of(c) else { continue };
+                let before = if horiz(hit) { p.1 < cr.y + cr.h && p.0 < cr.x + cr.w / 2.0 } else { p.1 < cr.y + cr.h / 2.0 };
+                if before {
+                    let line = if horiz(hit) { Rect::new(cr.x - 3.0, cr.y, 2.0, cr.h) } else { Rect::new(cr.x, cr.y - 3.0, cr.w.max(40.0), 2.0) };
+                    return Some((Drop { parent: hit, index: k }, line, None));
+                }
+            }
+            let last = rect_of(*kids.last()?)?;
+            let line = if horiz(hit) { Rect::new(last.x + last.w + 1.0, last.y, 2.0, last.h) } else { Rect::new(last.x, last.y + last.h + 1.0, last.w.max(40.0), 2.0) };
+            return Some((Drop { parent: hit, index: kids.len() }, line, None));
+        }
+        let parent = nodes[hit].parent?;
+        let pos = nodes[parent].children.iter().position(|c| *c == hit)?;
+        let after = if horiz(parent) { p.0 > hr.x + hr.w / 2.0 } else { p.1 > hr.y + hr.h / 2.0 };
+        let line = match (horiz(parent), after) {
+            (true, false) => Rect::new(hr.x - 3.0, hr.y, 2.0, hr.h),
+            (true, true) => Rect::new(hr.x + hr.w + 1.0, hr.y, 2.0, hr.h),
+            (false, false) => Rect::new(hr.x, hr.y - 3.0, hr.w.max(40.0), 2.0),
+            (false, true) => Rect::new(hr.x, hr.y + hr.h + 1.0, hr.w.max(40.0), 2.0),
+        };
+        Some((Drop { parent, index: pos + after as usize }, line, None))
+    }
+
+    // ---- the attributes ----
+
+    /// The box of the rules (as in Android Studio): the four anchors, their margins, the biases
+    /// and the mode of the width and the height. Gives its height.
+    fn rules_box(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, i: usize) -> f32 {
+        let t = ui.theme.clone();
+        let accent = t.accent;
+        let n = self.form.as_ref().unwrap().nodes()[i].clone();
+        let size = 150.0;
+        let bx = x + (w - size) / 2.0;
+        let b = Rect::new(bx, y, size, size);
+        ui.c.stroke(rrect(b.x + 0.5, b.y + 0.5, b.w - 1.0, b.h - 1.0, 4.0), &solid(t.separator), 1.0);
+        let inner = Rect::new(b.x + 45.0, b.y + 50.0, 60.0, 50.0);
+        ui.c.fill(rrect(inner.x, inner.y, inner.w, inner.h, 3.0), &solid(if t.dark { rgba(60, 60, 66, 255) } else { rgba(240, 240, 244, 255) }));
+        ui.c.stroke(rrect(inner.x + 0.5, inner.y + 0.5, inner.w - 1.0, inner.h - 1.0, 3.0), &solid(accent), 1.0);
+        let mid = [(inner.x, inner.y + inner.h / 2.0), (inner.x + inner.w / 2.0, inner.y), (inner.x + inner.w, inner.y + inner.h / 2.0), (inner.x + inner.w / 2.0, inner.y + inner.h)];
+        let outer = [(b.x + 6.0, mid[0].1), (mid[1].0, b.y + 6.0), (b.x + b.w - 6.0, mid[2].1), (mid[3].0, b.y + b.h - 6.0)];
+        let mut toggle = None;
+        let mut margin_edit: Option<(usize, String)> = None;
+        for slot in 0..4 {
+            let on = anchor_of(&n, slot).is_some();
+            let (cx, cy) = mid[slot];
+            if on {
+                let (ox, oy) = outer[slot];
+                self.rule_line(ui, (cx, cy), (ox, oy), 0.0, slot % 2 == 0);
+                // The margin, editable.
+                let key = format!("margem-{}", SIDE[slot]);
+                let fr = match slot {
+                    0 => Rect::new(b.x + 8.0, cy - 24.0, 34.0, 20.0),
+                    1 => Rect::new(cx + 6.0, b.y + 14.0, 34.0, 20.0),
+                    2 => Rect::new(b.x + b.w - 42.0, cy - 24.0, 34.0, 20.0),
+                    _ => Rect::new(cx + 6.0, b.y + b.h - 34.0, 34.0, 20.0),
+                };
+                let v = self.fields.entry(format!("#{key}")).or_insert_with(|| margin_of(&n, slot).round().to_string());
+                let mut changed = false;
+                ui.push_id(("margem", slot, n.start), |ui| {
+                    ui.area(fr, |ui| {
+                        changed = ui.text_field(v, fr.w);
+                    });
+                });
+                if changed {
+                    margin_edit = Some((slot, v.clone()));
+                }
+            }
+            let hit = ui.hit(Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0));
+            ui.c.fill(circle(cx, cy, if hit.hover { 6.0 } else { 5.0 }), &solid(if on { accent } else { rgba(255, 255, 255, 255) }));
+            ui.c.stroke(circle(cx, cy, 5.0), &solid(accent), 1.5);
+            if hit.hover {
+                ui.set_cursor(Cursor::Hand);
+                ui.tooltip(Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0), if on { tr!("Tirar a regra") } else { tr!("Prender no pai") });
+            }
+            if hit.clicked {
+                toggle = Some((slot, on));
+            }
+        }
+        // The mode of the width (across) and of the height (down), inside: a click changes it.
+        let mode_of = |k: &str| match n.attr(k).map(str::trim) {
+            Some("restricao") => 2,
+            Some("conteudo") | None => 1,
+            Some("preencher" | "*") => 3,
+            Some(_) => 0,
+        };
+        let mut mode_change = None;
+        for (a, key) in [(0, "largura"), (1, "altura")] {
+            let m = mode_of(key);
+            let r = if a == 0 { Rect::new(inner.x + 6.0, inner.y + inner.h / 2.0 - 6.0, inner.w - 12.0, 12.0) } else { Rect::new(inner.x + inner.w / 2.0 - 6.0, inner.y + 5.0, 12.0, inner.h - 10.0) };
+            let hit = ui.hit(r);
+            let col = if hit.hover { accent } else { t.text_dim };
+            self.mode_symbol(ui, r, a == 0, m, col);
+            if hit.hover {
+                ui.set_cursor(Cursor::Hand);
+                let name = [tr!("fixo"), tr!("do conteúdo"), tr!("de uma regra à outra"), tr!("preenche o pai")][m];
+                ui.tooltip(r, &tr!("{}: {} (clique para trocar)", key, name));
+            }
+            if hit.clicked {
+                mode_change = Some((key, m));
+            }
+        }
+        let mut h = size + 8.0;
+        // The biases, when held between two.
+        let mut bias_change = None;
+        for a in 0..2 {
+            if anchor_of(&n, a).is_some() && anchor_of(&n, a + 2).is_some() {
+                let key = if a == 0 { "vies-h" } else { "vies-v" };
+                let mut v = num(&n, key).unwrap_or(0.5);
+                let mut changed = false;
+                ui.area(Rect::new(x, y + h, w, 24.0), |ui| {
+                    ui.form_row(if a == 0 { tr!("Viés horizontal") } else { tr!("Viés vertical") }, 110.0, |ui| {
+                        changed = ui.slider(&mut v, 0.0, 1.0, w - 130.0);
+                    });
+                });
+                if changed {
+                    bias_change = Some((key, v));
+                }
+                h += 28.0;
+            }
+        }
+        let start = n.start;
+        if let Some((slot, on)) = toggle {
+            let ch = if on {
+                self.unlink(i, slot)
+            } else {
+                self.link(i, slot, &Target { who: None, side: slot, line: Rect::default() })
+            };
+            self.set_attrs(ch, None);
+        }
+        if let Some((slot, v)) = margin_edit {
+            let key = ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][slot];
+            let v = v.trim().to_string();
+            if v.is_empty() || v.parse::<f32>().is_ok() {
+                self.set_attrs(vec![(i, key, v)], Some((start, key.to_string())));
+                self.fields_for = self.sel;
+            }
+        }
+        if let Some((key, m)) = mode_change {
+            let r = self.rect(i).unwrap_or_default();
+            let a = if key == "largura" { 0 } else { 1 };
+            let both = anchor_of(&n, a).is_some() && anchor_of(&n, a + 2).is_some();
+            // fixo → conteudo → restricao (only between two anchors) → fixo.
+            let next = match m {
+                0 => "conteudo".to_string(),
+                1 if both => "restricao".to_string(),
+                _ => (if a == 0 { r.w } else { r.h }).round().max(8.0).to_string(),
+            };
+            self.set_attrs(vec![(i, key, next)], None);
+        }
+        if let Some((key, v)) = bias_change {
+            self.set_attrs(vec![(i, key, format!("{:.2}", v))], Some((start, key.to_string())));
+        }
+        h
+    }
+
+    /// The symbol of a mode of size: a bar (fixed), arrows to the inside (content), a spring
+    /// (between the rules), arrows to the outside (fills).
+    fn mode_symbol(&self, ui: &mut Ui, r: Rect, horizontal: bool, mode: usize, col: crate::paint::Color) {
+        let (a, b, c) = if horizontal { ((r.x, r.y + r.h / 2.0), (r.x + r.w, r.y + r.h / 2.0), r.h / 2.0) } else { ((r.x + r.w / 2.0, r.y), (r.x + r.w / 2.0, r.y + r.h), r.w / 2.0) };
+        let p = solid(col);
+        match mode {
+            0 => {
+                ui.c.stroke(seg(a.0, a.1, b.0, b.1), &p, 1.2);
+                if horizontal {
+                    ui.c.stroke(seg(a.0, a.1 - c, a.0, a.1 + c), &p, 1.2);
+                    ui.c.stroke(seg(b.0, b.1 - c, b.0, b.1 + c), &p, 1.2);
+                } else {
+                    ui.c.stroke(seg(a.0 - c, a.1, a.0 + c, a.1), &p, 1.2);
+                    ui.c.stroke(seg(b.0 - c, b.1, b.0 + c, b.1), &p, 1.2);
+                }
+            }
+            2 => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(a.0, a.1);
+                let len = if horizontal { b.0 - a.0 } else { b.1 - a.1 };
+                let steps = 8;
+                for k in 1..=steps {
+                    let f = k as f32 / steps as f32;
+                    let off = if k == steps { 0.0 } else if k % 2 == 0 { c * 0.8 } else { -c * 0.8 };
+                    if horizontal {
+                        pb.line_to(a.0 + len * f, a.1 + off);
+                    } else {
+                        pb.line_to(a.0 + off, a.1 + len * f);
+                    }
+                }
+                ui.c.stroke(pb.finish(), &p, 1.2);
+            }
+            _ => {
+                // Two chevrons: in (content) or out (fills).
+                let inward = mode == 1;
+                let k = c * 0.9;
+                // A point by its place along the axis and across it.
+                let pt = |along: f32, across: f32| if horizontal { (along, a.1 + across) } else { (a.0 + across, along) };
+                let (s0, s1) = if horizontal { (a.0, b.0) } else { (a.1, b.1) };
+                for (end, dir) in [(s0, 1.0f32), (s1, -1.0f32)] {
+                    let d = if inward { dir } else { -dir };
+                    let tip = if inward { end + dir * 2.0 * k } else { end };
+                    let (tx, ty) = pt(tip, 0.0);
+                    let (ax, ay) = pt(tip - d * k, -k);
+                    let (bx, by) = pt(tip - d * k, k);
+                    ui.c.stroke(seg(ax, ay, tx, ty), &p, 1.2);
+                    ui.c.stroke(seg(bx, by, tx, ty), &p, 1.2);
+                }
+                ui.c.stroke(seg(a.0, a.1, b.0, b.1), &p, 1.2);
+            }
+        }
+    }
+
+    fn inspector(&mut self, ui: &mut Ui, r: Rect) {
+        let t = ui.theme.clone();
+        ui.c.fill_rect(r.x, r.y, r.w, r.h, &solid(t.list_bg));
+        ui.c.fill_rect(r.x, r.y, 1.0, r.h, &solid(t.separator));
+        let sel = self.sel_index().or(self.form.as_ref().map(|_| 0));
+        let Some(i) = sel else { return };
+        let Some(f) = self.form.as_ref() else { return };
+        let n = f.nodes()[i].clone();
+        let in_constraint = self.constraint_parent(i).is_some();
+        let own: &[&str] = TAGS.iter().find(|(tg, _)| *tg == n.tag).map_or(&[], |(_, a)| a);
+        let filter = self.filter.to_lowercase();
+        let keep = |k: &&str| filter.is_empty() || k.contains(&filter);
+        let main: Vec<&str> = own.iter().chain(COMMON.iter()).copied().filter(|k| !(n.tag == "tela" && matches!(*k, "visivel" | "ativo" | "dica"))).filter(keep).collect();
+        let mut seen = main.clone();
+        let layout: Vec<&str> = LAYOUT
+            .iter()
+            .copied()
+            .filter(|k| {
+                if seen.contains(k) {
+                    return false;
+                }
+                seen.push(k);
+                // The anchors only in a `<restricoes>`; the others only when they are in use.
+                let anchor = matches!(*k, "topo" | "baixo" | "inicio" | "fim" | "esquerda" | "direita" | "base" | "vies-h" | "vies-v" | "cadeia-h" | "cadeia-v" | "circulo" | "raio" | "angulo") || k.starts_with("margem-se-sumir");
+                (in_constraint || !anchor) && (!matches!(*k, "esquerda" | "direita" | "margem-esquerda" | "margem-direita" | "recuo-esquerda" | "recuo-direita") || n.attr(k).is_some())
+            })
+            .filter(keep)
+            .collect();
+        if self.fields_for != Some(n.start) {
+            self.fields = main.iter().chain(layout.iter()).map(|k| (k.to_string(), n.attr(k).unwrap_or("").to_string())).collect();
+            self.fields_for = Some(n.start);
+        }
+        let lw = 112.0;
+        let mut change = None;
+        let mut delete = false;
+        let mut off = self.insp_scroll;
+        let content = self.insp_h;
+        let inner_w = r.w - 32.0;
+        let mut used = 0.0;
+        let mut rules_h = 0.0;
+        let area = Rect::new(r.x + 1.0, r.y, r.w - 1.0, r.h);
+        let mut box_at = None;
+        ui.scroll_view(area, &mut off, content, |ui| {
+            let (x0, y0) = ui.cursor();
+            ui.area_size(Rect::new(x0 + 15.0, y0 + 14.0, inner_w, 0.0), |ui| {
+                ui.heading(&format!("<{}>", n.tag));
+                ui.small(&tr!("Linha {} do arquivo", n.line));
+                ui.space(6.0);
+                if in_constraint {
+                    let (bx, by) = ui.cursor();
+                    box_at = Some((bx, by));
+                    ui.alloc(inner_w, self.rules_h_last);
+                    ui.space(4.0);
+                }
+                ui.search_field(&mut self.filter, tr!("Buscar atributo"), inner_w);
+                ui.space(6.0);
+                ui.push_id(n.start, |ui| {
+                    for (title, keys) in [(tr!("Atributos"), &main), (tr!("Disposição"), &layout)] {
+                        if keys.is_empty() {
+                            continue;
+                        }
+                        ui.label_ex(&title.to_uppercase(), 10.5, true, t.text_dim);
+                        for k in keys.iter() {
+                            let v = self.fields.entry(k.to_string()).or_default();
+                            ui.form_row(k, lw, |ui| {
+                                if ui.text_field(v, inner_w - lw - 12.0) {
+                                    change = Some((k.to_string(), v.clone()));
+                                }
+                            });
+                        }
+                        ui.space(6.0);
+                    }
+                });
+                if i != 0 {
+                    ui.space(6.0);
+                    if ui.button(tr!("Apagar")) {
+                        delete = true;
+                    }
+                }
+                ui.space(14.0);
+            });
+            if let Some((bx, by)) = box_at {
+                rules_h = self.rules_box(ui, bx, by, inner_w, i);
+            }
+            used = ui.cursor().1 - y0;
+        });
+        let used = used.max(0.0) + 0.0;
+        let _ = used;
+        self.insp_scroll = off;
+        if in_constraint && (rules_h - self.rules_h_last).abs() > 0.5 {
+            self.rules_h_last = rules_h;
+            ui.redraw = true;
+        }
+        // The height of the content: the scroll view gives it by the alloc of the area.
+        let ch = self.measure_inspector(&main, &layout, in_constraint, i != 0);
+        if (ch - self.insp_h).abs() > 0.5 {
+            self.insp_h = ch;
+            ui.redraw = true;
+        }
+        if let Some((k, v)) = change {
+            let start = n.start;
+            self.set_attrs(vec![(i, leak(&k), v)], Some((start, k)));
+            // The fields stay as typed (the text kept its start).
+            self.fields_for = self.sel;
+        }
+        if delete {
+            self.delete_sel();
+        }
+    }
+
+    /// The height of the attributes panel (for its scroll).
+    fn measure_inspector(&self, main: &[&str], layout: &[&str], rules: bool, delete: bool) -> f32 {
+        let row = 30.0;
+        let mut h = 14.0 + 18.0 + 15.0 + 6.0;
+        if rules {
+            h += self.rules_h_last + 4.0;
+        }
+        h += 24.0 + 6.0;
+        for keys in [main, layout] {
+            if !keys.is_empty() {
+                h += 15.0 + keys.len() as f32 * row + 6.0;
+            }
+        }
+        if delete {
+            h += 6.0 + 30.0;
+        }
+        h + 14.0
+    }
+}
+
+/// The attribute names come from the static lists; the inspector gets them back as `&'static`.
+fn leak(k: &str) -> &'static str {
+    TAGS.iter().flat_map(|(_, a)| a.iter()).chain(COMMON.iter()).chain(LAYOUT.iter()).copied().find(|a| *a == k).unwrap_or("id")
+}
