@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 glove-paint = { path = "../paint" }
 glove-config = { path = "../config" }
+# O motor de disposição do <restricoes> (as regras como as do Android).
+glove-layout = { path = "../layout" }
 # Glove Forms: as telas em XML (.gform), com a posição de cada tag no texto.
 roxmltree = "0.20"
 smithay-client-toolkit = "0.21.1"

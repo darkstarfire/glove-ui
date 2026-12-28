@@ -2104,6 +2104,12 @@ impl<'a> Ui<'a> {
         self.push_button(t, false, 70.0)
     }
 
+    /// Um botão com a largura dada (nunca menor que o texto): o Glove Forms, quando a regra
+    /// estica o botão de uma âncora à outra.
+    pub fn button_w(&mut self, t: &str, default: bool, w: f32) -> bool {
+        self.push_button(t, default, w)
+    }
+
     /// Botão principal (azul).
     pub fn default_button(&mut self, t: &str) -> bool {
         self.push_button(t, true, 70.0)

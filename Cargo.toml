@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/i18n", "crates/paint", "crates/config", "crates/ui", "crates/term"]
+members = ["crates/i18n", "crates/paint", "crates/config", "crates/ui", "crates/term", "crates/layout"]
 # O modelo de app é um projeto à parte (para copiar).
 exclude = ["modelo"]
 
 [workspace.package]
-version = "0.2.206"
+version = "0.2.207"
 edition = "2024"
 # O mínimo que as dependências pedem (calloop, smithay-client-toolkit).
 rust-version = "1.86"

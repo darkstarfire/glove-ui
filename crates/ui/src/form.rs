@@ -48,12 +48,18 @@ impl std::error::Error for FormError {}
 /// As tags que a tela conhece e os atributos próprios de cada uma (os comuns valem para
 /// todas: `id`, `visivel`, `ativo`, `dica`, `largura`, `altura`).
 pub const TAGS: &[(&str, &[&str])] = &[
-    ("tela", &["titulo", "margem", "espaco"]),
-    ("coluna", &["espaco"]),
-    ("linha", &["espaco"]),
+    ("tela", &["titulo", "margem", "espaco", "largura", "altura", "min-largura", "min-altura", "redimensionavel"]),
+    ("restricoes", &["recuo"]),
+    ("camadas", &["gravidade"]),
+    ("guia", &["orientacao", "pos"]),
+    ("barreira", &["lado", "ids"]),
+    ("grupo", &["ids", "visivel"]),
+    ("fluxo", &["ids", "quebra", "espaco", "gravidade"]),
+    ("coluna", &["espaco", "gravidade"]),
+    ("linha", &["espaco", "gravidade"]),
     ("grade", &["colunas", "largura-rotulo", "espaco"]),
     ("painel", &["titulo", "margem", "espaco"]),
-    ("rolagem", &["espaco"]),
+    ("rolagem", &["espaco", "direcao"]),
     ("abas", &["selecionada"]),
     ("aba", &["titulo", "espaco"]),
     ("rotulo", &["texto", "cor", "negrito", "tamanho"]),
@@ -77,7 +83,16 @@ pub const TAGS: &[(&str, &[&str])] = &[
 
 pub const COMMON: &[&str] = &["id", "visivel", "ativo", "dica", "largura", "altura"];
 
-pub const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", "rolagem", "abas", "aba"];
+pub const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", "rolagem", "abas", "aba", "restricoes", "camadas"];
+
+/// Os atributos de disposição, que valem em todos os componentes (o motor `glove-layout`):
+/// as âncoras num `<restricoes>`, os tamanhos, as margens e os recuos.
+pub const LAYOUT: &[&str] = &[
+    "topo", "baixo", "inicio", "fim", "base", "margem", "margem-topo", "margem-baixo", "margem-inicio", "margem-fim",
+    "recuo", "vies-h", "vies-v", "cadeia-h", "cadeia-v", "peso", "peso-h", "peso-v", "proporcao", "min-largura",
+    "max-largura", "min-altura", "max-altura", "alinhar", "circulo", "raio", "angulo",
+    "margem-se-sumir-topo", "margem-se-sumir-baixo", "margem-se-sumir-inicio", "margem-se-sumir-fim",
+];
 
 /// Um nó da tela: a tag, os atributos (na ordem do arquivo) e os filhos.
 #[derive(Clone, Debug)]
@@ -155,6 +170,104 @@ pub struct Form {
     /// O modo do desenhador: guarda a área de cada nó desenhado no quadro (`rects`).
     design: bool,
     rects: Vec<(usize, Rect)>,
+    /// A árvore do motor de disposição (o `<restricoes>` e as `<camadas>`), com os índices de
+    /// `nodes`, e o que ele não entendeu no arquivo.
+    engine: glove_layout::Layout,
+    build_problems: Vec<glove_layout::build::BuildProblem>,
+    /// Os avisos das regras do último quadro (ciclos, componentes sem âncora).
+    layout_problems: Vec<glove_layout::Problem>,
+    /// O tamanho que o motor deu ao nó sendo desenhado (o componente o usa em vez do dele), e o
+    /// do próximo nó a desenhar.
+    force: Option<(f32, f32)>,
+    pending: Option<(f32, f32)>,
+    /// O tamanho que cada filho de um `<restricoes>` usou no quadro anterior (a medida dos
+    /// componentes que o motor não sabe medir sozinho).
+    drawn: HashMap<usize, (f32, f32)>,
+    /// O recuo de baixo da tela (o `altura="preencher"` vai até ele).
+    bottom_pad: f32,
+}
+
+/// Os nós da tela como o motor de disposição os lê.
+struct Src<'a>(&'a [Node]);
+
+impl glove_layout::build::Source for Src<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn tag(&self, i: usize) -> &str {
+        &self.0[i].tag
+    }
+    fn attr(&self, i: usize, k: &str) -> Option<&str> {
+        self.0[i].get(k)
+    }
+    fn children(&self, i: usize) -> &[usize] {
+        &self.0[i].children
+    }
+}
+
+/// A medida dos componentes para o motor, com as mesmas contas dos widgets do glove-ui.
+struct FormMeasure<'a> {
+    nodes: &'a [Node],
+    fonts: &'a glove_paint::Fonts,
+    drawn: &'a HashMap<usize, (f32, f32)>,
+}
+
+impl glove_layout::Measure for FormMeasure<'_> {
+    fn measure(&mut self, i: usize, max_w: f32) -> (f32, f32) {
+        let n = &self.nodes[i];
+        let text = n.get("texto").unwrap_or("");
+        let fixed_w = n.num("largura");
+        let label = |px: f32, bold: bool| (self.fonts.measure(text, px, bold).ceil(), (px * 1.35).ceil());
+        let drawn_h = |d: f32| self.drawn.get(&i).map_or(d, |s| s.1);
+        match n.tag.as_str() {
+            "rotulo" => label(n.num("tamanho").unwrap_or(13.0), n.yes("negrito", false)),
+            "titulo" => label(13.0, true),
+            "pequeno" => label(11.0, false),
+            "paragrafo" => {
+                let max = if max_w.is_finite() && max_w > 0.0 { max_w } else { f32::INFINITY };
+                let (mut lines, mut widest, mut line) = (0usize, 0.0f32, String::new());
+                for word in text.split_whitespace() {
+                    let test = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+                    if self.fonts.measure(&test, 12.0, false) > max && !line.is_empty() {
+                        widest = widest.max(self.fonts.measure(&line, 12.0, false));
+                        lines += 1;
+                        line = word.to_string();
+                    } else {
+                        line = test;
+                    }
+                }
+                if !line.is_empty() {
+                    widest = widest.max(self.fonts.measure(&line, 12.0, false));
+                    lines += 1;
+                }
+                (widest.ceil(), lines as f32 * 17.0)
+            }
+            "botao" => ((self.fonts.measure(text, 13.0, false) + 32.0).max(70.0).ceil(), 22.0),
+            "campo" | "senha" | "busca" | "menu" | "progresso" | "deslizante" => (fixed_w.unwrap_or(match n.tag.as_str() {
+                "campo" | "senha" | "progresso" => 200.0,
+                _ => 160.0,
+            }), drawn_h(22.0)),
+            "texto" | "lista" => (fixed_w.unwrap_or(max_w.min(400.0)), n.num("altura").unwrap_or(if n.tag == "texto" { 120.0 } else { 160.0 })),
+            "separador" => (max_w.min(10000.0), 2.0),
+            "espaco" => {
+                let t = n.num("tamanho").unwrap_or(8.0);
+                (t, t)
+            }
+            _ => self.drawn.get(&i).copied().unwrap_or((fixed_w.unwrap_or(max_w.min(200.0)), 22.0)),
+        }
+    }
+
+    fn baseline(&mut self, i: usize, h: f32) -> f32 {
+        let n = &self.nodes[i];
+        match n.tag.as_str() {
+            "rotulo" => n.num("tamanho").unwrap_or(13.0),
+            "titulo" => 13.0,
+            "pequeno" => 11.0,
+            "paragrafo" => 12.0,
+            // Os controles de 22: o texto deles fica em 15.
+            _ => h / 2.0 + 4.0,
+        }
+    }
 }
 
 impl Form {
@@ -164,13 +277,30 @@ impl Form {
             let p = e.pos();
             FormError { line: p.row, col: p.col, msg: e.to_string() }
         })?;
-        let mut form = Form { nodes: Vec::new(), ids: HashMap::new(), state: HashMap::new(), sizes: HashMap::new(), scroll: HashMap::new(), events: Vec::new(), design: false, rects: Vec::new() };
+        let mut form = Form {
+            nodes: Vec::new(),
+            ids: HashMap::new(),
+            state: HashMap::new(),
+            sizes: HashMap::new(),
+            scroll: HashMap::new(),
+            events: Vec::new(),
+            design: false,
+            rects: Vec::new(),
+            engine: glove_layout::Layout::default(),
+            build_problems: Vec::new(),
+            layout_problems: Vec::new(),
+            force: None,
+            pending: None,
+            drawn: HashMap::new(),
+            bottom_pad: 20.0,
+        };
         let root = doc.root_element();
         if root.tag_name().name() != "tela" {
             let p = doc.text_pos_at(root.range().start);
             return Err(FormError { line: p.row, col: p.col, msg: format!("a raiz é <tela>, não <{}>", root.tag_name().name()) });
         }
         form.read(&doc, root, None, src)?;
+        form.rebuild();
         Ok(form)
     }
 
@@ -331,9 +461,33 @@ impl Form {
                     Some(a) => a.1 = value.to_string(),
                     None => n.attrs.push((prop.to_string(), value.to_string())),
                 }
+                self.rebuild();
             }
         }
         true
+    }
+
+    /// Monta de novo a árvore do motor (o arquivo mudou, ou um atributo pelo código).
+    fn rebuild(&mut self) {
+        let b = glove_layout::build::build(&Src(&self.nodes), 0);
+        self.engine = b.layout;
+        self.build_problems = b.problems;
+    }
+
+    /// O que o motor de disposição não entendeu no arquivo (um id que não existe numa âncora,
+    /// um valor errado), para o desenhador mostrar.
+    pub fn build_problems(&self) -> &[glove_layout::build::BuildProblem] {
+        &self.build_problems
+    }
+
+    /// Os avisos das regras no último quadro (um ciclo, um componente sem âncora).
+    pub fn layout_problems(&self) -> &[glove_layout::Problem] {
+        &self.layout_problems
+    }
+
+    /// Da direita para a esquerda (a prévia de um idioma assim): o começo e o fim trocam de lado.
+    pub fn set_rtl(&mut self, on: bool) {
+        self.engine.rtl = on;
     }
 
     /// Muda o texto de um componente (o valor de um campo; o texto de um rótulo ou botão).
@@ -363,7 +517,9 @@ impl Form {
         if self.nodes.is_empty() {
             return;
         }
-        let pad = self.nodes[0].num("margem").unwrap_or(20.0);
+        let pad = self.nodes[0].num("recuo").or(self.nodes[0].num("margem")).unwrap_or(20.0);
+        self.bottom_pad = pad;
+        self.layout_problems.clear();
         let (x, y) = ui.cursor();
         let w = ui.available_width();
         let spacing = self.nodes[0].num("espaco");
@@ -388,18 +544,82 @@ impl Form {
     }
 
     fn width(&self, ui: &Ui, n: &Node, default: f32) -> f32 {
-        match n.get("largura") {
-            Some("*") => ui.available_width(),
-            Some(v) => v.trim().parse().unwrap_or(default),
+        if let Some((w, _)) = self.force {
+            return w;
+        }
+        match n.get("largura").map(str::trim) {
+            Some("*" | "preencher") => ui.available_width(),
+            Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(default, |p| ui.available_width() * p / 100.0),
+            Some(v) => v.parse().unwrap_or(default),
             None => default,
         }
     }
 
-    fn draw(&mut self, ui: &mut Ui, i: usize) {
+    /// A altura dada pelo motor, ou a do atributo `altura`.
+    fn height(&self, n: &Node, default: f32) -> f32 {
+        match self.force {
+            Some((_, h)) => h,
+            None => n.num("altura").unwrap_or(default),
+        }
+    }
+
+    /// Um `<restricoes>` ou umas `<camadas>`: o motor põe cada filho, e cada um é desenhado no
+    /// retângulo dele.
+    fn engine_draw(&mut self, ui: &mut Ui, i: usize) {
+        let (x, y) = ui.cursor();
         let n = &self.nodes[i];
-        if !n.yes("visivel", true) {
+        let avail = ui.available_width();
+        let (fw, fh) = (self.force.map(|f| f.0), self.force.map(|f| f.1));
+        let w = fw.unwrap_or_else(|| match n.get("largura").map(str::trim) {
+            Some("conteudo") => f32::NAN,
+            _ => self.width(ui, n, avail),
+        });
+        let mut m = FormMeasure { nodes: &self.nodes, fonts: ui.fonts, drawn: &self.drawn };
+        let w = if w.is_nan() { self.engine.measure(i, avail, &mut m).0.min(avail) } else { w };
+        let h = match fh {
+            Some(h) => h,
+            None => match n.get("altura").map(str::trim) {
+                Some("preencher" | "*") => (ui.c.h - y - self.bottom_pad).max(0.0),
+                Some(v) if v.parse::<f32>().is_ok() => v.parse().unwrap_or(0.0),
+                Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(0.0, |p| (ui.c.h - y - self.bottom_pad).max(0.0) * p / 100.0),
+                _ => self.engine.measure(i, w, &mut m).1,
+            },
+        };
+        let sol = self.engine.solve_from(i, glove_layout::Rect::new(x, y, w, h), &mut m);
+        self.layout_problems.extend(sol.problems);
+        let kids = self.nodes[i].children.clone();
+        for c in kids {
+            let q = sol.rects[c];
+            if !self.nodes[c].yes("visivel", true) || matches!(self.nodes[c].get("visivel"), Some("some" | "invisivel")) {
+                continue;
+            }
+            if matches!(self.nodes[c].tag.as_str(), "guia" | "barreira" | "grupo" | "fluxo") {
+                if self.design {
+                    self.rects.push((c, Rect::new(q.x, q.y, q.w, q.h)));
+                }
+                continue;
+            }
+            let r = Rect::new(q.x, q.y, q.w, q.h);
+            self.pending = Some((r.w, r.h));
+            let used = ui.area_size(r, |ui| self.draw(ui, c));
+            // A altura que o componente usou de verdade: a medida do próximo quadro.
+            if self.drawn.get(&c) != Some(&used) {
+                self.drawn.insert(c, used);
+                if (used.1 - r.h).abs() > 0.5 && matches!(self.nodes[c].get("altura"), None | Some("conteudo")) {
+                    ui.redraw = true;
+                }
+            }
+        }
+        ui.alloc(w, h);
+    }
+
+    fn draw(&mut self, ui: &mut Ui, i: usize) {
+        let force = self.pending.take();
+        let n = &self.nodes[i];
+        if !n.yes("visivel", true) || matches!(n.get("visivel"), Some("some" | "invisivel")) {
             return;
         }
+        let saved = std::mem::replace(&mut self.force, force);
         let active = n.yes("ativo", true);
         if !active {
             ui.set_active(false);
@@ -428,6 +648,7 @@ impl Form {
         if !active {
             ui.set_active(true);
         }
+        self.force = saved;
     }
 
     fn children(&mut self, ui: &mut Ui, i: usize) {
@@ -453,6 +674,7 @@ impl Form {
         let n = &self.nodes[i];
         let text = n.get("texto").unwrap_or("").to_string();
         match n.tag.as_str() {
+            "restricoes" | "camadas" => self.engine_draw(ui, i),
             "coluna" => {
                 let w = self.width(ui, n, ui.available_width());
                 ui.column(w, |ui| self.children(ui, i));
@@ -565,7 +787,12 @@ impl Form {
             },
             "paragrafo" => ui.paragraph(&text),
             "botao" => {
-                let clicked = if n.yes("padrao", false) { ui.default_button(&text) } else { ui.button(&text) };
+                let default = n.yes("padrao", false);
+                let clicked = match self.force {
+                    Some((w, _)) => ui.button_w(&text, default, w),
+                    None if default => ui.default_button(&text),
+                    None => ui.button(&text),
+                };
                 return clicked.then_some(EventKind::Clicked);
             }
             "campo" | "senha" | "busca" => {
@@ -585,7 +812,7 @@ impl Form {
             }
             "texto" => {
                 let w = self.width(ui, n, ui.available_width());
-                let h = n.num("altura").unwrap_or(120.0);
+                let h = self.height(n, 120.0);
                 let r = ui.alloc(w, h);
                 let Some(State::Buf(b)) = self.state.get_mut(&i) else { return None };
                 return ui.text_area(b, r).then_some(EventKind::Changed);
@@ -616,7 +843,7 @@ impl Form {
             "lista" => {
                 let items: Vec<String> = n.get("itens").unwrap_or("").split('|').filter(|s| !s.is_empty()).map(str::to_string).collect();
                 let w = self.width(ui, n, ui.available_width());
-                let h = n.num("altura").unwrap_or(160.0);
+                let h = self.height(n, 160.0);
                 let Some(State::Pick(v)) = self.state.get_mut(&i) else { return None };
                 return ui.list(v, &items, w, h).then_some(EventKind::Changed);
             }
