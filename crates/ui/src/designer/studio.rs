@@ -149,6 +149,10 @@ enum Drag {
     Preview { at: (f32, f32), s0: (f32, f32), z: f32 },
     /// The view dragged with the middle button (or Space): the pointer and the offset then.
     Pan { at: (f32, f32), pan0: (f32, f32) },
+    /// The right edge of the left panel: its width then.
+    LeftEdge { at: f32, w0: f32 },
+    /// The line between the palette and the tree: the height of the tree then.
+    TreeSplit { at: f32, h0: f32 },
 }
 
 /// Where an anchor being dragged would go.
@@ -209,12 +213,39 @@ pub struct Studio {
     /// The rulers along the screen.
     pub rulers: bool,
     zoom_ask: Option<ZoomAsk>,
+    /// The width of the left panel (dragged at its edge).
+    pub left_w: f32,
+    /// The height of the tree (dragged at the line over it); 0 = not set yet.
+    tree_h: f32,
+    /// The groups of the palette closed (by their name), and the tree closed whole.
+    closed_groups: std::collections::HashSet<String>,
+    tree_open: bool,
+    /// The nodes of the tree closed (by their place: "0/2/1").
+    closed_nodes: std::collections::HashSet<String>,
 }
 
 impl Default for Studio {
     fn default() -> Self {
         Studio::new()
     }
+}
+
+/// A spring from `a` to `b` (the zigzag of a rule), `w` points thick.
+fn spring(ui: &mut Ui, a: (f32, f32), b: (f32, f32), horizontal: bool, col: crate::paint::Color, w: f32) {
+    let len = if horizontal { (b.0 - a.0).abs() } else { (b.1 - a.1).abs() };
+    if len < 2.0 {
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(a.0, a.1);
+    let steps = (len / 6.0).floor().max(1.0) as i32;
+    for k in 1..=steps {
+        let f = k as f32 / steps as f32;
+        let off = if k == steps { 0.0 } else if k % 2 == 0 { 3.0 } else { -3.0 };
+        let (x, y) = if horizontal { (a.0 + (b.0 - a.0) * f, a.1 + off) } else { (a.0 + off, a.1 + (b.1 - a.1) * f) };
+        pb.line_to(x, y);
+    }
+    ui.c.stroke(pb.finish(), &solid(col), w);
 }
 
 /// A color with another alpha.
@@ -328,6 +359,11 @@ impl Studio {
             pan: (0.0, 0.0),
             rulers: true,
             zoom_ask: None,
+            left_w: 210.0,
+            tree_h: 0.0,
+            closed_groups: Default::default(),
+            tree_open: true,
+            closed_nodes: Default::default(),
             testing: false,
             content_h: 0.0,
             out: None,
@@ -795,6 +831,7 @@ impl Studio {
         use crate::menu::MenuItem as M;
         let g = self.group();
         let in_c = !g.is_empty() && g.iter().all(|&k| self.constraint_parent(k).is_some());
+        let any = !g.is_empty();
         let many = g.len() > 1;
         let one = |id: &str, label: &str, on: bool| M::new(&format!("studio.{id}"), label, "").enabled(on);
         vec![
@@ -817,7 +854,14 @@ impl Studio {
             .enabled(in_c),
             M::submenu(
                 tr!("Esticar"),
-                vec![one("expand.h", tr!("Na horizontal (entre as âncoras)"), in_c), one("expand.v", tr!("Na vertical (entre as âncoras)"), in_c)],
+                vec![
+                    one("expand.h", tr!("Na horizontal (entre as âncoras)"), in_c),
+                    one("expand.v", tr!("Na vertical (entre as âncoras)"), in_c),
+                    M::Separator,
+                    // The way back: the size of the content again (the anchors stay).
+                    one("shrink.h", tr!("Largura do conteúdo (desfaz o esticar)"), any),
+                    one("shrink.v", tr!("Altura do conteúdo (desfaz o esticar)"), any),
+                ],
             )
             .enabled(in_c),
             M::submenu(
@@ -918,16 +962,31 @@ impl Studio {
                     "v" => &[1],
                     _ => &[0, 1],
                 };
+                let nodes = self.form.as_ref().map(|f| f.nodes().to_vec()).unwrap_or_default();
                 for &i in &g {
                     for &a in axes {
-                        Self::clear_side(i, a, &mut ch);
-                        Self::clear_side(i, a + 2, &mut ch);
-                        ch.push((i, SIDE[a], parent_side(a)));
-                        ch.push((i, SIDE[a + 2], parent_side(a + 2)));
                         if kind == "expand" {
+                            // Stretched between the anchors it has; a side without one goes to
+                            // the edge of the parent.
+                            for slot in [a, a + 2] {
+                                if anchor_of(&nodes[i], slot).is_none() {
+                                    Self::clear_side(i, slot, &mut ch);
+                                    ch.push((i, SIDE[slot], parent_side(slot)));
+                                }
+                            }
                             ch.push((i, if a == 0 { "width" } else { "height" }, "match".into()));
+                        } else {
+                            Self::clear_side(i, a, &mut ch);
+                            Self::clear_side(i, a + 2, &mut ch);
+                            ch.push((i, SIDE[a], parent_side(a)));
+                            ch.push((i, SIDE[a + 2], parent_side(a + 2)));
                         }
                     }
+                }
+            }
+            "shrink" => {
+                for &i in &g {
+                    ch.push((i, if arg == "v" { "height" } else { "width" }, "wrap".into()));
                 }
             }
             "align" if g.len() > 1 => {
@@ -1230,7 +1289,7 @@ impl Studio {
                 self.organize(a);
             }
         }
-        let lw = if panels.left { 210.0 } else { 0.0 };
+        let lw = if panels.left { self.left_w.clamp(150.0, (r.w * 0.4).max(150.0)) } else { 0.0 };
         let rw = if panels.right { 300.0 } else { 0.0 };
         let canvas = Rect::new(r.x + lw, r.y, r.w - lw - rw, r.h);
         if panels.left {
@@ -1268,8 +1327,36 @@ impl Studio {
         let t = ui.theme.clone();
         ui.c.fill_rect(r.x, r.y, r.w, r.h, &solid(t.list_bg));
         ui.c.fill_rect(r.x + r.w - 1.0, r.y, 1.0, r.h, &solid(t.separator));
-        // The palette above, with a search; the tree below.
-        let tree_h = (r.h * 0.38).max(140.0);
+        // The edge: dragged, the panel is wider or narrower.
+        let p = ui.pointer();
+        let edge = Rect::new(r.x + r.w - 4.0, r.y, 8.0, r.h);
+        if edge.contains(p) || matches!(self.drag, Some(Drag::LeftEdge { .. })) {
+            ui.set_cursor(Cursor::ColResize);
+        }
+        if ui.mouse_pressed() && edge.contains(p) && self.drag.is_none() {
+            self.drag = Some(Drag::LeftEdge { at: p.0, w0: r.w });
+        }
+        if let Some(Drag::LeftEdge { at, w0 }) = self.drag {
+            self.left_w = (w0 + p.0 - at).clamp(150.0, 480.0).round();
+        }
+        // The palette above, with a search; the tree below (its height dragged at the line
+        // between them; closed, only its title).
+        if self.tree_h <= 0.0 {
+            self.tree_h = (r.h * 0.38).max(140.0);
+        }
+        let tree_h = if self.tree_open { self.tree_h.clamp(80.0, (r.h - 120.0).max(80.0)) } else { 28.0 };
+        let split = Rect::new(r.x, r.y + r.h - tree_h - 3.0, r.w - 4.0, 6.0);
+        if self.tree_open {
+            if split.contains(p) || matches!(self.drag, Some(Drag::TreeSplit { .. })) {
+                ui.set_cursor(Cursor::RowResize);
+            }
+            if ui.mouse_pressed() && split.contains(p) && self.drag.is_none() {
+                self.drag = Some(Drag::TreeSplit { at: p.1, h0: tree_h });
+            }
+            if let Some(Drag::TreeSplit { at, h0 }) = self.drag {
+                self.tree_h = (h0 - (p.1 - at)).clamp(80.0, (r.h - 120.0).max(80.0)).round();
+            }
+        }
         let pr = Rect::new(r.x, r.y, r.w, r.h - tree_h);
         ui.area(Rect::new(r.x + 8.0, r.y + 8.0, r.w - 16.0, 24.0), |ui| {
             ui.search_field(&mut self.palette_filter, tr!("Buscar componente"), r.w - 16.0);
@@ -1290,8 +1377,27 @@ impl Studio {
                 if items.is_empty() {
                     continue;
                 }
-                ui.fonts.draw(ui.c, &group.to_uppercase(), x0 + 14.0, y + 12.0, 10.5, true, t.text_dim);
+                // The title of the group: a click opens or closes it (a search shows all).
+                let closed = filter.is_empty() && self.closed_groups.contains(group);
+                let hr = Rect::new(x0 + 4.0, y, body.w - 8.0, 18.0);
+                let hit = ui.hit(hr);
+                if hit.hover {
+                    ui.set_cursor(Cursor::Hand);
+                }
+                crate::ui::disclosure_triangle(ui.c, x0 + 12.0, y + 8.5, !closed, t.text_dim);
+                ui.fonts.draw(ui.c, &group.to_uppercase(), x0 + 22.0, y + 12.0, 10.5, true, if hit.hover { t.text } else { t.text_dim });
+                if hit.clicked && filter.is_empty() {
+                    if closed {
+                        self.closed_groups.remove(group);
+                    } else {
+                        self.closed_groups.insert(group.to_string());
+                    }
+                }
                 y += 18.0;
+                if closed {
+                    y += 4.0;
+                    continue;
+                }
                 for (tag, name) in items {
                     let ir = Rect::new(x0 + 6.0, y, body.w - 12.0, 22.0);
                     let hit = ui.hit(ir);
@@ -1335,26 +1441,47 @@ impl Studio {
         // The tree of the components.
         let tr_ = Rect::new(r.x, r.y + r.h - tree_h, r.w, tree_h);
         ui.c.fill_rect(tr_.x, tr_.y, tr_.w - 1.0, 1.0, &solid(t.separator));
-        ui.fonts.draw(ui.c, &tr!("Árvore").to_uppercase(), tr_.x + 14.0, tr_.y + 18.0, 10.5, true, t.text_dim);
+        let hr = Rect::new(tr_.x + 4.0, tr_.y + 4.0, tr_.w - 12.0, 20.0);
+        let hit = ui.hit(hr);
+        if hit.hover {
+            ui.set_cursor(Cursor::Hand);
+        }
+        crate::ui::disclosure_triangle(ui.c, tr_.x + 12.0, tr_.y + 14.5, self.tree_open, t.text_dim);
+        ui.fonts.draw(ui.c, &tr!("Árvore").to_uppercase(), tr_.x + 22.0, tr_.y + 18.0, 10.5, true, if hit.hover { t.text } else { t.text_dim });
+        if hit.clicked {
+            self.tree_open = !self.tree_open;
+        }
+        if !self.tree_open {
+            return;
+        }
         let Some(f) = &self.form else { return };
         let nodes = f.nodes().to_vec();
         let problems = self.problem_nodes();
         let sel = self.sel_index();
         let mut rows = Vec::new();
-        fn walk(nodes: &[Node], i: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
-            out.push((i, depth));
-            for &c in &nodes[i].children {
-                walk(nodes, c, depth + 1, out);
+        // The rows: (node, depth, place, has children). Below a closed one, nothing.
+        fn walk(nodes: &[Node], i: usize, depth: usize, place: String, closed: &std::collections::HashSet<String>, out: &mut Vec<(usize, usize, String, bool)>) {
+            let kids = !nodes[i].children.is_empty();
+            out.push((i, depth, place.clone(), kids));
+            if kids && !closed.contains(&place) {
+                for (k, &c) in nodes[i].children.iter().enumerate() {
+                    walk(nodes, c, depth + 1, format!("{place}/{k}"), closed, out);
+                }
             }
         }
-        walk(&nodes, 0, 0, &mut rows);
+        walk(&nodes, 0, 0, "0".into(), &self.closed_nodes, &mut rows);
+        let mut toggle_node = None;
         let area = Rect::new(tr_.x, tr_.y + 26.0, tr_.w - 1.0, tr_.h - 26.0);
         let mut off = self.tree_scroll_get();
         let mut pick = None;
         ui.scroll_view(area, &mut off, rows.len() as f32 * 20.0, |ui| {
             let (x0, y0) = ui.cursor();
-            for (k, &(i, depth)) in rows.iter().enumerate() {
+            for (k, (i, depth, place, kids)) in rows.iter().enumerate() {
+                let (i, depth) = (*i, *depth);
                 let rr = Rect::new(x0, y0 + k as f32 * 20.0, area.w, 20.0);
+                // The triangle of a node with children: opens or closes it.
+                let tri = Rect::new(rr.x + 2.0 + depth as f32 * 14.0, rr.y, 14.0, 20.0);
+                let on_tri = *kids && tri.contains(ui.pointer());
                 let hit = ui.hit(rr);
                 if Some(i) == sel {
                     ui.c.fill_rect(rr.x, rr.y, rr.w, rr.h, &solid(t.accent));
@@ -1364,7 +1491,10 @@ impl Studio {
                 let n = &nodes[i];
                 let fg = if Some(i) == sel { rgba(255, 255, 255, 255) } else { t.text };
                 let dim = if Some(i) == sel { rgba(235, 235, 255, 255) } else { t.text_dim };
-                let x = rr.x + 12.0 + depth as f32 * 14.0;
+                let x = rr.x + 16.0 + depth as f32 * 14.0;
+                if *kids {
+                    crate::ui::disclosure_triangle(ui.c, tri.x + 6.0, rr.y + 10.0, !self.closed_nodes.contains(place), dim);
+                }
                 ui.fonts.draw(ui.c, &n.tag, x, rr.y + 14.0, 12.0, false, fg);
                 let tw = ui.fonts.measure(&n.tag, 12.0, false);
                 let extra = n.attr("id").map(|s| s.to_string()).or_else(|| n.attr("text").map(|s| format!("\"{s}\""))).unwrap_or_default();
@@ -1374,12 +1504,19 @@ impl Studio {
                     ui.c.fill(circle(rr.x + rr.w - 12.0, rr.y + 10.0, 4.5), &solid(rgba(230, 160, 20, 255)));
                 }
                 ui.alloc(area.w, 20.0);
-                if hit.pressed {
+                if hit.pressed && on_tri {
+                    toggle_node = Some(place.clone());
+                } else if hit.pressed {
                     pick = Some(n.start);
                 }
             }
         });
         self.tree_scroll_set(off);
+        if let Some(pl) = toggle_node {
+            if !self.closed_nodes.remove(&pl) {
+                self.closed_nodes.insert(pl);
+            }
+        }
         if let Some(s) = pick {
             self.sel = Some(s);
             ui.drop_focus();
@@ -2089,28 +2226,49 @@ impl Studio {
     }
 
     /// The line of a rule: from the side of the component to its target, with the margin.
+    /// The line of a rule, as Android Studio draws it: from the target, the margin as a straight
+    /// line with a bar at each end (`|------|`, a fixed size); what is left to the component,
+    /// the room the rule takes up or gives (two rules pulling against each other), as a spring.
     fn rule_line(&self, ui: &mut Ui, a: (f32, f32), b: (f32, f32), margin: f32, horizontal: bool) {
         let accent = ui.theme.accent;
         let col = fade(accent, 220);
-        // A zigzag, as the springs of Android Studio: the rule pulls.
         let len = if horizontal { (b.0 - a.0).abs() } else { (b.1 - a.1).abs() };
         if len < 2.0 {
             return;
         }
-        let mut pb = PathBuilder::new();
-        pb.move_to(a.0, a.1);
-        let steps = (len / 6.0).floor().max(1.0) as i32;
-        for k in 1..=steps {
-            let f = k as f32 / steps as f32;
-            let off = if k == steps { 0.0 } else if k % 2 == 0 { 3.0 } else { -3.0 };
-            let (x, y) = if horizontal { (a.0 + (b.0 - a.0) * f, a.1 + off) } else { (a.0 + off, a.1 + (b.1 - a.1) * f) };
-            pb.line_to(x, y);
+        // From the target (b) toward the component (a).
+        let dir = if horizontal { (a.0 - b.0).signum() } else { (a.1 - b.1).signum() };
+        let fixed = margin.max(0.0).min(len);
+        let at = |d: f32| if horizontal { (b.0 + dir * d, b.1) } else { (b.0, b.1 + dir * d) };
+        let bar = |ui: &mut Ui, p: (f32, f32)| {
+            let path = if horizontal { seg(p.0, p.1 - 4.0, p.0, p.1 + 4.0) } else { seg(p.0 - 4.0, p.1, p.0 + 4.0, p.1) };
+            ui.c.stroke(path, &solid(col), 1.0);
+        };
+        if fixed >= 1.0 {
+            let e = at(fixed);
+            ui.c.stroke(seg(b.0, b.1, e.0, e.1), &solid(col), 1.0);
+            bar(ui, b);
+            bar(ui, e);
         }
-        ui.c.stroke(pb.finish(), &solid(col), 1.0);
+        let spring = len - fixed;
+        if spring >= 2.0 {
+            let s0 = at(fixed);
+            let mut pb = PathBuilder::new();
+            pb.move_to(s0.0, s0.1);
+            let steps = (spring / 6.0).floor().max(1.0) as i32;
+            for k in 1..=steps {
+                let f = fixed + spring * k as f32 / steps as f32;
+                let off = if k == steps { 0.0 } else if k % 2 == 0 { 3.0 } else { -3.0 };
+                let (x, y) = at(f);
+                pb.line_to(if horizontal { x } else { x + off }, if horizontal { y + off } else { y });
+            }
+            ui.c.stroke(pb.finish(), &solid(col), 1.0);
+        }
         if margin != 0.0 {
             let label = margin.round().to_string();
             let tw = ui.fonts.measure(&label, 10.5, false);
-            let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            // On the straight part: the number is that length.
+            let (mx, my) = if fixed >= 1.0 { at(fixed / 2.0) } else { ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0) };
             let (lx, ly) = if horizontal { (mx - tw / 2.0, my - 6.0) } else { (mx + 6.0, my + 4.0) };
             ui.c.fill(rrect(lx - 3.0, ly - 10.0, tw + 6.0, 13.0, 3.0), &solid(col));
             ui.fonts.draw(ui.c, &label, lx, ly, 10.5, false, rgba(255, 255, 255, 255));
@@ -2379,12 +2537,19 @@ impl Studio {
         let outer = [(b.x + 6.0, mid[0].1), (mid[1].0, b.y + 6.0), (b.x + b.w - 6.0, mid[2].1), (mid[3].0, b.y + b.h - 6.0)];
         let mut toggle = None;
         let mut margin_edit: Option<(usize, String)> = None;
+        // The mode of the width is changed on the whole line across the box (the springs too),
+        // and the one of the height on the line down; not on the circles.
+        let p = ui.pointer();
+        let near_circle = mid.iter().any(|&(cx, cy)| (p.0 - cx).abs() <= 8.0 && (p.1 - cy).abs() <= 8.0);
+        let bands = [Rect::new(b.x + 2.0, mid[0].1 - 7.0, b.w - 4.0, 14.0), Rect::new(mid[1].0 - 7.0, b.y + 2.0, 14.0, b.h - 4.0)];
+        let band_on = |a: usize| bands[a].contains(p) && !near_circle && !(a == 1 && bands[0].contains(p) && !inner.contains(p));
         for slot in 0..4 {
             let on = anchor_of(&n, slot).is_some();
             let (cx, cy) = mid[slot];
             if on {
                 let (ox, oy) = outer[slot];
-                self.rule_line(ui, (cx, cy), (ox, oy), 0.0, slot % 2 == 0);
+                let w = if band_on(slot % 2) { 2.0 } else { 1.0 };
+                spring(ui, (cx, cy), (ox, oy), slot % 2 == 0, fade(accent, 220), w);
                 // The margin, editable.
                 let key = format!("margin-{}", SIDE[slot]);
                 let fr = match slot {
@@ -2426,15 +2591,16 @@ impl Studio {
         for (a, key) in [(0, "width"), (1, "height")] {
             let m = mode_of(key);
             let r = if a == 0 { Rect::new(inner.x + 6.0, inner.y + inner.h / 2.0 - 6.0, inner.w - 12.0, 12.0) } else { Rect::new(inner.x + inner.w / 2.0 - 6.0, inner.y + 5.0, 12.0, inner.h - 10.0) };
-            let hit = ui.hit(r);
-            let col = if hit.hover { accent } else { t.text_dim };
-            self.mode_symbol(ui, r, a == 0, m, col);
-            if hit.hover {
+            let hit = ui.hit(bands[a]);
+            let hover = hit.hover && band_on(a);
+            let col = if hover { accent } else { t.text_dim };
+            self.mode_symbol(ui, r, a == 0, m, col, if hover { 2.0 } else { 1.2 });
+            if hover {
                 ui.set_cursor(Cursor::Hand);
                 let name = [tr!("fixo"), tr!("do conteúdo"), tr!("de uma regra à outra"), tr!("preenche o pai")][m];
-                ui.tooltip(r, &tr!("{}: {} (clique para trocar)", key, name));
+                ui.tooltip(bands[a], &tr!("{}: {} (clique para trocar)", key, name));
             }
-            if hit.clicked {
+            if hit.clicked && band_on(a) {
                 mode_change = Some((key, m));
             }
         }
@@ -2494,18 +2660,18 @@ impl Studio {
 
     /// The symbol of a mode of size: a bar (fixed), arrows to the inside (content), a spring
     /// (between the rules), arrows to the outside (fills).
-    fn mode_symbol(&self, ui: &mut Ui, r: Rect, horizontal: bool, mode: usize, col: crate::paint::Color) {
+    fn mode_symbol(&self, ui: &mut Ui, r: Rect, horizontal: bool, mode: usize, col: crate::paint::Color, lw: f32) {
         let (a, b, c) = if horizontal { ((r.x, r.y + r.h / 2.0), (r.x + r.w, r.y + r.h / 2.0), r.h / 2.0) } else { ((r.x + r.w / 2.0, r.y), (r.x + r.w / 2.0, r.y + r.h), r.w / 2.0) };
         let p = solid(col);
         match mode {
             0 => {
-                ui.c.stroke(seg(a.0, a.1, b.0, b.1), &p, 1.2);
+                ui.c.stroke(seg(a.0, a.1, b.0, b.1), &p, lw);
                 if horizontal {
-                    ui.c.stroke(seg(a.0, a.1 - c, a.0, a.1 + c), &p, 1.2);
-                    ui.c.stroke(seg(b.0, b.1 - c, b.0, b.1 + c), &p, 1.2);
+                    ui.c.stroke(seg(a.0, a.1 - c, a.0, a.1 + c), &p, lw);
+                    ui.c.stroke(seg(b.0, b.1 - c, b.0, b.1 + c), &p, lw);
                 } else {
-                    ui.c.stroke(seg(a.0 - c, a.1, a.0 + c, a.1), &p, 1.2);
-                    ui.c.stroke(seg(b.0 - c, b.1, b.0 + c, b.1), &p, 1.2);
+                    ui.c.stroke(seg(a.0 - c, a.1, a.0 + c, a.1), &p, lw);
+                    ui.c.stroke(seg(b.0 - c, b.1, b.0 + c, b.1), &p, lw);
                 }
             }
             2 => {
@@ -2522,7 +2688,7 @@ impl Studio {
                         pb.line_to(a.0 + off, a.1 + len * f);
                     }
                 }
-                ui.c.stroke(pb.finish(), &p, 1.2);
+                ui.c.stroke(pb.finish(), &p, lw);
             }
             _ => {
                 // Two chevrons: in (content) or out (fills).
@@ -2537,10 +2703,10 @@ impl Studio {
                     let (tx, ty) = pt(tip, 0.0);
                     let (ax, ay) = pt(tip - d * k, -k);
                     let (bx, by) = pt(tip - d * k, k);
-                    ui.c.stroke(seg(ax, ay, tx, ty), &p, 1.2);
-                    ui.c.stroke(seg(bx, by, tx, ty), &p, 1.2);
+                    ui.c.stroke(seg(ax, ay, tx, ty), &p, lw);
+                    ui.c.stroke(seg(bx, by, tx, ty), &p, lw);
                 }
-                ui.c.stroke(seg(a.0, a.1, b.0, b.1), &p, 1.2);
+                ui.c.stroke(seg(a.0, a.1, b.0, b.1), &p, lw);
             }
         }
     }
