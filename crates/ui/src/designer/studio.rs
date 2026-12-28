@@ -145,6 +145,11 @@ pub struct Studio {
     /// The other components selected with Shift+click (indices in the nodes): the selection is
     /// the first, the one the others align to.
     extra: Vec<usize>,
+    /// The keyboard belongs to the designer (the last click was on it, not on a code editor
+    /// beside it): the arrows move the selection, Ctrl+C/X/V/D copy, cut, paste and duplicate.
+    keys_here: bool,
+    /// Ctrl+V asked for the clipboard: where its components go when it comes.
+    paste_to: Option<Drop>,
 }
 
 impl Default for Studio {
@@ -274,6 +279,8 @@ impl Studio {
             tree_scroll: 0.0,
             rules_h_last: 150.0,
             extra: Vec::new(),
+            keys_here: false,
+            paste_to: None,
         }
     }
 
@@ -414,14 +421,129 @@ impl Studio {
     }
 
     pub fn delete_sel(&mut self) {
-        let (Some(f), Some(i)) = (self.form.as_ref(), self.sel_index()) else { return };
-        if i == 0 {
+        let Some(f) = self.form.as_ref() else { return };
+        // All of the selection, from the end of the text (the places before stay valid).
+        let mut starts: Vec<usize> = self.group().iter().map(|&k| f.nodes()[k].start).collect();
+        starts.sort_unstable_by(|a, b| b.cmp(a));
+        let mut text = self.src.clone();
+        for st in starts {
+            let Ok(f) = Form::parse(&text) else { break };
+            let Some(k) = f.nodes().iter().position(|n| n.start == st) else { continue };
+            if let Some(t) = edit::remove(&text, &f, k) {
+                text = t;
+            }
+        }
+        if text != self.src {
+            self.emit(text, None, None, None);
+            self.sel = None;
+            self.extra.clear();
+        }
+    }
+
+    /// The text of the selection (its tags as they are in the file), one after the other.
+    fn selection_text(&self) -> String {
+        let Some(f) = self.form.as_ref() else { return String::new() };
+        let mut g = self.group();
+        g.sort_by_key(|&k| f.nodes()[k].start);
+        // A node inside another selected one goes with it.
+        let all = g.clone();
+        g.retain(|&k| !all.iter().any(|&o| o != k && edit::within(f, k, o)));
+        g.iter().map(|&k| self.src[f.nodes()[k].start..f.nodes()[k].end].to_string()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Puts components (the text of tags) at `drop`. The ids already in the screen are taken
+    /// out of the copy (they must be unique); the rules that pointed to them stay.
+    fn paste_at(&mut self, text: &str, drop: Drop) {
+        let Some(f) = self.form.as_ref() else { return };
+        // Only tags of the format.
+        let wrapped = format!("<screen>{text}</screen>");
+        let Ok(probe) = Form::parse(&wrapped) else {
+            self.notice = Some(tr!("A área de transferência não tem componentes de uma tela.").to_string());
+            return;
+        };
+        let taken: Vec<String> = f.nodes().iter().filter_map(|n| n.attr("id").map(str::to_string)).collect();
+        let mut snippet = text.trim().to_string();
+        for n in probe.nodes() {
+            if let Some(id) = n.attr("id").filter(|id| taken.iter().any(|t| t == id)) {
+                snippet = snippet.replacen(&format!(" id=\"{id}\""), "", 1);
+            }
+        }
+        let e = edit::insert(&self.src, f, drop, &snippet);
+        self.emit(e.text, None, None, Some(e.start));
+    }
+
+    /// The keys of the designer (when the keyboard is its own).
+    fn keys(&mut self, ui: &mut Ui) {
+        if let (Some(d), Some(t)) = (self.paste_to, ui.take_paste()) {
+            self.paste_to = None;
+            self.paste_at(&t, d);
+        }
+        if !self.keys_here || self.testing || ui.has_focus() {
             return;
         }
-        if let Some(t) = edit::remove(&self.src, f, i) {
-            self.emit(t, None, None, None);
-            self.sel = None;
+        for k in ui.keys().to_vec() {
+            let step = if k.combo.starts_with("Shift+") { 8.0 } else { 1.0 };
+            let dir = match k.combo.trim_start_matches("Shift+") {
+                "Left" => Some((-step, 0.0)),
+                "Right" => Some((step, 0.0)),
+                "Up" => Some((0.0, -step)),
+                "Down" => Some((0.0, step)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = dir {
+                self.nudge(dx, dy);
+                continue;
+            }
+            match k.combo.as_str() {
+                "Ctrl+C" | "Ctrl+X" => {
+                    let t = self.selection_text();
+                    if !t.is_empty() {
+                        ui.copy(&t);
+                        if k.combo == "Ctrl+X" {
+                            self.delete_sel();
+                        }
+                    }
+                }
+                "Ctrl+V" => {
+                    self.paste_to = Some(self.drop_for_click());
+                    ui.request_paste();
+                }
+                "Ctrl+D" => {
+                    let t = self.selection_text();
+                    let Some(f) = self.form.as_ref() else { continue };
+                    let Some(i) = self.sel_index().filter(|&i| i != 0) else { continue };
+                    let p = f.nodes()[i].parent.unwrap_or(0);
+                    // After the last of the selection.
+                    let last = self.group().into_iter().max_by_key(|&k| f.nodes()[k].start).unwrap_or(i);
+                    let pos = f.nodes()[p].children.iter().position(|c| *c == last).map_or(0, |k| k + 1);
+                    if !t.is_empty() {
+                        self.paste_at(&t, Drop { parent: p, index: pos });
+                    }
+                }
+                _ => {}
+            }
         }
+    }
+
+    /// The arrows: moves the selection in its `<constraints>` (its margins or biases follow).
+    fn nudge(&mut self, dx: f32, dy: f32) {
+        let Some(f) = self.form.as_ref() else { return };
+        let mut ch = Vec::new();
+        for i in self.group() {
+            if self.constraint_parent(i).is_none() {
+                continue;
+            }
+            let Some(r) = self.rect(i) else { continue };
+            let m0 = [0, 1, 2, 3].map(|s| margin_of(&f.nodes()[i], s));
+            if dx != 0.0 {
+                self.place(i, 0, r.x + dx, r.w, m0, &mut ch);
+            }
+            if dy != 0.0 {
+                self.place(i, 1, r.y + dy, r.h, m0, &mut ch);
+            }
+        }
+        let key = self.sel_index().map(|i| (i, "nudge".to_string()));
+        self.set_attrs(ch, key);
     }
 
     /// The rect of a node in the last frame.
@@ -956,6 +1078,10 @@ impl Studio {
     /// Draws the Studio in `r`. Gives the edit of the frame, if any.
     pub fn show(&mut self, ui: &mut Ui, r: Rect, src: &str, panels: Panels) -> Option<StudioEdit> {
         self.sync(src);
+        if ui.mouse_pressed() {
+            self.keys_here = r.contains(ui.pointer());
+        }
+        self.keys(ui);
         // A pick of the Organize menu (it comes back as a menu action).
         for a in ui.menu_actions().to_vec() {
             if let Some(a) = a.strip_prefix("studio.") {
