@@ -47,6 +47,20 @@ enum ZoomAsk {
     Fit,
 }
 
+fn zoom_labels(pct: &str) -> [&str; 4] {
+    ["−", pct, "+", tr!("Ajustar")]
+}
+
+/// The widths of the segments of the box of the zoom (the percentage as wide as "800%").
+fn zoom_widths(ui: &Ui, labels: &[&str; 4]) -> [f32; 4] {
+    let pct = ui.fonts.measure("800%", 12.0, true).max(ui.fonts.measure(labels[1], 12.0, true));
+    [28.0, pct + 18.0, 28.0, ui.fonts.measure(labels[3], 12.0, false) + 20.0]
+}
+
+fn zoom_box_width(ui: &Ui) -> f32 {
+    zoom_widths(ui, &zoom_labels("800%")).iter().sum()
+}
+
 /// The next step of the zoom: the usual ones (25%, 33%, 50%, 67%, 100%, 150%, 200%…).
 fn zoom_step(z: f32, larger: bool) -> f32 {
     const STEPS: [f32; 13] = [0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0];
@@ -1787,7 +1801,8 @@ impl Studio {
             self.zoom_last = z;
         }
         // The box of the zoom, in the corner of the view: the mouse there is not the screen's.
-        let zbox = Rect::new(view.x + view.w - 212.0, view.y + view.h - 34.0, 204.0, 26.0);
+        let zw = zoom_box_width(ui);
+        let zbox = Rect::new(view.x + view.w - zw - 10.0, view.y + view.h - 34.0, zw, 26.0);
         ui.reserve(zbox);
         let sc = ui.c.scale;
         let old_clip = ui.c.clip();
@@ -1899,6 +1914,9 @@ impl Studio {
                     ui.c.fill_rect(at - 0.5, strip.y + RULER - 1.0 - len, 1.0, len, &solid(ink));
                     if is_major {
                         let label = format!("{}", v.round() as i64);
+                        let lw = ui.fonts.measure(&label, 9.0, false);
+                        // Over the small ticks: the number on the color of the ruler.
+                        ui.c.fill_rect(at + 1.5, strip.y + 1.0, lw + 3.0, 11.0, &solid(bg));
                         ui.fonts.draw(ui.c, &label, at + 3.0, strip.y + 10.0, 9.0, false, ink);
                     }
                 } else {
@@ -1906,9 +1924,12 @@ impl Studio {
                     if is_major {
                         // Up the strip, one figure under the other when it does not fit across.
                         let label = format!("{}", v.round() as i64);
-                        if ui.fonts.measure(&label, 8.5, false) <= RULER - 4.0 {
+                        let lw = ui.fonts.measure(&label, 8.5, false);
+                        if lw <= RULER - 4.0 {
+                            ui.c.fill_rect(strip.x + 1.0, at + 1.5, lw + 2.0, 10.5, &solid(bg));
                             ui.fonts.draw(ui.c, &label, strip.x + 2.0, at + 10.0, 8.5, false, ink);
                         } else {
+                            ui.c.fill_rect(strip.x + 2.0, at + 1.5, 8.0, label.chars().count() as f32 * 9.0 + 1.0, &solid(bg));
                             for (n, ch) in label.chars().enumerate() {
                                 ui.fonts.draw(ui.c, &ch.to_string(), strip.x + 3.0, at + 10.0 + n as f32 * 9.0, 9.0, false, ink);
                             }
@@ -1929,32 +1950,39 @@ impl Studio {
         ui.c.set_clip(old);
     }
 
-    /// The box of the zoom: smaller, the percentage (a click: 100%), larger, and fit.
+    /// The box of the zoom: smaller, the percentage (a click: 100%), larger, and fit. One
+    /// rounded box with its segments measured by their text (it fits in any language).
     fn zoom_box(&mut self, ui: &mut Ui, r: Rect, z: f32) {
         let t = ui.theme.clone();
-        ui.c.fill(rrect(r.x + 1.0, r.y + 2.0, r.w, r.h, 8.0), &solid(rgba(0, 0, 0, 30)));
-        ui.c.fill(rrect(r.x, r.y, r.w, r.h, 8.0), &solid(if t.dark { rgba(50, 50, 55, 245) } else { rgba(255, 255, 255, 245) }));
-        ui.c.stroke(rrect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0), &solid(t.separator), 1.0);
+        ui.c.fill(rrect(r.x + 1.0, r.y + 2.0, r.w, r.h, 7.0), &solid(rgba(0, 0, 0, 30)));
+        ui.c.fill(rrect(r.x, r.y, r.w, r.h, 7.0), &solid(if t.dark { rgba(50, 50, 55, 250) } else { rgba(255, 255, 255, 250) }));
+        ui.c.stroke(rrect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 7.0), &solid(t.separator), 1.0);
         let pct = format!("{}%", (z * 100.0).round());
+        let labels = zoom_labels(&pct);
+        let widths = zoom_widths(ui, &labels);
+        let tips = [tr!("Diminuir o zoom (Ctrl+−)"), tr!("Tamanho real (100%)"), tr!("Aumentar o zoom (Ctrl+=)"), tr!("Ajustar à vista (Ctrl+0)")];
+        let asks = [ZoomAsk::Out, ZoomAsk::Actual, ZoomAsk::In, ZoomAsk::Fit];
+        let mut x = r.x;
         let mut ask = None;
         ui.unreserved(|ui| {
-            ui.area(Rect::new(r.x + 4.0, r.y + 2.0, r.w - 8.0, 22.0), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing(4.0);
-                    if ui.small_button("−") {
-                        ask = Some(ZoomAsk::Out);
-                    }
-                    if ui.small_button(&pct) {
-                        ask = Some(ZoomAsk::Actual);
-                    }
-                    if ui.small_button("+") {
-                        ask = Some(ZoomAsk::In);
-                    }
-                    if ui.small_button(tr!("Ajustar")) {
-                        ask = Some(ZoomAsk::Fit);
-                    }
-                });
-            });
+            for k in 0..4 {
+                let seg_r = Rect::new(x, r.y, widths[k], r.h);
+                let hit = ui.hit(seg_r);
+                if hit.hover {
+                    ui.c.fill(rrect(seg_r.x + 2.0, seg_r.y + 2.0, seg_r.w - 4.0, seg_r.h - 4.0, 5.0), &solid(rgba(128, 128, 128, if hit.down { 70 } else { 36 })));
+                    ui.set_cursor(Cursor::Hand);
+                    ui.tooltip(seg_r, tips[k]);
+                }
+                let tw = ui.fonts.measure(labels[k], 12.0, k == 1);
+                ui.fonts.draw(ui.c, labels[k], seg_r.x + (seg_r.w - tw) / 2.0, r.y + 17.0, 12.0, k == 1, t.text);
+                if k > 0 {
+                    ui.c.fill_rect(x, r.y + 6.0, 1.0, r.h - 12.0, &solid(t.separator));
+                }
+                if hit.clicked {
+                    ask = Some(asks[k]);
+                }
+                x += widths[k];
+            }
         });
         if ask.is_some() {
             self.zoom_ask = ask;
