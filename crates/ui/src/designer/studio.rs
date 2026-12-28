@@ -620,8 +620,8 @@ impl Studio {
                 vec![
                     one("align.0", tr!("Bordas da esquerda"), in_c && many),
                     one("align.2", tr!("Bordas da direita"), in_c && many),
-                    one("align.1", tr!("Topos"), in_c && many),
-                    one("align.3", tr!("Bases das caixas"), in_c && many),
+                    one("align.1", tr!("Bordas de cima"), in_c && many),
+                    one("align.3", tr!("Bordas de baixo"), in_c && many),
                     M::Separator,
                     one("align.center-h", tr!("Centros na horizontal"), in_c && many),
                     one("align.center-v", tr!("Centros na vertical"), in_c && many),
@@ -817,9 +817,18 @@ impl Studio {
             // Where the selection is: the box of all of it.
             let rs: Vec<Rect> = order.iter().filter_map(|&k| self.rect(k)).collect();
             if let (Some(c), false) = (self.content_rect(parent), rs.is_empty()) {
-                let x = rs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
-                let y = rs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
-                wrapper = format!(r#" top="parent.top" start="parent.start" margin-top="{}" margin-start="{}""#, (y - c.y).max(0.0).round(), (x - c.x).max(0.0).round());
+                let x0 = rs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+                let y0 = rs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+                let x1 = rs.iter().map(|r| r.x + r.w).fold(f32::MIN, f32::max);
+                let y1 = rs.iter().map(|r| r.y + r.h).fold(f32::MIN, f32::max);
+                // Held to the nearest edge of the parent on each axis (the bottom buttons stay
+                // at the bottom when the window grows).
+                let (l, rr) = ((x0 - c.x).max(0.0).round(), (c.x + c.w - x1).max(0.0).round());
+                let (t, bb) = ((y0 - c.y).max(0.0).round(), (c.y + c.h - y1).max(0.0).round());
+                let h = if l <= rr { format!(r#" start="parent.start" margin-start="{l}""#) } else { format!(r#" end="parent.end" margin-end="{rr}""#) };
+                let v = if t <= bb { format!(r#" top="parent.top" margin-top="{t}""#) } else { format!(r#" bottom="parent.bottom" margin-bottom="{bb}""#) };
+                wrapper = format!("{v}{h}");
+                wrapper = wrapper.replace(r#" margin-start="0""#, "").replace(r#" margin-end="0""#, "").replace(r#" margin-top="0""#, "").replace(r#" margin-bottom="0""#, "");
             }
             if tag != "constraints" {
                 for &k in &order {
@@ -2010,7 +2019,10 @@ impl Studio {
         let own: &[&str] = TAGS.iter().find(|(tg, _)| *tg == n.tag).map_or(&[], |(_, a)| a);
         let filter = self.filter.to_lowercase();
         let keep = |k: &&str| filter.is_empty() || k.contains(&filter);
-        let main: Vec<&str> = own.iter().chain(COMMON.iter()).copied().filter(|k| !(n.tag == "screen" && matches!(*k, "visible" | "enabled" | "tooltip"))).filter(keep).collect();
+        let mut main: Vec<&str> = own.iter().chain(COMMON.iter()).copied().filter(|k| !(n.tag == "screen" && matches!(*k, "visible" | "enabled" | "tooltip"))).filter(keep).collect();
+        // Once each (the screen has its own width and height).
+        let mut seen = std::collections::HashSet::new();
+        main.retain(|k| seen.insert(*k));
         let mut seen = main.clone();
         let layout: Vec<&str> = LAYOUT
             .iter()
