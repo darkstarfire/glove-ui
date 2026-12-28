@@ -244,6 +244,13 @@ impl Default for Studio {
     }
 }
 
+/// The marks of a bias hold the thumb (0, 25, 50, 75 and 100%): near one, the value is that
+/// one, and it takes a little more to leave it. The middle is exact.
+fn bias_detent(v: f32) -> f32 {
+    let v = (v * 100.0).round() / 100.0;
+    [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().find(|m: &f32| (v - m).abs() <= 0.03).unwrap_or(v)
+}
+
 /// A spring from `a` to `b` (the zigzag of a rule), `w` points thick.
 fn spring(ui: &mut Ui, a: (f32, f32), b: (f32, f32), horizontal: bool, col: crate::paint::Color, w: f32) {
     let len = if horizontal { (b.0 - a.0).abs() } else { (b.1 - a.1).abs() };
@@ -808,7 +815,8 @@ impl Studio {
                 let hi = self.edge_of(parent, ew, es).unwrap_or(0.0) - m0[a + 2];
                 let free = hi - lo - size;
                 if free > 0.5 {
-                    let b = ((pos - lo) / free).clamp(0.0, 1.0);
+                    // The marks hold here too: dragged near the middle, it is the middle.
+                    let b = bias_detent(((pos - lo) / free).clamp(0.0, 1.0));
                     ch.push((i, if a == 0 { "bias-h" } else { "bias-v" }, format!("{:.2}", b)));
                 }
             }
@@ -979,21 +987,19 @@ impl Studio {
                 let nodes = self.form.as_ref().map(|f| f.nodes().to_vec()).unwrap_or_default();
                 for &i in &g {
                     for &a in axes {
-                        if kind == "expand" {
-                            // Stretched between the anchors it has; a side without one goes to
-                            // the edge of the parent.
-                            for slot in [a, a + 2] {
-                                if anchor_of(&nodes[i], slot).is_none() {
-                                    Self::clear_side(i, slot, &mut ch);
-                                    ch.push((i, SIDE[slot], parent_side(slot)));
-                                }
+                        // Between the anchors it has, with their margins (the space it keeps
+                        // from each side stays); a side without one goes to the edge of the
+                        // parent.
+                        for slot in [a, a + 2] {
+                            if anchor_of(&nodes[i], slot).is_none() {
+                                ch.push((i, SIDE[slot], parent_side(slot)));
                             }
+                        }
+                        if kind == "expand" {
                             ch.push((i, if a == 0 { "width" } else { "height" }, "match".into()));
                         } else {
-                            Self::clear_side(i, a, &mut ch);
-                            Self::clear_side(i, a + 2, &mut ch);
-                            ch.push((i, SIDE[a], parent_side(a)));
-                            ch.push((i, SIDE[a + 2], parent_side(a + 2)));
+                            // Centered: the bias back to the middle (its default).
+                            ch.push((i, if a == 0 { "bias-h" } else { "bias-v" }, String::new()));
                         }
                     }
                 }
@@ -2640,15 +2646,19 @@ impl Studio {
                 let key = if a == 0 { "bias-h" } else { "bias-v" };
                 let mut v = num(&n, key).unwrap_or(0.5);
                 let mut changed = false;
-                ui.area(Rect::new(x, y + h, w, 24.0), |ui| {
-                    ui.form_row(if a == 0 { tr!("Viés horizontal") } else { tr!("Viés vertical") }, 110.0, |ui| {
-                        changed = ui.slider(&mut v, 0.0, 1.0, w - 130.0);
-                    });
+                let name = if a == 0 { tr!("Viés horizontal") } else { tr!("Viés vertical") };
+                // The name and the value above, the slider the whole width below: the marks
+                // (0, 25, 50, 75, 100%) hold the thumb, so the middle is easy to hit.
+                let label = format!("{}: {}%", name, (v * 100.0).round());
+                ui.fonts.draw(ui.c, &label, x + 14.0, y + h + 13.0, 12.0, false, t.text);
+                ui.area(Rect::new(x + 6.0, y + h + 18.0, w - 12.0, 42.0), |ui| {
+                    let ticks = crate::ui::Ticks { count: 5, labels: &[(0.0, "0"), (0.25, "25"), (0.5, "50"), (0.75, "75"), (1.0, "100")], snap: false };
+                    changed = ui.slider_ticks(&mut v, 0.0, 1.0, w - 12.0, &ticks, true);
                 });
                 if changed {
-                    bias_change = Some((key, v));
+                    bias_change = Some((key, bias_detent(v)));
                 }
-                h += 28.0;
+                h += 62.0;
             }
         }
         let start = n.start;
