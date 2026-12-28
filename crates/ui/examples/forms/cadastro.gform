@@ -1,4 +1,4 @@
-<screen title="Cadastro" margin="20">
+<screen title="Cadastro" padding="20">
   <title text="Novo cliente"/>
   <small text="Os campos com * são obrigatórios."/>
   <spacer size="6"/>

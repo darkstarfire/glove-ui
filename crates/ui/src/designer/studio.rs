@@ -215,7 +215,7 @@ fn margin_of(n: &Node, slot: usize) -> f32 {
     num(n, &format!("margin-{}", SIDE[slot]))
         .or_else(|| alias.and_then(|a| num(n, a)))
         .or_else(|| num(n, if slot % 2 == 0 { "margin-h" } else { "margin-v" }))
-        .or_else(|| if matches!(n.tag.as_str(), "screen" | "panel") { None } else { num(n, "margin") })
+        .or_else(|| num(n, "margin"))
         .unwrap_or(0.0)
 }
 
@@ -239,9 +239,6 @@ fn padding_of(n: &Node) -> [f32; 4] {
             }
         }
     };
-    if matches!(n.tag.as_str(), "screen" | "panel") {
-        read("margin");
-    }
     read("padding");
     p
 }

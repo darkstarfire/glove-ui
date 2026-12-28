@@ -39,7 +39,12 @@ def value(a, v):
 def tag_sub(m):
     close, name, rest = m.group(1), m.group(2), m.group(3)
     name = TAGS.get(name, name)
-    rest = re.sub(r'([A-Za-z][\w-]*)(\s*=\s*)"([^"]*)"', lambda a: (lambda k: f'{k}{a.group(2)}"{value(k, a.group(3))}"')(attr(a.group(1))), rest)
+    def one(a):
+        raw = a.group(1)
+        # The old `margem` of <tela> and <painel> was their padding.
+        k = raw.replace('margem', 'padding', 1) if name in ('screen', 'panel') and raw in ('margem', 'margem-h', 'margem-v', 'margin', 'margin-h', 'margin-v') else attr(raw)
+        return f'{k}{a.group(2)}"{value(k, a.group(3))}"'
+    rest = re.sub(r'([A-Za-z][\w-]*)(\s*=\s*)"([^"]*)"', one, rest)
     return f'<{close}{name}{rest}'
 
 def convert(s):

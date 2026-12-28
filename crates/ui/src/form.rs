@@ -48,7 +48,7 @@ impl std::error::Error for FormError {}
 /// As tags que a tela conhece e os atributos próprios de cada uma (os comuns valem para
 /// todas: `id`, `visivel`, `ativo`, `dica`, `largura`, `altura`).
 pub const TAGS: &[(&str, &[&str])] = &[
-    ("screen", &["title", "margin", "spacing", "width", "height", "min-width", "min-height", "resizable"]),
+    ("screen", &["title", "spacing", "width", "height", "min-width", "min-height", "resizable"]),
     ("constraints", &["padding"]),
     ("stack", &["gravity"]),
     ("guide", &["orientation", "position"]),
@@ -58,7 +58,7 @@ pub const TAGS: &[(&str, &[&str])] = &[
     ("column", &["spacing", "gravity"]),
     ("row", &["spacing", "gravity"]),
     ("grid", &["columns", "label-width", "spacing"]),
-    ("panel", &["title", "margin", "spacing"]),
+    ("panel", &["title", "spacing"]),
     ("scroll", &["spacing", "direction"]),
     ("tabs", &["selected"]),
     ("tab", &["title", "spacing"]),
@@ -368,7 +368,8 @@ impl Form {
         // O fim da tag de abertura: depois do último atributo (ou do nome), o `>`.
         let mut after = start + 1 + n.tag_name().name().len();
         for a in n.attributes() {
-            let k = glove_layout::vocab::attr(a.name());
+            // The old `margem` of <tela> and <painel> was their padding.
+            let k = if matches!(a.name(), "margem" | "margem-h" | "margem-v") && matches!(tag.as_str(), "screen" | "panel") { std::borrow::Cow::Owned(a.name().replacen("margem", "padding", 1)) } else { glove_layout::vocab::attr(a.name()) };
             let k = k.as_ref();
             // A <set> takes the attributes of any component.
             let any = tag == "set" && TAGS.iter().any(|(_, a)| a.contains(&k));
@@ -641,7 +642,7 @@ impl Form {
         }
         let h = self.fill_h.unwrap_or(f32::MAX);
         self.apply_variants(ui.available_width(), h);
-        let pad = self.nodes[0].num("padding").or(self.nodes[0].num("margin")).unwrap_or(20.0);
+        let pad = self.nodes[0].num("padding").unwrap_or(20.0);
         self.bottom_pad = pad;
         self.layout_problems.clear();
         let (x, y) = ui.cursor();
@@ -859,20 +860,25 @@ impl Form {
             }
             "panel" => {
                 let title = n.get("title").map(str::to_string);
-                let pad = n.num("margin").unwrap_or(12.0);
+                let pad = n.num("padding").unwrap_or(12.0);
+                let top0 = ui.cursor().1;
                 if let Some(t) = &title {
                     ui.heading(t);
                 }
                 let (x, y) = ui.cursor();
                 let w = self.width(ui, n, ui.available_width());
                 let (_, last_h) = self.sizes.get(&i).copied().unwrap_or((0.0, 0.0));
-                ui.group_box(Rect::new(x, y, w, last_h + 2.0 * pad));
+                // The height the rules gave it (in a <constraints>, `match` or fixed), less the
+                // title: the box fills it.
+                let given = self.force.map(|f| f.1 - (y - top0)).filter(|h| *h > 2.0 * pad);
+                let box_h = given.unwrap_or(last_h + 2.0 * pad).max(last_h + 2.0 * pad);
+                ui.group_box(Rect::new(x, y, w, box_h));
                 let (cw, ch) = ui.area_size(Rect::new(x + pad, y + pad, w - 2.0 * pad, 0.0), |ui| self.children(ui, i));
                 if (ch - last_h).abs() > 0.5 {
                     ui.redraw = true;
                 }
                 self.sizes.insert(i, (cw, ch));
-                ui.alloc(w, ch + 2.0 * pad);
+                ui.alloc(w, box_h);
             }
             "scroll" => {
                 let (x, y) = ui.cursor();

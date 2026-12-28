@@ -286,16 +286,12 @@ impl<S: Source> Builder<'_, S> {
         if let Some(v) = self.num(i, "max-height") {
             nd.max[1] = v;
         }
-        // As margens e os recuos. Na `<tela>` e no `<painel>`, o `margem` antigo é o recuo.
-        let legacy = matches!(tag, "screen" | "panel");
+        // The margins and the paddings (the old `margem` of `<tela>` and `<painel>`, which was
+        // their padding, is read as `padding` by the loader).
         if tag == "screen" {
             nd.padding = [SCREEN_PADDING; 4];
         }
-        if legacy {
-            self.sides(i, "margin", &mut nd.padding);
-        } else {
-            self.sides(i, "margin", &mut nd.margin);
-        }
+        self.sides(i, "margin", &mut nd.margin);
         self.sides(i, "padding", &mut nd.padding);
         for (name, slot) in SIDES {
             if let Some(v) = self.num(i, &format!("gone-margin-{name}")) {
