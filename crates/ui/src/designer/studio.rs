@@ -1456,7 +1456,7 @@ impl Studio {
                 if let Some(f) = self.form.as_ref().filter(|f| !f.variants().0.is_empty()) {
                     let (_, on) = f.variants();
                     let text = if on.is_empty() {
-                        tr!("Variante: nenhuma (a tela base)").to_string()
+                        tr!("Variante: a base").to_string()
                     } else {
                         let names: Vec<String> = on.iter().map(|&v| variant_name(&f.nodes()[v])).collect();
                         tr!("Variante: {}", names.join(", ")).to_string()

@@ -1144,6 +1144,7 @@ mod tests {
         f.apply_variants(800.0, 600.0);
         assert_eq!(f.node("detail").unwrap().attr("visible"), None);
         assert_eq!(f.node("list").unwrap().attr("width"), Some("200"));
+        assert!(f.build_problems().is_empty(), "{:?}", f.build_problems());
         // A <set> of an id that does not exist, or out of a <variant>, is an error.
         assert!(Form::parse("<screen><variant><set id=\"x\" visible=\"gone\"/></variant></screen>").is_err());
         assert!(Form::parse("<screen><set id=\"x\"/></screen>").is_err());

@@ -55,7 +55,8 @@ pub fn build(src: &impl Source, root: usize) -> Built {
                 b.parent[c] = i;
             }
         }
-        if let Some(id) = src.attr(i, "id") {
+        // A <set> of a <variant> names the component it changes: not an id of its own.
+        if let Some(id) = src.attr(i, "id").filter(|_| !matches!(src.tag(i), "set" | "variant")) {
             if b.ids.insert(id.to_string(), i).is_some() {
                 b.problems.push(BuildProblem::DuplicateId { node: i, id: id.to_string() });
             }
