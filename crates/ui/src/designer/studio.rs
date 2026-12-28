@@ -33,6 +33,24 @@ const BAR_H: f32 = 34.0;
 /// The sizes of the preview ready to pick (the size classes of Android, and full HD).
 const PRESETS: [(&str, f32, f32); 4] = [("Compacta", 360.0, 800.0), ("Média", 700.0, 900.0), ("Expandida", 1280.0, 800.0), ("Full HD", 1920.0, 1080.0)];
 
+/// A variant by its size: "até 599 de largura", "a partir de 600 de largura"…
+fn variant_name(n: &Node) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = n.attr("min-width") {
+        parts.push(tr!("a partir de {} de largura", v).to_string());
+    }
+    if let Some(v) = n.attr("max-width") {
+        parts.push(tr!("até {} de largura", v).to_string());
+    }
+    if let Some(v) = n.attr("min-height") {
+        parts.push(tr!("a partir de {} de altura", v).to_string());
+    }
+    if let Some(v) = n.attr("max-height") {
+        parts.push(tr!("até {} de altura", v).to_string());
+    }
+    if parts.is_empty() { tr!("sempre").to_string() } else { parts.join(" e ") }
+}
+
 /// The palette: groups of (tag, name). `guia-v`/`guia-h` are guides with their orientation.
 pub fn palette() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     vec![
@@ -786,6 +804,15 @@ impl Studio {
                 ],
             )
             .enabled(!g.is_empty()),
+            M::submenu(
+                tr!("Telas estreitas (até 599)"),
+                vec![
+                    one("narrow.hide", tr!("Esconder a seleção nelas"), !g.is_empty()),
+                    one("narrow.stretch", tr!("Esticar a seleção nelas (de uma borda à outra)"), in_c),
+                    one("narrow.below", tr!("Pôr a seleção embaixo do primeiro nelas"), in_c && many),
+                ],
+            )
+            .enabled(!g.is_empty()),
             one("unpad", tr!("Tirar o recuo do contêiner (as regras vão até a borda)"), self.padded_container().is_some()),
             M::Separator,
             one("clear", tr!("Limpar as regras da seleção"), in_c),
@@ -915,6 +942,7 @@ impl Studio {
                 }
             }
             "wrap" => return self.wrap(arg, &g),
+            "narrow" => return self.narrow(arg, &g),
             "unpad" => {
                 // The padding goes into the margins of the children held to the parent: nothing
                 // moves, and `parent.start` becomes the edge of the container.
@@ -943,6 +971,56 @@ impl Studio {
         // Only the attributes there: an empty value of one not there changes nothing.
         ch.retain(|(k, a, v)| !v.is_empty() || nodes[*k].attr(a).is_some());
         self.set_attrs(ch, None);
+    }
+
+    /// Changes of the selection for the narrow screens: a `<set>` in the `<variant
+    /// max-width="599">` (made at the end of the screen when it is not there).
+    fn narrow(&mut self, what: &str, g: &[usize]) {
+        let Some(f) = self.form.as_ref() else { return };
+        if g.is_empty() {
+            return;
+        }
+        // The ids first (a <set> needs one).
+        let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
+        let ids: Vec<String> = g.iter().map(|&k| self.id_for(k, &mut ch)).collect();
+        let first = ids[0].clone();
+        let sets: Vec<String> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(n, id)| match what {
+                "hide" => Some(format!(r#"<set id="{id}" visible="gone"/>"#)),
+                "stretch" => Some(format!(r#"<set id="{id}" start="parent.start" end="parent.end" width="match"/>"#)),
+                "below" if n > 0 => Some(format!(r#"<set id="{id}" top="{}.bottom" start="{first}.start" margin-top="8"/>"#, ids[n - 1])),
+                _ => None,
+            })
+            .collect();
+        let t1 = if ch.is_empty() { self.src.clone() } else { edit::set_many(&self.src, f, &ch) };
+        let Ok(f1) = Form::parse(&t1) else { return };
+        let narrow = f1.variants().0.iter().copied().find(|&v| f1.nodes()[v].attr("max-width") == Some("599") && f1.nodes()[v].attr("min-width").is_none());
+        let text = match narrow {
+            Some(v) => {
+                let at = f1.nodes()[v].inner_end;
+                let sets = sets.join("\n    ");
+                if t1[at..].starts_with("/>") {
+                    // A <variant .../> closed on itself opens.
+                    format!("{}>\n    {sets}\n  </variant>{}", &t1[..at], &t1[at + 2..])
+                } else {
+                    format!("{}\n    {sets}\n  {}", t1[..at].trim_end(), &t1[at..])
+                }
+            }
+            None => {
+                let at = f1.nodes()[0].inner_end;
+                let block = format!("  <variant max-width=\"599\">\n    {}\n  </variant>\n", sets.join("\n    "));
+                let head = t1[..at].trim_end_matches([' ', '\t']);
+                format!("{head}{block}{}", &t1[at..])
+            }
+        };
+        if Form::parse(&text).is_err() {
+            self.notice = Some(tr!("Não deu para escrever a variante: confira o XML.").to_string());
+            return;
+        }
+        self.emit(text, None, g.first().copied(), None);
+        self.notice = Some(tr!("Feito na variante das telas estreitas: mude a prévia para Compacta para ver.").to_string());
     }
 
     /// The `<constraints>` of the selection (itself, or its parent) when it has a padding.
@@ -1377,6 +1455,17 @@ impl Studio {
                 }
                 // Without room (the split mode), the shorter name.
                 ui.checkbox(&mut rtl, if r.w > 640.0 { tr!("Direita para a esquerda") } else { tr!("RTL") });
+                // The variants of the screen: which one holds at the size of the preview.
+                if let Some(f) = self.form.as_ref().filter(|f| !f.variants().0.is_empty()) {
+                    let (_, on) = f.variants();
+                    let text = if on.is_empty() {
+                        tr!("Variante: nenhuma (a tela base)").to_string()
+                    } else {
+                        let names: Vec<String> = on.iter().map(|&v| variant_name(&f.nodes()[v])).collect();
+                        tr!("Variante: {}", names.join(", ")).to_string()
+                    };
+                    ui.small(&text);
+                }
             });
         });
         if pick != was && !(was == usize::MAX && pick == names.len() - 1) {

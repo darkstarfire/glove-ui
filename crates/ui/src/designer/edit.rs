@@ -241,7 +241,8 @@ fn escape(v: &str) -> String {
 pub fn set_attr(src: &str, form: &Form, i: usize, key: &str, value: &str) -> String {
     let n = &form.nodes()[i];
     let mut text = src.to_string();
-    match n.attrs.iter().position(|(k, _)| k == key) {
+    // Only the attributes in the text (a variant can add others to the preview).
+    match n.attrs.iter().take(n.values.len()).position(|(k, _)| k == key) {
         Some(k) => {
             let v = n.values[k].clone();
             if value.is_empty() {
@@ -275,7 +276,8 @@ pub fn set_many(src: &str, form: &Form, changes: &[(usize, &str, String)]) -> St
     let mut inserts: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
     for (i, key, value) in last {
         let n = &form.nodes()[i];
-        match n.attrs.iter().position(|(k, _)| k == key) {
+        // Only the attributes in the text (a variant can add others to the preview).
+    match n.attrs.iter().take(n.values.len()).position(|(k, _)| k == key) {
             Some(k) => {
                 let v = n.values[k].clone();
                 if value.is_empty() {
@@ -389,7 +391,7 @@ mod tests {
 
     #[test]
     fn cada_componente_novo_e_valido() {
-        for (tag, _) in crate::form::TAGS.iter().filter(|(t, _)| *t != "screen" && *t != "tab") {
+        for (tag, _) in crate::form::TAGS.iter().filter(|(t, _)| !matches!(*t, "screen" | "tab" | "variant" | "set")) {
             let form = f(SRC);
             let e = insert(SRC, &form, Drop { parent: 0, index: 0 }, &snippet(tag));
             assert!(Form::parse(&e.text).is_ok(), "{tag}: {}", e.text);

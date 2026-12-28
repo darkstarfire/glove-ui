@@ -79,11 +79,15 @@ pub const TAGS: &[(&str, &[&str])] = &[
     ("progress", &["value"]),
     ("separator", &[]),
     ("spacer", &["size"]),
+    // A variant of the screen for a size (the alternative layouts of Android): its `<set>`
+    // change attributes of components while the window fits it.
+    ("variant", &["min-width", "max-width", "min-height", "max-height"]),
+    ("set", &[]),
 ];
 
 pub const COMMON: &[&str] = &["id", "visible", "enabled", "tooltip", "width", "height"];
 
-pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack"];
+pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack", "variant"];
 
 /// Os atributos de disposição, que valem em todos os componentes (o motor `glove-layout`):
 /// as âncoras num `<restricoes>`, os tamanhos, as margens e os recuos.
@@ -191,6 +195,12 @@ pub struct Form {
     /// A altura da área da tela (o desenhador, numa prévia menor que a janela) e onde ela começa.
     fill_h: Option<f32>,
     top_y: f32,
+    /// The `<variant>` nodes (not among the children of the screen: they are not drawn) and
+    /// the attributes of every node as the file has them (a variant changes a copy).
+    variants: Vec<usize>,
+    base: Vec<Vec<(String, String)>>,
+    /// The variants that hold now (their indices in `variants`).
+    active: Vec<usize>,
 }
 
 /// A janela como a `<tela>` a pede.
@@ -312,6 +322,9 @@ impl Form {
             bottom_pad: 20.0,
             fill_h: None,
             top_y: 0.0,
+            variants: Vec::new(),
+            base: Vec::new(),
+            active: Vec::new(),
         };
         let root = doc.root_element();
         if glove_layout::vocab::tag(root.tag_name().name()) != "screen" {
@@ -319,6 +332,18 @@ impl Form {
             return Err(FormError { line: p.row, col: p.col, msg: format!("a raiz é <tela>, não <{}>", root.tag_name().name()) });
         }
         form.read(&doc, root, None, src)?;
+        form.base = form.nodes.iter().map(|n| n.attrs.clone()).collect();
+        // The ids a <set> points to must exist.
+        for &v in &form.variants {
+            for &c in &form.nodes[v].children {
+                let n = &form.nodes[c];
+                if let Some(id) = n.get("id") {
+                    if !form.ids.contains_key(id) {
+                        return Err(FormError { line: n.line, col: n.col, msg: format!("<set> changes \"{id}\", which is not in the screen") });
+                    }
+                }
+            }
+        }
         form.rebuild();
         Ok(form)
     }
@@ -345,7 +370,9 @@ impl Form {
         for a in n.attributes() {
             let k = glove_layout::vocab::attr(a.name());
             let k = k.as_ref();
-            if !COMMON.contains(&k) && !own.contains(&k) && !LAYOUT.contains(&k) {
+            // A <set> takes the attributes of any component.
+            let any = tag == "set" && TAGS.iter().any(|(_, a)| a.contains(&k));
+            if !COMMON.contains(&k) && !own.contains(&k) && !LAYOUT.contains(&k) && !any {
                 return Err(err(format!("<{tag}> não tem o atributo \"{k}\"")));
             }
             attrs.push((k.to_string(), glove_layout::vocab::value(k, a.value()).into_owned()));
@@ -360,7 +387,7 @@ impl Form {
         let inner_end = if self_closing { attr_at } else { src[..end].rfind("</").unwrap_or(end) };
         let idx = self.nodes.len();
         self.nodes.push(Node { tag: tag.clone(), attrs, children: Vec::new(), line: p.row, col: p.col, start, end, values, attr_at, inner_end, parent });
-        if let Some(id) = self.nodes[idx].get("id").map(str::to_string) {
+        if let Some(id) = self.nodes[idx].get("id").map(str::to_string).filter(|_| tag != "set") {
             if self.ids.insert(id.clone(), idx).is_some() {
                 return Err(err(format!("o id \"{id}\" aparece duas vezes")));
             }
@@ -376,7 +403,20 @@ impl Form {
                     let q = doc.text_pos_at(c.range().start);
                     return Err(FormError { line: q.row, col: q.col, msg: "dentro de <abas> só vai <aba>".into() });
                 }
-                kids.push(self.read(doc, c, Some(idx), src)?);
+                let ctag = glove_layout::vocab::tag(c.tag_name().name());
+                let q = doc.text_pos_at(c.range().start);
+                if ctag == "variant" && tag != "screen" {
+                    return Err(FormError { line: q.row, col: q.col, msg: "<variant> goes right inside <screen>".into() });
+                }
+                if (tag == "variant") != (ctag == "set") {
+                    return Err(FormError { line: q.row, col: q.col, msg: "<set> goes inside <variant>, and only <set> goes there".into() });
+                }
+                let k = self.read(doc, c, Some(idx), src)?;
+                if ctag == "variant" {
+                    self.variants.push(k);
+                } else {
+                    kids.push(k);
+                }
             } else if c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty()) {
                 return Err(err(format!("texto solto dentro de <{tag}>: use o atributo texto")));
             }
@@ -481,15 +521,59 @@ impl Form {
             ("selected", Some(State::Index(v))) => *v = value.trim().parse().unwrap_or(*v),
             ("selected", Some(State::Pick(v))) => *v = value.trim().parse().ok(),
             _ => {
-                let n = &mut self.nodes[i];
-                match n.attrs.iter_mut().find(|(k, _)| k == prop) {
-                    Some(a) => a.1 = value.to_string(),
-                    None => n.attrs.push((prop.to_string(), value.to_string())),
+                for attrs in [&mut self.nodes[i].attrs, &mut self.base[i]] {
+                    match attrs.iter_mut().find(|(k, _)| k == prop) {
+                        Some(a) => a.1 = value.to_string(),
+                        None => attrs.push((prop.to_string(), value.to_string())),
+                    }
                 }
                 self.rebuild();
             }
         }
         true
+    }
+
+    /// The variants that hold for a screen of `w` × `h`, in the order of the file.
+    pub fn variants_for(&self, w: f32, h: f32) -> Vec<usize> {
+        let fits = |v: usize| {
+            let n = &self.nodes[v];
+            n.num("min-width").is_none_or(|m| w >= m) && n.num("max-width").is_none_or(|m| w <= m) && n.num("min-height").is_none_or(|m| h >= m) && n.num("max-height").is_none_or(|m| h <= m)
+        };
+        (0..self.variants.len()).filter(|&k| fits(self.variants[k])).collect()
+    }
+
+    /// The `<variant>` nodes (indices in `nodes`), and the ones that hold in the last frame.
+    pub fn variants(&self) -> (&[usize], Vec<usize>) {
+        (&self.variants, self.active.iter().map(|&k| self.variants[k]).collect())
+    }
+
+    /// Gives the nodes the attributes of the variants that hold for this size.
+    fn apply_variants(&mut self, w: f32, h: f32) {
+        if self.variants.is_empty() {
+            return;
+        }
+        let now = self.variants_for(w, h);
+        if now == self.active {
+            return;
+        }
+        for (n, b) in self.nodes.iter_mut().zip(&self.base) {
+            n.attrs.clone_from(b);
+        }
+        for &k in &now {
+            for c in self.nodes[self.variants[k]].children.clone() {
+                let set = self.base[c].clone();
+                let Some(&t) = set.iter().find(|(a, _)| a == "id").and_then(|(_, id)| self.ids.get(id)) else { continue };
+                for (a, v) in set.into_iter().filter(|(a, _)| a != "id") {
+                    let attrs = &mut self.nodes[t].attrs;
+                    match attrs.iter_mut().find(|(k, _)| *k == a) {
+                        Some(x) => x.1 = v,
+                        None => attrs.push((a, v)),
+                    }
+                }
+            }
+        }
+        self.active = now;
+        self.rebuild();
     }
 
     /// Monta de novo a árvore do motor (o arquivo mudou, ou um atributo pelo código).
@@ -555,6 +639,8 @@ impl Form {
         if self.nodes.is_empty() {
             return;
         }
+        let h = self.fill_h.unwrap_or(f32::MAX);
+        self.apply_variants(ui.available_width(), h);
         let pad = self.nodes[0].num("padding").or(self.nodes[0].num("margin")).unwrap_or(20.0);
         self.bottom_pad = pad;
         self.layout_problems.clear();
@@ -1028,5 +1114,32 @@ mod tests {
         // A meta é menos de 1 ms, no build otimizado (`cargo test --release`); sem otimização e com os
         // outros testes em paralelo, só um limite largo.
         assert!(each.as_micros() < if cfg!(debug_assertions) { 50_000 } else { 1000 }, "{each:?}");
+    }
+
+    #[test]
+    fn a_variant_changes_the_screen_below_its_width() {
+        let src = r#"<screen padding="0">
+  <constraints width="fill" height="300">
+    <list id="list" items="A|B" top="parent.top" start="parent.start" width="200"/>
+    <panel id="detail" top="parent.top" start="list.end" end="parent.end" width="match"/>
+  </constraints>
+  <variant max-width="599">
+    <set id="detail" visible="gone"/>
+    <set id="list" end="parent.end" width="match"/>
+  </variant>
+</screen>"#;
+        let mut f = Form::parse(src).unwrap();
+        assert_eq!(f.nodes()[0].children.len(), 1, "the variant is not drawn");
+        assert!(f.variants_for(800.0, 600.0).is_empty());
+        assert_eq!(f.variants_for(400.0, 600.0), vec![0]);
+        f.apply_variants(400.0, 600.0);
+        assert_eq!(f.node("detail").unwrap().attr("visible"), Some("gone"));
+        assert_eq!(f.node("list").unwrap().attr("width"), Some("match"));
+        f.apply_variants(800.0, 600.0);
+        assert_eq!(f.node("detail").unwrap().attr("visible"), None);
+        assert_eq!(f.node("list").unwrap().attr("width"), Some("200"));
+        // A <set> of an id that does not exist, or out of a <variant>, is an error.
+        assert!(Form::parse("<screen><variant><set id=\"x\" visible=\"gone\"/></variant></screen>").is_err());
+        assert!(Form::parse("<screen><set id=\"x\"/></screen>").is_err());
     }
 }
