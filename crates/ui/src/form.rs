@@ -48,52 +48,52 @@ impl std::error::Error for FormError {}
 /// As tags que a tela conhece e os atributos próprios de cada uma (os comuns valem para
 /// todas: `id`, `visivel`, `ativo`, `dica`, `largura`, `altura`).
 pub const TAGS: &[(&str, &[&str])] = &[
-    ("tela", &["titulo", "margem", "espaco", "largura", "altura", "min-largura", "min-altura", "redimensionavel"]),
-    ("restricoes", &["recuo"]),
-    ("camadas", &["gravidade"]),
-    ("guia", &["orientacao", "pos"]),
-    ("barreira", &["lado", "ids"]),
-    ("grupo", &["ids", "visivel"]),
-    ("fluxo", &["ids", "quebra", "espaco", "gravidade"]),
-    ("coluna", &["espaco", "gravidade"]),
-    ("linha", &["espaco", "gravidade"]),
-    ("grade", &["colunas", "largura-rotulo", "espaco"]),
-    ("painel", &["titulo", "margem", "espaco"]),
-    ("rolagem", &["espaco", "direcao"]),
-    ("abas", &["selecionada"]),
-    ("aba", &["titulo", "espaco"]),
-    ("rotulo", &["texto", "cor", "negrito", "tamanho"]),
-    ("titulo", &["texto", "cor"]),
-    ("pequeno", &["texto", "cor"]),
-    ("paragrafo", &["texto"]),
-    ("botao", &["texto", "padrao"]),
-    ("campo", &["valor"]),
-    ("senha", &["valor"]),
-    ("busca", &["valor", "dica-vazia"]),
-    ("texto", &["valor"]),
-    ("caixa", &["texto", "marcado"]),
-    ("opcoes", &["itens", "selecionado"]),
-    ("menu", &["itens", "selecionado"]),
-    ("deslizante", &["min", "max", "valor"]),
-    ("lista", &["itens", "selecionado"]),
-    ("progresso", &["valor"]),
-    ("separador", &[]),
-    ("espaco", &["tamanho"]),
+    ("screen", &["title", "margin", "spacing", "width", "height", "min-width", "min-height", "resizable"]),
+    ("constraints", &["padding"]),
+    ("stack", &["gravity"]),
+    ("guide", &["orientation", "position"]),
+    ("barrier", &["side", "ids"]),
+    ("group", &["ids", "visible"]),
+    ("flow", &["ids", "wrap", "spacing", "gravity"]),
+    ("column", &["spacing", "gravity"]),
+    ("row", &["spacing", "gravity"]),
+    ("grid", &["columns", "label-width", "spacing"]),
+    ("panel", &["title", "margin", "spacing"]),
+    ("scroll", &["spacing", "direction"]),
+    ("tabs", &["selected"]),
+    ("tab", &["title", "spacing"]),
+    ("label", &["text", "color", "bold", "size"]),
+    ("title", &["text", "color"]),
+    ("small", &["text", "color"]),
+    ("paragraph", &["text"]),
+    ("button", &["text", "default"]),
+    ("field", &["value"]),
+    ("password", &["value"]),
+    ("search", &["value", "placeholder"]),
+    ("textarea", &["value"]),
+    ("checkbox", &["text", "checked"]),
+    ("radio", &["items", "selected"]),
+    ("dropdown", &["items", "selected"]),
+    ("slider", &["min", "max", "value"]),
+    ("list", &["items", "selected"]),
+    ("progress", &["value"]),
+    ("separator", &[]),
+    ("spacer", &["size"]),
 ];
 
-pub const COMMON: &[&str] = &["id", "visivel", "ativo", "dica", "largura", "altura"];
+pub const COMMON: &[&str] = &["id", "visible", "enabled", "tooltip", "width", "height"];
 
-pub const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", "rolagem", "abas", "aba", "restricoes", "camadas"];
+pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack"];
 
 /// Os atributos de disposição, que valem em todos os componentes (o motor `glove-layout`):
 /// as âncoras num `<restricoes>`, os tamanhos, as margens e os recuos.
 pub const LAYOUT: &[&str] = &[
-    "topo", "baixo", "inicio", "fim", "esquerda", "direita", "base",
-    "margem", "margem-h", "margem-v", "margem-topo", "margem-baixo", "margem-inicio", "margem-fim", "margem-esquerda", "margem-direita",
-    "recuo", "recuo-h", "recuo-v", "recuo-topo", "recuo-baixo", "recuo-inicio", "recuo-fim", "recuo-esquerda", "recuo-direita",
-    "margem-se-sumir-topo", "margem-se-sumir-baixo", "margem-se-sumir-inicio", "margem-se-sumir-fim",
-    "vies-h", "vies-v", "cadeia-h", "cadeia-v", "peso", "peso-h", "peso-v", "proporcao",
-    "min-largura", "max-largura", "min-altura", "max-altura", "alinhar", "circulo", "raio", "angulo",
+    "top", "bottom", "start", "end", "left", "right", "baseline",
+    "margin", "margin-h", "margin-v", "margin-top", "margin-bottom", "margin-start", "margin-end", "margin-left", "margin-right",
+    "padding", "padding-h", "padding-v", "padding-top", "padding-bottom", "padding-start", "padding-end", "padding-left", "padding-right",
+    "gone-margin-top", "gone-margin-bottom", "gone-margin-start", "gone-margin-end",
+    "bias-h", "bias-v", "chain-h", "chain-v", "weight", "weight-h", "weight-v", "ratio",
+    "min-width", "max-width", "min-height", "max-height", "align", "circle", "radius", "angle",
 ];
 
 /// Um nó da tela: a tag, os atributos (na ordem do arquivo) e os filhos.
@@ -121,8 +121,9 @@ pub struct Node {
 
 impl Node {
     /// O valor de um atributo.
+    /// The value of an attribute, by its English name (a Portuguese alias also works).
     pub fn attr(&self, k: &str) -> Option<&str> {
-        self.get(k)
+        self.get(&glove_layout::vocab::attr(k))
     }
 }
 
@@ -132,7 +133,7 @@ impl Node {
     }
     fn yes(&self, k: &str, default: bool) -> bool {
         match self.get(k) {
-            Some(v) => matches!(v, "sim" | "true" | "1" | "yes"),
+            Some(v) => matches!(v, "yes" | "true" | "1" | "sim"),
             None => default,
         }
     }
@@ -231,15 +232,15 @@ struct FormMeasure<'a> {
 impl glove_layout::Measure for FormMeasure<'_> {
     fn measure(&mut self, i: usize, max_w: f32) -> (f32, f32) {
         let n = &self.nodes[i];
-        let text = n.get("texto").unwrap_or("");
-        let fixed_w = n.num("largura");
+        let text = n.get("text").unwrap_or("");
+        let fixed_w = n.num("width");
         let label = |px: f32, bold: bool| (self.fonts.measure(text, px, bold).ceil(), (px * 1.35).ceil());
         let drawn_h = |d: f32| self.drawn.get(&i).map_or(d, |s| s.1);
         match n.tag.as_str() {
-            "rotulo" => label(n.num("tamanho").unwrap_or(13.0), n.yes("negrito", false)),
-            "titulo" => label(13.0, true),
-            "pequeno" => label(11.0, false),
-            "paragrafo" => {
+            "label" => label(n.num("size").unwrap_or(13.0), n.yes("bold", false)),
+            "title" => label(13.0, true),
+            "small" => label(11.0, false),
+            "paragraph" => {
                 let max = if max_w.is_finite() && max_w > 0.0 { max_w } else { f32::INFINITY };
                 let (mut lines, mut widest, mut line) = (0usize, 0.0f32, String::new());
                 for word in text.split_whitespace() {
@@ -258,15 +259,15 @@ impl glove_layout::Measure for FormMeasure<'_> {
                 }
                 (widest.ceil(), lines as f32 * 17.0)
             }
-            "botao" => ((self.fonts.measure(text, 13.0, false) + 32.0).max(70.0).ceil(), 22.0),
-            "campo" | "senha" | "busca" | "menu" | "progresso" | "deslizante" => (fixed_w.unwrap_or(match n.tag.as_str() {
-                "campo" | "senha" | "progresso" => 200.0,
+            "button" => ((self.fonts.measure(text, 13.0, false) + 32.0).max(70.0).ceil(), 22.0),
+            "field" | "password" | "search" | "dropdown" | "progress" | "slider" => (fixed_w.unwrap_or(match n.tag.as_str() {
+                "field" | "password" | "progress" => 200.0,
                 _ => 160.0,
             }), drawn_h(22.0)),
-            "texto" | "lista" => (fixed_w.unwrap_or(max_w.min(400.0)), n.num("altura").unwrap_or(if n.tag == "texto" { 120.0 } else { 160.0 })),
-            "separador" => (max_w.min(10000.0), 2.0),
-            "espaco" => {
-                let t = n.num("tamanho").unwrap_or(8.0);
+            "textarea" | "list" => (fixed_w.unwrap_or(max_w.min(400.0)), n.num("height").unwrap_or(if n.tag == "textarea" { 120.0 } else { 160.0 })),
+            "separator" => (max_w.min(10000.0), 2.0),
+            "spacer" => {
+                let t = n.num("size").unwrap_or(8.0);
                 (t, t)
             }
             _ => self.drawn.get(&i).copied().unwrap_or((fixed_w.unwrap_or(max_w.min(200.0)), 22.0)),
@@ -276,10 +277,10 @@ impl glove_layout::Measure for FormMeasure<'_> {
     fn baseline(&mut self, i: usize, h: f32) -> f32 {
         let n = &self.nodes[i];
         match n.tag.as_str() {
-            "rotulo" => n.num("tamanho").unwrap_or(13.0),
-            "titulo" => 13.0,
-            "pequeno" => 11.0,
-            "paragrafo" => 12.0,
+            "label" => n.num("size").unwrap_or(13.0),
+            "title" => 13.0,
+            "small" => 11.0,
+            "paragraph" => 12.0,
             // Os controles de 22: o texto deles fica em 15.
             _ => h / 2.0 + 4.0,
         }
@@ -313,7 +314,7 @@ impl Form {
             top_y: 0.0,
         };
         let root = doc.root_element();
-        if root.tag_name().name() != "tela" {
+        if glove_layout::vocab::tag(root.tag_name().name()) != "screen" {
             let p = doc.text_pos_at(root.range().start);
             return Err(FormError { line: p.row, col: p.col, msg: format!("a raiz é <tela>, não <{}>", root.tag_name().name()) });
         }
@@ -329,7 +330,8 @@ impl Form {
     }
 
     fn read(&mut self, doc: &roxmltree::Document, n: roxmltree::Node, parent: Option<usize>, src: &str) -> Result<usize, FormError> {
-        let tag = n.tag_name().name().to_string();
+        // The names are kept in English (the Portuguese ones of the first screens are aliases).
+        let tag = glove_layout::vocab::tag(n.tag_name().name()).to_string();
         let start = n.range().start;
         let p = doc.text_pos_at(start);
         let err = |msg: String| FormError { line: p.row, col: p.col, msg };
@@ -339,13 +341,14 @@ impl Form {
         let mut attrs = Vec::new();
         let mut values = Vec::new();
         // O fim da tag de abertura: depois do último atributo (ou do nome), o `>`.
-        let mut after = start + 1 + tag.len();
+        let mut after = start + 1 + n.tag_name().name().len();
         for a in n.attributes() {
-            let k = a.name();
+            let k = glove_layout::vocab::attr(a.name());
+            let k = k.as_ref();
             if !COMMON.contains(&k) && !own.contains(&k) && !LAYOUT.contains(&k) {
                 return Err(err(format!("<{tag}> não tem o atributo \"{k}\"")));
             }
-            attrs.push((k.to_string(), a.value().to_string()));
+            attrs.push((k.to_string(), glove_layout::vocab::value(k, a.value()).into_owned()));
             values.push(a.range_value());
             after = a.range().end;
         }
@@ -369,7 +372,7 @@ impl Form {
                 if !container {
                     return Err(err(format!("<{tag}> não leva componentes dentro")));
                 }
-                if tag == "abas" && c.tag_name().name() != "aba" {
+                if tag == "tabs" && glove_layout::vocab::tag(c.tag_name().name()) != "tab" {
                     let q = doc.text_pos_at(c.range().start);
                     return Err(FormError { line: q.row, col: q.col, msg: "dentro de <abas> só vai <aba>".into() });
                 }
@@ -386,13 +389,13 @@ impl Form {
     fn init_state(&mut self, i: usize) {
         let n = &self.nodes[i];
         let s = match n.tag.as_str() {
-            "campo" | "senha" | "busca" => State::Text(n.get("valor").unwrap_or("").to_string()),
-            "texto" => State::Buf(TextBuffer::new(n.get("valor").unwrap_or(""))),
-            "caixa" => State::Bool(n.yes("marcado", false)),
-            "deslizante" => State::Num(n.num("valor").unwrap_or(n.num("min").unwrap_or(0.0))),
-            "opcoes" | "menu" => State::Index(n.num("selecionado").map_or(0, |v| v as usize)),
-            "abas" => State::Index(n.num("selecionada").map_or(0, |v| v as usize)),
-            "lista" => State::Pick(n.num("selecionado").map(|v| v as usize)),
+            "field" | "password" | "search" => State::Text(n.get("value").unwrap_or("").to_string()),
+            "textarea" => State::Buf(TextBuffer::new(n.get("value").unwrap_or(""))),
+            "checkbox" => State::Bool(n.yes("checked", false)),
+            "slider" => State::Num(n.num("value").unwrap_or(n.num("min").unwrap_or(0.0))),
+            "radio" | "dropdown" => State::Index(n.num("selected").map_or(0, |v| v as usize)),
+            "tabs" => State::Index(n.num("selected").map_or(0, |v| v as usize)),
+            "list" => State::Pick(n.num("selected").map(|v| v as usize)),
             _ => return,
         };
         self.state.insert(i, s);
@@ -400,7 +403,7 @@ impl Form {
 
     /// O título da tela (`<tela titulo="…">`), para a janela.
     pub fn title(&self) -> &str {
-        self.nodes.first().and_then(|n| n.get("titulo")).unwrap_or("")
+        self.nodes.first().and_then(|n| n.get("title")).unwrap_or("")
     }
 
     /// Os nós, na ordem do arquivo (o primeiro é a `<tela>`).
@@ -436,7 +439,7 @@ impl Form {
         match self.state.get(&i) {
             Some(State::Text(t)) => t,
             Some(State::Buf(b)) => b.text(),
-            _ => self.nodes[i].get("texto").unwrap_or(""),
+            _ => self.nodes[i].get("text").unwrap_or(""),
         }
     }
 
@@ -466,13 +469,17 @@ impl Form {
     /// `marcado`, `selecionado`…). `false`: o id não existe.
     pub fn set(&mut self, id: &str, prop: &str, value: &str) -> bool {
         let Some(&i) = self.ids.get(id) else { return false };
+        let prop = glove_layout::vocab::attr(prop);
+        let prop = prop.as_ref();
+        let value = glove_layout::vocab::value(prop, value);
+        let value = value.as_ref();
         match (prop, self.state.get_mut(&i)) {
-            ("valor", Some(State::Text(t))) => *t = value.to_string(),
-            ("valor", Some(State::Buf(b))) => *b = TextBuffer::new(value),
-            ("valor", Some(State::Num(v))) => *v = value.trim().parse().unwrap_or(*v),
-            ("marcado", Some(State::Bool(b))) => *b = matches!(value, "sim" | "true" | "1" | "yes"),
-            ("selecionado" | "selecionada", Some(State::Index(v))) => *v = value.trim().parse().unwrap_or(*v),
-            ("selecionado", Some(State::Pick(v))) => *v = value.trim().parse().ok(),
+            ("value", Some(State::Text(t))) => *t = value.to_string(),
+            ("value", Some(State::Buf(b))) => *b = TextBuffer::new(value),
+            ("value", Some(State::Num(v))) => *v = value.trim().parse().unwrap_or(*v),
+            ("checked", Some(State::Bool(b))) => *b = matches!(value, "yes" | "true" | "1" | "sim"),
+            ("selected", Some(State::Index(v))) => *v = value.trim().parse().unwrap_or(*v),
+            ("selected", Some(State::Pick(v))) => *v = value.trim().parse().ok(),
             _ => {
                 let n = &mut self.nodes[i];
                 match n.attrs.iter_mut().find(|(k, _)| k == prop) {
@@ -513,7 +520,7 @@ impl Form {
     pub fn window(&self) -> WindowSpec {
         let Some(n) = self.nodes.first() else { return WindowSpec { size: None, min: None, resizable: true } };
         let pair = |a: &str, b: &str| n.num(a).zip(n.num(b));
-        WindowSpec { size: pair("largura", "altura"), min: pair("min-largura", "min-altura"), resizable: n.yes("redimensionavel", true) }
+        WindowSpec { size: pair("width", "height"), min: pair("min-width", "min-height"), resizable: n.yes("resizable", true) }
     }
 
     /// Da direita para a esquerda (a prévia de um idioma assim): o começo e o fim trocam de lado.
@@ -524,7 +531,7 @@ impl Form {
     /// Muda o texto de um componente (o valor de um campo; o texto de um rótulo ou botão).
     pub fn set_text(&mut self, id: &str, text: &str) -> bool {
         let field = self.ids.get(id).is_some_and(|i| matches!(self.state.get(i), Some(State::Text(_) | State::Buf(_))));
-        self.set(id, if field { "valor" } else { "texto" }, text)
+        self.set(id, if field { "value" } else { "text" }, text)
     }
 
     // ---- O desenho -------------------------------------------------------------------
@@ -548,13 +555,13 @@ impl Form {
         if self.nodes.is_empty() {
             return;
         }
-        let pad = self.nodes[0].num("recuo").or(self.nodes[0].num("margem")).unwrap_or(20.0);
+        let pad = self.nodes[0].num("padding").or(self.nodes[0].num("margin")).unwrap_or(20.0);
         self.bottom_pad = pad;
         self.layout_problems.clear();
         let (x, y) = ui.cursor();
         self.top_y = y;
         let w = ui.available_width();
-        let spacing = self.nodes[0].num("espaco");
+        let spacing = self.nodes[0].num("spacing");
         let r = Rect::new(x + pad, y + pad, (w - 2.0 * pad).max(0.0), 0.0);
         let (_, h) = ui.area_size(r, |ui| {
             if let Some(s) = spacing {
@@ -579,8 +586,8 @@ impl Form {
         if let Some((w, _)) = self.force {
             return w;
         }
-        match n.get("largura").map(str::trim) {
-            Some("*" | "preencher") => ui.available_width(),
+        match n.get("width").map(str::trim) {
+            Some("*" | "fill") => ui.available_width(),
             Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(default, |p| ui.available_width() * p / 100.0),
             Some(v) => v.parse().unwrap_or(default),
             None => default,
@@ -591,7 +598,7 @@ impl Form {
     fn height(&self, n: &Node, default: f32) -> f32 {
         match self.force {
             Some((_, h)) => h,
-            None => n.num("altura").unwrap_or(default),
+            None => n.num("height").unwrap_or(default),
         }
     }
 
@@ -611,16 +618,16 @@ impl Form {
         let n = &self.nodes[i];
         let avail = ui.available_width();
         let (fw, fh) = (self.force.map(|f| f.0), self.force.map(|f| f.1));
-        let w = fw.unwrap_or_else(|| match n.get("largura").map(str::trim) {
-            Some("conteudo") => f32::NAN,
+        let w = fw.unwrap_or_else(|| match n.get("width").map(str::trim) {
+            Some("wrap") => f32::NAN,
             _ => self.width(ui, n, avail),
         });
         let mut m = FormMeasure { nodes: &self.nodes, fonts: ui.fonts, drawn: &self.drawn };
         let w = if w.is_nan() { self.engine.measure(i, avail, &mut m).0.min(avail) } else { w };
         let h = match fh {
             Some(h) => h,
-            None => match n.get("altura").map(str::trim) {
-                Some("preencher" | "*") => (self.fill_bottom(ui) - y).max(0.0),
+            None => match n.get("height").map(str::trim) {
+                Some("fill" | "*") => (self.fill_bottom(ui) - y).max(0.0),
                 Some(v) if v.parse::<f32>().is_ok() => v.parse().unwrap_or(0.0),
                 Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(0.0, |p| (self.fill_bottom(ui) - y).max(0.0) * p / 100.0),
                 _ => self.engine.measure(i, w, &mut m).1,
@@ -629,12 +636,18 @@ impl Form {
         let sol = self.engine.solve_from(i, glove_layout::Rect::new(x, y, w, h), &mut m);
         self.layout_problems.extend(sol.problems);
         let kids = self.nodes[i].children.clone();
+        // The components of a hidden <group> are hidden too.
+        let hidden: Vec<String> = kids
+            .iter()
+            .filter(|&&c| self.nodes[c].tag == "group" && Self::hidden(&self.nodes[c]))
+            .flat_map(|&c| self.nodes[c].get("ids").unwrap_or("").split([',', ' ']).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>())
+            .collect();
         for c in kids {
             let q = sol.rects[c];
-            if !self.nodes[c].yes("visivel", true) || matches!(self.nodes[c].get("visivel"), Some("some" | "invisivel")) {
+            if Self::hidden(&self.nodes[c]) || self.nodes[c].get("id").is_some_and(|id| hidden.iter().any(|h| h == id)) {
                 continue;
             }
-            if matches!(self.nodes[c].tag.as_str(), "guia" | "barreira" | "grupo" | "fluxo") {
+            if matches!(self.nodes[c].tag.as_str(), "guide" | "barrier" | "group" | "flow") {
                 if self.design {
                     self.rects.push((c, Rect::new(q.x, q.y, q.w, q.h)));
                 }
@@ -646,7 +659,7 @@ impl Form {
             // A altura que o componente usou de verdade: a medida do próximo quadro.
             if self.drawn.get(&c) != Some(&used) {
                 self.drawn.insert(c, used);
-                if (used.1 - r.h).abs() > 0.5 && matches!(self.nodes[c].get("altura"), None | Some("conteudo")) {
+                if (used.1 - r.h).abs() > 0.5 && matches!(self.nodes[c].get("height"), None | Some("wrap")) {
                     ui.redraw = true;
                 }
             }
@@ -654,18 +667,23 @@ impl Form {
         ui.alloc(w, h);
     }
 
+    /// `visible="no"`, `invisible` or `gone`.
+    fn hidden(n: &Node) -> bool {
+        !n.yes("visible", true) || matches!(n.get("visible"), Some("gone" | "invisible"))
+    }
+
     fn draw(&mut self, ui: &mut Ui, i: usize) {
         let force = self.pending.take();
         let n = &self.nodes[i];
-        if !n.yes("visivel", true) || matches!(n.get("visivel"), Some("some" | "invisivel")) {
+        if !n.yes("visible", true) || matches!(n.get("visible"), Some("gone" | "invisible")) {
             return;
         }
         let saved = std::mem::replace(&mut self.force, force);
-        let active = n.yes("ativo", true);
+        let active = n.yes("enabled", true);
         if !active {
             ui.set_active(false);
         }
-        let tip = n.get("dica").map(str::to_string);
+        let tip = n.get("tooltip").map(str::to_string);
         let before = ui.cursor();
         let slot = self.rects.len();
         if self.design {
@@ -693,7 +711,7 @@ impl Form {
     }
 
     fn children(&mut self, ui: &mut Ui, i: usize) {
-        if let Some(s) = self.nodes[i].num("espaco") {
+        if let Some(s) = self.nodes[i].num("spacing") {
             ui.spacing(s);
         }
         // No desenhador, um contêiner vazio ocupa um lugar à vista, para receber componentes.
@@ -713,17 +731,17 @@ impl Form {
 
     fn draw_inner(&mut self, ui: &mut Ui, i: usize) -> Option<EventKind> {
         let n = &self.nodes[i];
-        let text = n.get("texto").unwrap_or("").to_string();
+        let text = n.get("text").unwrap_or("").to_string();
         match n.tag.as_str() {
-            "restricoes" | "camadas" => self.engine_draw(ui, i),
-            "coluna" => {
+            "constraints" | "stack" => self.engine_draw(ui, i),
+            "column" => {
                 let w = self.width(ui, n, ui.available_width());
                 ui.column(w, |ui| self.children(ui, i));
             }
-            "linha" => ui.horizontal(|ui| self.children(ui, i)),
-            "grade" => {
-                let cols = n.num("colunas").map_or(2, |v| (v as usize).max(1));
-                let first = n.num("largura-rotulo");
+            "row" => ui.horizontal(|ui| self.children(ui, i)),
+            "grid" => {
+                let cols = n.num("columns").map_or(2, |v| (v as usize).max(1));
+                let first = n.num("label-width");
                 let kids = n.children.clone();
                 let total = ui.available_width();
                 let gap = 8.0;
@@ -731,7 +749,7 @@ impl Form {
                     Some(f) if cols > 1 => ((total - f - gap * (cols - 1) as f32) / (cols - 1) as f32).max(0.0),
                     _ => ((total - gap * (cols - 1) as f32) / cols as f32).max(0.0),
                 };
-                let spacing = n.num("espaco");
+                let spacing = n.num("spacing");
                 for row in kids.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing(gap);
@@ -742,8 +760,8 @@ impl Form {
                                     ui.spacing(s);
                                 }
                                 // A primeira coluna com largura própria: os rótulos alinham à direita.
-                                if k == 0 && first.is_some() && self.nodes[c].tag == "rotulo" {
-                                    let t = self.nodes[c].get("texto").unwrap_or("").to_string();
+                                if k == 0 && first.is_some() && self.nodes[c].tag == "label" {
+                                    let t = self.nodes[c].get("text").unwrap_or("").to_string();
                                     ui.label_right(&t, w);
                                 } else {
                                     self.draw(ui, c);
@@ -753,9 +771,9 @@ impl Form {
                     });
                 }
             }
-            "painel" => {
-                let title = n.get("titulo").map(str::to_string);
-                let pad = n.num("margem").unwrap_or(12.0);
+            "panel" => {
+                let title = n.get("title").map(str::to_string);
+                let pad = n.num("margin").unwrap_or(12.0);
                 if let Some(t) = &title {
                     ui.heading(t);
                 }
@@ -770,10 +788,10 @@ impl Form {
                 self.sizes.insert(i, (cw, ch));
                 ui.alloc(w, ch + 2.0 * pad);
             }
-            "rolagem" => {
+            "scroll" => {
                 let (x, y) = ui.cursor();
                 let w = self.width(ui, n, ui.available_width());
-                let h = n.num("altura").unwrap_or(200.0);
+                let h = n.num("height").unwrap_or(200.0);
                 let area = Rect::new(x, y, w, h);
                 let content = self.sizes.get(&i).map_or(h, |s| s.1);
                 let mut off = self.scroll.get(&i).copied().unwrap_or(0.0);
@@ -790,8 +808,8 @@ impl Form {
                 self.scroll.insert(i, off);
                 ui.alloc(w, h);
             }
-            "abas" => {
-                let labels: Vec<String> = n.children.iter().map(|&c| self.nodes[c].get("titulo").unwrap_or("").to_string()).collect();
+            "tabs" => {
+                let labels: Vec<String> = n.children.iter().map(|&c| self.nodes[c].get("title").unwrap_or("").to_string()).collect();
                 let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
                 let mut sel = match self.state.get(&i) {
                     Some(State::Index(v)) => *v,
@@ -806,11 +824,11 @@ impl Form {
                 }
                 return changed.then_some(EventKind::Changed);
             }
-            "aba" => self.children(ui, i),
-            "rotulo" => {
-                let color = n.get("cor").and_then(|c| color_of(ui, c));
-                let px = n.num("tamanho");
-                let bold = n.yes("negrito", false);
+            "tab" => self.children(ui, i),
+            "label" => {
+                let color = n.get("color").and_then(|c| color_of(ui, c));
+                let px = n.num("size");
+                let bold = n.yes("bold", false);
                 if color.is_none() && px.is_none() && !bold {
                     ui.label(&text);
                 } else {
@@ -818,17 +836,17 @@ impl Form {
                     ui.label_ex(&text, px.unwrap_or(13.0), bold, c);
                 }
             }
-            "titulo" => match n.get("cor").and_then(|c| color_of(ui, c)) {
+            "title" => match n.get("color").and_then(|c| color_of(ui, c)) {
                 Some(c) => ui.label_ex(&text, 13.0, true, c),
                 None => ui.heading(&text),
             },
-            "pequeno" => match n.get("cor").and_then(|c| color_of(ui, c)) {
+            "small" => match n.get("color").and_then(|c| color_of(ui, c)) {
                 Some(c) => ui.label_ex(&text, 11.0, false, c),
                 None => ui.small(&text),
             },
-            "paragrafo" => ui.paragraph(&text),
-            "botao" => {
-                let default = n.yes("padrao", false);
+            "paragraph" => ui.paragraph(&text),
+            "button" => {
+                let default = n.yes("default", false);
                 let clicked = match self.force {
                     Some((w, _)) => ui.button_w(&text, default, w),
                     None if default => ui.default_button(&text),
@@ -836,14 +854,14 @@ impl Form {
                 };
                 return clicked.then_some(EventKind::Clicked);
             }
-            "campo" | "senha" | "busca" => {
+            "field" | "password" | "search" => {
                 let tag = n.tag.clone();
                 let w = self.width(ui, n, 200.0);
-                let empty = n.get("dica-vazia").unwrap_or("").to_string();
+                let empty = n.get("placeholder").unwrap_or("").to_string();
                 let Some(State::Text(v)) = self.state.get_mut(&i) else { return None };
                 let changed = match tag.as_str() {
-                    "campo" => ui.text_field(v, w),
-                    "busca" => ui.search_field(v, &empty, w),
+                    "field" => ui.text_field(v, w),
+                    "search" => ui.search_field(v, &empty, w),
                     _ => {
                         let r = ui.alloc(w, 22.0);
                         ui.password_field_in(r, v, false)
@@ -851,20 +869,20 @@ impl Form {
                 };
                 return changed.then_some(EventKind::Changed);
             }
-            "texto" => {
+            "textarea" => {
                 let w = self.width(ui, n, ui.available_width());
                 let h = self.height(n, 120.0);
                 let r = ui.alloc(w, h);
                 let Some(State::Buf(b)) = self.state.get_mut(&i) else { return None };
                 return ui.text_area(b, r).then_some(EventKind::Changed);
             }
-            "caixa" => {
+            "checkbox" => {
                 let Some(State::Bool(v)) = self.state.get_mut(&i) else { return None };
                 return ui.checkbox(v, &text).then_some(EventKind::Changed);
             }
-            "opcoes" | "menu" => {
-                let items: Vec<String> = n.get("itens").unwrap_or("").split('|').map(str::to_string).collect();
-                let popup = n.tag == "menu";
+            "radio" | "dropdown" => {
+                let items: Vec<String> = n.get("items").unwrap_or("").split('|').map(str::to_string).collect();
+                let popup = n.tag == "dropdown";
                 let w = self.width(ui, n, 160.0);
                 let Some(State::Index(v)) = self.state.get_mut(&i) else { return None };
                 let changed = if popup {
@@ -875,26 +893,26 @@ impl Form {
                 };
                 return changed.then_some(EventKind::Changed);
             }
-            "deslizante" => {
+            "slider" => {
                 let (min, max) = (n.num("min").unwrap_or(0.0), n.num("max").unwrap_or(1.0));
                 let w = self.width(ui, n, 160.0);
                 let Some(State::Num(v)) = self.state.get_mut(&i) else { return None };
                 return ui.slider(v, min, max, w).then_some(EventKind::Changed);
             }
-            "lista" => {
-                let items: Vec<String> = n.get("itens").unwrap_or("").split('|').filter(|s| !s.is_empty()).map(str::to_string).collect();
+            "list" => {
+                let items: Vec<String> = n.get("items").unwrap_or("").split('|').filter(|s| !s.is_empty()).map(str::to_string).collect();
                 let w = self.width(ui, n, ui.available_width());
                 let h = self.height(n, 160.0);
                 let Some(State::Pick(v)) = self.state.get_mut(&i) else { return None };
                 return ui.list(v, &items, w, h).then_some(EventKind::Changed);
             }
-            "progresso" => {
-                let v = n.num("valor");
+            "progress" => {
+                let v = n.num("value");
                 let w = self.width(ui, n, 200.0);
                 ui.progress(v, w);
             }
-            "separador" => ui.separator(),
-            "espaco" => ui.space(n.num("tamanho").unwrap_or(8.0)),
+            "separator" => ui.separator(),
+            "spacer" => ui.space(n.num("size").unwrap_or(8.0)),
             _ => {}
         }
         None
@@ -906,10 +924,10 @@ impl Form {
 fn color_of(ui: &Ui, s: &str) -> Option<Color> {
     let t = &ui.theme;
     match s.trim() {
-        "tema.acento" => Some(t.accent),
-        "tema.texto" => Some(t.text),
-        "tema.texto-apagado" => Some(t.text_dim),
-        "tema.separador" => Some(t.separator),
+        "theme.accent" => Some(t.accent),
+        "theme.text" => Some(t.text),
+        "theme.text-dim" => Some(t.text_dim),
+        "theme.separator" => Some(t.separator),
         h => {
             let h = h.strip_prefix('#')?;
             if h.len() != 6 {
@@ -931,8 +949,8 @@ mod tests {
     <rotulo texto="Nome:"/> <campo id="nome" valor="Ana"/>
     <rotulo texto="Plano:"/> <menu id="plano" itens="Grátis|Pro" selecionado="1"/>
   </grade>
-  <caixa id="avisos" texto="Receber avisos" marcado="sim"/>
-  <linha><botao id="salvar" texto="Salvar" padrao="sim"/></linha>
+  <caixa id="avisos" texto="Receber avisos" marcado="yes"/>
+  <linha><botao id="salvar" texto="Salvar" padrao="yes"/></linha>
 </tela>"#;
 
     #[test]
@@ -957,10 +975,10 @@ mod tests {
         assert_eq!(&src[ok.values[1].clone()], "OK");
         assert_eq!(&src[ok.attr_at..ok.attr_at + 2], "/>");
         let linha = &f.nodes()[ok.parent.unwrap()];
-        assert_eq!(linha.tag, "linha");
+        assert_eq!(linha.tag, "row");
         assert_eq!(&src[linha.inner_end..linha.inner_end + 8], "</linha>");
         let sep = &f.nodes()[2 + 1];
-        assert_eq!(sep.tag, "separador");
+        assert_eq!(sep.tag, "separator");
         assert_eq!(&src[sep.attr_at..sep.end], " />");
         let tela = &f.nodes()[0];
         assert_eq!(&src[tela.attr_at..tela.attr_at + 1], ">");
@@ -987,11 +1005,11 @@ mod tests {
         let mut f = Form::parse(CADASTRO).unwrap();
         assert!(f.set_text("nome", "Bia"));
         assert_eq!(f.text("nome"), "Bia");
-        assert!(f.set("avisos", "marcado", "nao"));
+        assert!(f.set("avisos", "checked", "no"));
         assert!(!f.checked("avisos"));
         assert!(f.set_text("salvar", "Gravar"));
         assert_eq!(f.text("salvar"), "Gravar");
-        assert!(!f.set("nada", "texto", "x"));
+        assert!(!f.set("nada", "text", "x"));
     }
 
     #[test]

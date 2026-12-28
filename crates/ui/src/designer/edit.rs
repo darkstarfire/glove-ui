@@ -26,31 +26,31 @@ pub fn is_container(tag: &str) -> bool {
 /// The tag of a new component, with what makes it visible at once.
 pub fn snippet(tag: &str) -> String {
     match tag {
-        "botao" => r#"<botao texto="Botão"/>"#.into(),
-        "rotulo" => r#"<rotulo texto="Rótulo"/>"#.into(),
-        "titulo" => r#"<titulo texto="Título"/>"#.into(),
-        "pequeno" => r#"<pequeno texto="Texto pequeno"/>"#.into(),
-        "paragrafo" => r#"<paragrafo texto="Um parágrafo de texto, que quebra a linha sozinho."/>"#.into(),
-        "campo" | "senha" => format!(r#"<{tag} largura="200"/>"#),
-        "busca" => r#"<busca largura="200" dica-vazia="Buscar"/>"#.into(),
-        "texto" => r#"<texto largura="*" altura="80"/>"#.into(),
-        "caixa" => r#"<caixa texto="Opção"/>"#.into(),
-        "opcoes" => r#"<opcoes itens="Primeira|Segunda"/>"#.into(),
-        "menu" => r#"<menu itens="Primeira|Segunda" largura="160"/>"#.into(),
-        "deslizante" => r#"<deslizante min="0" max="100" valor="50" largura="200"/>"#.into(),
-        "lista" => r#"<lista itens="Um|Dois|Três" largura="200" altura="90"/>"#.into(),
-        "progresso" => r#"<progresso valor="0.5" largura="200"/>"#.into(),
-        "grade" => r#"<grade colunas="2"/>"#.into(),
-        "painel" => r#"<painel titulo="Painel"/>"#.into(),
-        "aba" => r#"<aba titulo="Aba"/>"#.into(),
-        "abas" => "<abas>\n<aba titulo=\"Aba 1\"/>\n</abas>".into(),
-        "espaco" => r#"<espaco tamanho="10"/>"#.into(),
-        "restricoes" => r#"<restricoes largura="preencher" altura="preencher"/>"#.into(),
-        "camadas" => r#"<camadas largura="preencher" altura="200"/>"#.into(),
-        "guia-v" => r#"<guia orientacao="vertical" pos="50%"/>"#.into(),
-        "guia-h" => r#"<guia orientacao="horizontal" pos="50%"/>"#.into(),
-        "barreira" => r#"<barreira lado="fim" ids=""/>"#.into(),
-        "fluxo" => r#"<fluxo ids="" quebra="sim" espaco="8"/>"#.into(),
+        "button" => r#"<button text="Botão"/>"#.into(),
+        "label" => r#"<label text="Rótulo"/>"#.into(),
+        "title" => r#"<title text="Título"/>"#.into(),
+        "small" => r#"<small text="Texto pequeno"/>"#.into(),
+        "paragraph" => r#"<paragraph text="Um parágrafo de texto, que quebra a linha sozinho."/>"#.into(),
+        "field" | "password" => format!(r#"<{tag} width="200"/>"#),
+        "search" => r#"<search width="200" placeholder="Buscar"/>"#.into(),
+        "textarea" => r#"<textarea width="*" height="80"/>"#.into(),
+        "checkbox" => r#"<checkbox text="Opção"/>"#.into(),
+        "radio" => r#"<radio items="Primeira|Segunda"/>"#.into(),
+        "dropdown" => r#"<dropdown items="Primeira|Segunda" width="160"/>"#.into(),
+        "slider" => r#"<slider min="0" max="100" value="50" width="200"/>"#.into(),
+        "list" => r#"<list items="Um|Dois|Três" width="200" height="90"/>"#.into(),
+        "progress" => r#"<progress value="0.5" width="200"/>"#.into(),
+        "grid" => r#"<grid columns="2"/>"#.into(),
+        "panel" => r#"<panel title="Painel"/>"#.into(),
+        "tab" => r#"<tab title="Aba"/>"#.into(),
+        "tabs" => "<tabs>\n<tab title=\"Aba 1\"/>\n</tabs>".into(),
+        "spacer" => r#"<spacer size="10"/>"#.into(),
+        "constraints" => r#"<constraints width="fill" height="fill"/>"#.into(),
+        "stack" => r#"<stack width="fill" height="200"/>"#.into(),
+        "guide-v" => r#"<guide orientation="vertical" position="50%"/>"#.into(),
+        "guide-h" => r#"<guide orientation="horizontal" position="50%"/>"#.into(),
+        "barrier" => r#"<barrier side="end" ids=""/>"#.into(),
+        "flow" => r#"<flow ids="" wrap="yes" spacing="8"/>"#.into(),
         _ => format!("<{tag}/>"),
     }
 }
@@ -224,6 +224,14 @@ pub fn move_node(src: &str, form: &Form, i: usize, drop: Drop) -> Option<Edited>
     }
 }
 
+/// Where the name of the attribute whose value starts at `value` starts (the name in the file,
+/// which may be a Portuguese alias of the English one).
+fn name_start(src: &str, value: usize) -> usize {
+    let eq = src[..value].rfind('=').unwrap_or(value);
+    let before = src[..eq].trim_end();
+    before.rfind(|c: char| c.is_whitespace()).map_or(eq, |k| k + 1)
+}
+
 /// XML of a value of an attribute.
 fn escape(v: &str) -> String {
     v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
@@ -238,7 +246,7 @@ pub fn set_attr(src: &str, form: &Form, i: usize, key: &str, value: &str) -> Str
             let v = n.values[k].clone();
             if value.is_empty() {
                 // ` key="…"`: from the blank before the name to the closing quote.
-                let name = src[..v.start].rfind(&format!("{key}=")).unwrap_or(v.start);
+                let name = name_start(src, v.start);
                 let a = src[..name].trim_end().len();
                 text.replace_range(a..v.end + 1, "");
             } else {
@@ -271,7 +279,7 @@ pub fn set_many(src: &str, form: &Form, changes: &[(usize, &str, String)]) -> St
             Some(k) => {
                 let v = n.values[k].clone();
                 if value.is_empty() {
-                    let name = src[..v.start].rfind(&format!("{key}=")).unwrap_or(v.start);
+                    let name = name_start(src, v.start);
                     let a = src[..name].trim_end().len();
                     pieces.push((a, v.end + 1, String::new()));
                 } else {
@@ -297,7 +305,7 @@ pub fn set_many(src: &str, form: &Form, changes: &[(usize, &str, String)]) -> St
 mod tests {
     use super::*;
 
-    const SRC: &str = "<tela titulo=\"T\">\n  <!-- o topo -->\n  <titulo texto=\"Olá\"/>\n  <linha espaco=\"8\">\n    <botao id=\"a\" texto=\"A\"/>\n    <botao id=\"b\" texto=\"B\"/>\n  </linha>\n  <coluna/>\n</tela>\n";
+    const SRC: &str = "<screen title=\"T\">\n  <!-- o topo -->\n  <title text=\"Olá\"/>\n  <row spacing=\"8\">\n    <button id=\"a\" text=\"A\"/>\n    <button id=\"b\" text=\"B\"/>\n  </row>\n  <column/>\n</screen>\n";
 
     fn f(s: &str) -> Form {
         Form::parse(s).unwrap()
@@ -311,37 +319,37 @@ mod tests {
     fn mudar_um_atributo_muda_uma_linha_so() {
         let form = f(SRC);
         let a = idx(&form, "a");
-        let t = set_attr(SRC, &form, a, "texto", "Salvar & sair");
+        let t = set_attr(SRC, &form, a, "text", "Salvar & sair");
         let diff: Vec<_> = SRC.lines().zip(t.lines()).filter(|(x, y)| x != y).collect();
         assert_eq!(diff.len(), 1);
-        assert!(t.contains(r#"<botao id="a" texto="Salvar &amp; sair"/>"#));
+        assert!(t.contains(r#"<button id="a" text="Salvar &amp; sair"/>"#));
         assert!(t.contains("<!-- o topo -->"));
         // Novo, e tirado.
-        let t = set_attr(SRC, &form, a, "largura", "120");
-        assert!(t.contains(r#"<botao id="a" texto="A" largura="120"/>"#));
+        let t = set_attr(SRC, &form, a, "width", "120");
+        assert!(t.contains(r#"<button id="a" text="A" width="120"/>"#));
         let form2 = f(&t);
-        let t2 = set_attr(&t, &form2, idx(&form2, "a"), "largura", "");
+        let t2 = set_attr(&t, &form2, idx(&form2, "a"), "width", "");
         assert_eq!(t2, SRC);
     }
 
     #[test]
     fn por_no_fim_no_meio_e_num_conteiner_vazio() {
         let form = f(SRC);
-        let linha = form.nodes().iter().position(|n| n.tag == "linha").unwrap();
+        let linha = form.nodes().iter().position(|n| n.tag == "row").unwrap();
         // No fim da linha.
-        let e = insert(SRC, &form, Drop { parent: linha, index: 2 }, r#"<botao id="c" texto="C"/>"#);
-        assert!(e.text.contains("    <botao id=\"b\" texto=\"B\"/>\n    <botao id=\"c\" texto=\"C\"/>\n  </linha>"));
-        assert!(e.text[e.start..].starts_with("<botao id=\"c\""));
+        let e = insert(SRC, &form, Drop { parent: linha, index: 2 }, r#"<button id="c" text="C"/>"#);
+        assert!(e.text.contains("    <button id=\"b\" text=\"B\"/>\n    <button id=\"c\" text=\"C\"/>\n  </row>"));
+        assert!(e.text[e.start..].starts_with("<button id=\"c\""));
         f(&e.text);
         // No meio.
-        let e = insert(SRC, &form, Drop { parent: linha, index: 1 }, r#"<botao id="c"/>"#);
-        assert!(e.text.contains("    <botao id=\"a\" texto=\"A\"/>\n    <botao id=\"c\"/>\n    <botao id=\"b\""));
-        assert!(e.text[e.start..].starts_with("<botao id=\"c\""));
-        // Na coluna vazia (`<coluna/>` vira `<coluna>…</coluna>`).
-        let col = form.nodes().iter().position(|n| n.tag == "coluna").unwrap();
-        let e = insert(SRC, &form, Drop { parent: col, index: 0 }, "<rotulo texto=\"R\"/>");
-        assert!(e.text.contains("  <coluna>\n    <rotulo texto=\"R\"/>\n  </coluna>\n</tela>"), "{}", e.text);
-        assert!(e.text[e.start..].starts_with("<rotulo"));
+        let e = insert(SRC, &form, Drop { parent: linha, index: 1 }, r#"<button id="c"/>"#);
+        assert!(e.text.contains("    <button id=\"a\" text=\"A\"/>\n    <button id=\"c\"/>\n    <button id=\"b\""));
+        assert!(e.text[e.start..].starts_with("<button id=\"c\""));
+        // Na coluna vazia (`<column/>` vira `<column>…</column>`).
+        let col = form.nodes().iter().position(|n| n.tag == "column").unwrap();
+        let e = insert(SRC, &form, Drop { parent: col, index: 0 }, "<label text=\"R\"/>");
+        assert!(e.text.contains("  <column>\n    <label text=\"R\"/>\n  </column>\n</screen>"), "{}", e.text);
+        assert!(e.text[e.start..].starts_with("<label"));
         f(&e.text);
     }
 
@@ -351,20 +359,20 @@ mod tests {
         let a = idx(&form, "a");
         let t = remove(SRC, &form, a).unwrap();
         assert!(!t.contains("id=\"a\""));
-        assert!(t.contains("  <linha espaco=\"8\">\n    <botao id=\"b\""));
+        assert!(t.contains("  <row spacing=\"8\">\n    <button id=\"b\""));
         f(&t);
         // O "a" para o fim da tela, e o "b" para antes do título.
         let e = move_node(SRC, &form, a, Drop { parent: 0, index: 3 }).unwrap();
-        assert!(e.text.contains("  <coluna/>\n  <botao id=\"a\" texto=\"A\"/>\n</tela>"), "{}", e.text);
-        assert!(e.text[e.start..].starts_with("<botao id=\"a\""));
+        assert!(e.text.contains("  <column/>\n  <button id=\"a\" text=\"A\"/>\n</screen>"), "{}", e.text);
+        assert!(e.text[e.start..].starts_with("<button id=\"a\""));
         let form2 = f(&e.text);
         assert_eq!(form2.nodes().iter().filter(|n| n.attr("id") == Some("a")).count(), 1);
         let b = idx(&form, "b");
         let e = move_node(SRC, &form, b, Drop { parent: 0, index: 0 }).unwrap();
-        assert!(e.text.contains("<!-- o topo -->\n  <botao id=\"b\" texto=\"B\"/>\n  <titulo"), "{}", e.text);
-        assert!(e.text[e.start..].starts_with("<botao id=\"b\""));
+        assert!(e.text.contains("<!-- o topo -->\n  <button id=\"b\" text=\"B\"/>\n  <title"), "{}", e.text);
+        assert!(e.text[e.start..].starts_with("<button id=\"b\""));
         // Para dentro de si mesmo, não.
-        let linha = form.nodes().iter().position(|n| n.tag == "linha").unwrap();
+        let linha = form.nodes().iter().position(|n| n.tag == "row").unwrap();
         assert!(move_node(SRC, &form, linha, Drop { parent: linha, index: 0 }).is_none());
     }
 
@@ -373,18 +381,30 @@ mod tests {
         let f = f(SRC);
         let a = idx(&f, "a");
         let b = idx(&f, "b");
-        let t = set_many(SRC, &f, &[(a, "topo", "pai.topo".into()), (a, "texto", "X".into()), (b, "id", "".into()), (b, "margem", "4".into())]);
-        assert!(t.contains(r#"<botao id="a" texto="X" topo="pai.topo"/>"#), "{t}");
-        assert!(t.contains(r#"<botao texto="B" margem="4"/>"#), "{t}");
+        let t = set_many(SRC, &f, &[(a, "top", "parent.top".into()), (a, "text", "X".into()), (b, "id", "".into()), (b, "margin", "4".into())]);
+        assert!(t.contains(r#"<button id="a" text="X" top="parent.top"/>"#), "{t}");
+        assert!(t.contains(r#"<button text="B" margin="4"/>"#), "{t}");
         assert!(t.contains("<!-- o topo -->"));
     }
 
     #[test]
     fn cada_componente_novo_e_valido() {
-        for (tag, _) in crate::form::TAGS.iter().filter(|(t, _)| *t != "tela" && *t != "aba") {
+        for (tag, _) in crate::form::TAGS.iter().filter(|(t, _)| *t != "screen" && *t != "tab") {
             let form = f(SRC);
             let e = insert(SRC, &form, Drop { parent: 0, index: 0 }, &snippet(tag));
             assert!(Form::parse(&e.text).is_ok(), "{tag}: {}", e.text);
         }
+    }
+
+    #[test]
+    fn a_portuguese_file_is_edited_in_place() {
+        // An old screen: the Portuguese names are aliases; a change keeps the name in the file.
+        let src = "<tela><restricoes><botao id=\"a\" texto=\"A\" margem-topo=\"8\" topo=\"pai.topo\"/></restricoes></tela>";
+        let f = Form::parse(src).unwrap();
+        let a = idx(&f, "a");
+        assert_eq!(f.nodes()[a].tag, "button");
+        assert_eq!(f.nodes()[a].attr("top"), Some("parent.top"));
+        let t = set_many(src, &f, &[(a, "margin-top", "16".into()), (a, "top", "".into())]);
+        assert_eq!(t, "<tela><restricoes><botao id=\"a\" texto=\"A\" margem-topo=\"16\"/></restricoes></tela>");
     }
 }

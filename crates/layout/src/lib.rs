@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 pub mod build;
+pub mod vocab;
 
 /// Um retângulo, em pontos.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

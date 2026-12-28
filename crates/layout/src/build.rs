@@ -3,9 +3,11 @@
 //! O índice de cada nó é o mesmo da fonte: quem lê o arquivo (a glove-ui, o desenhador) acha o
 //! retângulo de um componente pelo índice dele.
 //!
-//! As âncoras ficam no atributo do lado: `topo="logo.baixo"` é "o meu topo no baixo do logo".
-//! O alvo é `pai` ou o id de um irmão, e o lado depois do ponto pode faltar (vale o mesmo lado do
-//! atributo: `topo="logo"` é `logo.topo`).
+//! The names are the English ones (`vocab` turns the Portuguese aliases into them).
+//!
+//! The anchors are in the attribute of the side: `top="logo.bottom"` is "my top at the bottom
+//! of the logo". The target is `parent` or the id of a sibling, and the side after the dot may be
+//! left out (the same side as the attribute: `top="logo"` is `logo.top`).
 
 use crate::*;
 use std::collections::HashMap;
@@ -40,8 +42,8 @@ pub const GAP: f32 = 8.0;
 /// O recuo da `<tela>` quando ela não diz (`recuo`, ou o `margem` antigo).
 pub const SCREEN_PADDING: f32 = 20.0;
 
-const ANCHORS: [(&str, usize); 6] = [("inicio", START), ("esquerda", START), ("topo", TOP), ("fim", END), ("direita", END), ("baixo", BOTTOM)];
-const SIDES: [(&str, usize); 6] = [("inicio", START), ("esquerda", START), ("topo", TOP), ("fim", END), ("direita", END), ("baixo", BOTTOM)];
+const ANCHORS: [(&str, usize); 6] = [("start", START), ("left", START), ("top", TOP), ("end", END), ("right", END), ("bottom", BOTTOM)];
+const SIDES: [(&str, usize); 6] = [("start", START), ("left", START), ("top", TOP), ("end", END), ("right", END), ("bottom", BOTTOM)];
 
 /// Monta a árvore do motor a partir de `root`.
 pub fn build(src: &impl Source, root: usize) -> Built {
@@ -106,9 +108,9 @@ impl<S: Source> Builder<'_, S> {
     fn size(&mut self, i: usize, k: &str) -> Option<Size> {
         let v = self.src.attr(i, k)?.trim().to_string();
         Some(match v.as_str() {
-            "conteudo" => Size::Wrap,
-            "preencher" | "*" => Size::Fill,
-            "restricao" => Size::Match,
+            "wrap" => Size::Wrap,
+            "fill" | "*" => Size::Fill,
+            "match" => Size::Match,
             _ => {
                 if let Some(p) = v.strip_suffix('%') {
                     match p.trim().parse::<f32>() {
@@ -142,7 +144,7 @@ impl<S: Source> Builder<'_, S> {
                 Some(s) => side_of(s),
                 None => Side::Baseline,
             },
-            Some("base") => Side::Baseline,
+            Some("baseline") => Side::Baseline,
             Some(s) => match SIDES.iter().find(|(n, _)| *n == s) {
                 Some(&(_, idx)) => side_of(idx),
                 None => {
@@ -160,7 +162,7 @@ impl<S: Source> Builder<'_, S> {
             self.problems.push(BuildProblem::WrongAxis { node: i, attr: k.into() });
             return None;
         }
-        let target = if who == "pai" { Target::Parent } else { Target::Node(self.sibling(i, k, who)?) };
+        let target = if who == "parent" { Target::Parent } else { Target::Node(self.sibling(i, k, who)?) };
         Some(Anchor { target, side })
     }
 
@@ -189,16 +191,16 @@ impl<S: Source> Builder<'_, S> {
         let mut out = [None; 2];
         for t in v.split(['|', ' ', ',']).map(str::trim).filter(|s| !s.is_empty()) {
             match t {
-                "inicio" | "esquerda" => out[0] = Some(Align::Start),
-                "fim" | "direita" => out[0] = Some(Align::End),
-                "topo" => out[1] = Some(Align::Start),
-                "baixo" => out[1] = Some(Align::End),
-                "centro" => out = [Some(Align::Center); 2],
-                "centro-h" => out[0] = Some(Align::Center),
-                "centro-v" => out[1] = Some(Align::Center),
-                "esticar" => out = [Some(Align::Stretch); 2],
-                "esticar-h" => out[0] = Some(Align::Stretch),
-                "esticar-v" => out[1] = Some(Align::Stretch),
+                "start" | "left" => out[0] = Some(Align::Start),
+                "end" | "right" => out[0] = Some(Align::End),
+                "top" => out[1] = Some(Align::Start),
+                "bottom" => out[1] = Some(Align::End),
+                "center" => out = [Some(Align::Center); 2],
+                "center-h" => out[0] = Some(Align::Center),
+                "center-v" => out[1] = Some(Align::Center),
+                "stretch" => out = [Some(Align::Stretch); 2],
+                "stretch-h" => out[0] = Some(Align::Stretch),
+                "stretch-v" => out[1] = Some(Align::Stretch),
                 _ => self.bad(i, k, t),
             }
         }
@@ -209,23 +211,23 @@ impl<S: Source> Builder<'_, S> {
         let src = self.src;
         let tag = src.tag(i);
         let mut nd = Node { children: src.children(i).to_vec(), ..Node::default() };
-        let gap = self.num(i, "espaco");
+        let gap = self.num(i, "spacing");
         nd.kind = match tag {
-            "restricoes" => Kind::Constraint,
-            "tela" | "coluna" | "painel" | "aba" => Kind::Linear { vertical: true },
-            "linha" => Kind::Linear { vertical: false },
-            "grade" => {
-                let cols = self.num(i, "colunas").map(|c| c.max(1.0) as usize).unwrap_or(2);
-                Kind::Grid { cols, first: self.num(i, "largura-rotulo") }
+            "constraints" => Kind::Constraint,
+            "screen" | "column" | "panel" | "tab" => Kind::Linear { vertical: true },
+            "row" => Kind::Linear { vertical: false },
+            "grid" => {
+                let cols = self.num(i, "columns").map(|c| c.max(1.0) as usize).unwrap_or(2);
+                Kind::Grid { cols, first: self.num(i, "label-width") }
             }
-            "camadas" | "abas" => Kind::Stack,
-            "rolagem" => Kind::Scroll { horizontal: src.attr(i, "direcao") == Some("horizontal") },
-            "guia" => {
-                let vertical = src.attr(i, "orientacao") != Some("horizontal");
-                let v = src.attr(i, "pos").unwrap_or("0").trim().to_string();
+            "stack" | "tabs" => Kind::Stack,
+            "scroll" => Kind::Scroll { horizontal: src.attr(i, "direction") == Some("horizontal") },
+            "guide" => {
+                let vertical = src.attr(i, "orientation") != Some("horizontal");
+                let v = src.attr(i, "position").unwrap_or("0").trim().to_string();
                 let pos = if let Some(p) = v.strip_suffix('%') {
                     GuidePos::Percent(p.trim().parse::<f32>().unwrap_or_else(|_| {
-                        self.bad(i, "pos", &v);
+                        self.bad(i, "position", &v);
                         0.0
                     }) / 100.0)
                 } else {
@@ -233,70 +235,70 @@ impl<S: Source> Builder<'_, S> {
                         Ok(x) if x < 0.0 || v.starts_with('-') => GuidePos::End(-x),
                         Ok(x) => GuidePos::Begin(x),
                         Err(_) => {
-                            self.bad(i, "pos", &v);
+                            self.bad(i, "position", &v);
                             GuidePos::Begin(0.0)
                         }
                     }
                 };
                 Kind::Guide { vertical, pos }
             }
-            "barreira" => {
-                let side = match src.attr(i, "lado").unwrap_or("fim") {
-                    "inicio" | "esquerda" => Side::Start,
-                    "topo" => Side::Top,
-                    "baixo" => Side::Bottom,
-                    "fim" | "direita" => Side::End,
+            "barrier" => {
+                let side = match src.attr(i, "side").unwrap_or("end") {
+                    "start" | "left" => Side::Start,
+                    "top" => Side::Top,
+                    "bottom" => Side::Bottom,
+                    "end" | "right" => Side::End,
                     v => {
                         let v = v.to_string();
-                        self.bad(i, "lado", &v);
+                        self.bad(i, "side", &v);
                         Side::End
                     }
                 };
                 Kind::Barrier { side, ids: self.id_list(i, "ids") }
             }
-            "grupo" => Kind::Group { ids: self.id_list(i, "ids") },
-            "fluxo" => Kind::Flow { ids: self.id_list(i, "ids"), wrap: src.attr(i, "quebra") == Some("sim") },
+            "group" => Kind::Group { ids: self.id_list(i, "ids") },
+            "flow" => Kind::Flow { ids: self.id_list(i, "ids"), wrap: src.attr(i, "wrap") == Some("yes") },
             _ => Kind::Leaf,
         };
         let container = !matches!(nd.kind, Kind::Leaf | Kind::Guide { .. } | Kind::Barrier { .. } | Kind::Group { .. });
         if container {
             let g = gap.unwrap_or(if matches!(nd.kind, Kind::Constraint | Kind::Stack) { 0.0 } else { GAP });
-            nd.gap = [g, self.num(i, "espaco-v").unwrap_or(g)];
+            nd.gap = [g, self.num(i, "spacing-v").unwrap_or(g)];
         }
         // Os tamanhos.
-        if let Some(s) = self.size(i, "largura") {
+        if let Some(s) = self.size(i, "width") {
             nd.size[0] = s;
         }
-        if let Some(s) = self.size(i, "altura") {
+        if let Some(s) = self.size(i, "height") {
             nd.size[1] = s;
         }
-        if tag != "tela" {
-            if let Some(v) = self.num(i, "min-largura") {
+        if tag != "screen" {
+            if let Some(v) = self.num(i, "min-width") {
                 nd.min[0] = v;
             }
-            if let Some(v) = self.num(i, "min-altura") {
+            if let Some(v) = self.num(i, "min-height") {
                 nd.min[1] = v;
             }
         }
-        if let Some(v) = self.num(i, "max-largura") {
+        if let Some(v) = self.num(i, "max-width") {
             nd.max[0] = v;
         }
-        if let Some(v) = self.num(i, "max-altura") {
+        if let Some(v) = self.num(i, "max-height") {
             nd.max[1] = v;
         }
         // As margens e os recuos. Na `<tela>` e no `<painel>`, o `margem` antigo é o recuo.
-        let legacy = matches!(tag, "tela" | "painel");
-        if tag == "tela" {
+        let legacy = matches!(tag, "screen" | "panel");
+        if tag == "screen" {
             nd.padding = [SCREEN_PADDING; 4];
         }
         if legacy {
-            self.sides(i, "margem", &mut nd.padding);
+            self.sides(i, "margin", &mut nd.padding);
         } else {
-            self.sides(i, "margem", &mut nd.margin);
+            self.sides(i, "margin", &mut nd.margin);
         }
-        self.sides(i, "recuo", &mut nd.padding);
+        self.sides(i, "padding", &mut nd.padding);
         for (name, slot) in SIDES {
-            if let Some(v) = self.num(i, &format!("margem-se-sumir-{name}")) {
+            if let Some(v) = self.num(i, &format!("gone-margin-{name}")) {
                 nd.gone_margin[slot] = Some(v);
             }
         }
@@ -306,21 +308,21 @@ impl<S: Source> Builder<'_, S> {
                 nd.anchors[slot] = self.anchor(i, name, Some(slot));
             }
         }
-        if src.attr(i, "base").is_some() {
-            nd.baseline = self.anchor(i, "base", None);
+        if src.attr(i, "baseline").is_some() {
+            nd.baseline = self.anchor(i, "baseline", None);
         }
-        if let Some(v) = self.num(i, "vies-h") {
+        if let Some(v) = self.num(i, "bias-h") {
             nd.bias[0] = v.clamp(0.0, 1.0);
         }
-        if let Some(v) = self.num(i, "vies-v") {
+        if let Some(v) = self.num(i, "bias-v") {
             nd.bias[1] = v.clamp(0.0, 1.0);
         }
-        for (a, k) in ["cadeia-h", "cadeia-v"].into_iter().enumerate() {
+        for (a, k) in ["chain-h", "chain-v"].into_iter().enumerate() {
             if let Some(v) = src.attr(i, k) {
                 nd.chain[a] = match v {
-                    "espalhada" => Some(Chain::Spread),
-                    "dentro" => Some(Chain::SpreadInside),
-                    "agrupada" => Some(Chain::Packed),
+                    "spread" => Some(Chain::Spread),
+                    "spread-inside" => Some(Chain::SpreadInside),
+                    "packed" => Some(Chain::Packed),
                     _ => {
                         let v = v.to_string();
                         self.bad(i, k, &v);
@@ -329,16 +331,16 @@ impl<S: Source> Builder<'_, S> {
                 };
             }
         }
-        if let Some(v) = self.num(i, "peso") {
+        if let Some(v) = self.num(i, "weight") {
             nd.weight = [v; 2];
         }
-        if let Some(v) = self.num(i, "peso-h") {
+        if let Some(v) = self.num(i, "weight-h") {
             nd.weight[0] = v;
         }
-        if let Some(v) = self.num(i, "peso-v") {
+        if let Some(v) = self.num(i, "weight-v") {
             nd.weight[1] = v;
         }
-        if let Some(v) = src.attr(i, "proporcao") {
+        if let Some(v) = src.attr(i, "ratio") {
             let v = v.trim().to_string();
             let r = match v.split_once(':') {
                 Some((a, b)) => a.trim().parse::<f32>().ok().zip(b.trim().parse::<f32>().ok()).filter(|(_, b)| *b > 0.0).map(|(a, b)| a / b),
@@ -346,28 +348,28 @@ impl<S: Source> Builder<'_, S> {
             };
             match r {
                 Some(r) if r > 0.0 => nd.ratio = Some(r),
-                _ => self.bad(i, "proporcao", &v),
+                _ => self.bad(i, "ratio", &v),
             }
         }
-        if let Some(id) = src.attr(i, "circulo") {
+        if let Some(id) = src.attr(i, "circle") {
             let id = id.trim().to_string();
-            if let Some(t) = self.sibling(i, "circulo", &id) {
-                nd.circle = Some((t, self.num(i, "raio").unwrap_or(0.0), self.num(i, "angulo").unwrap_or(0.0)));
+            if let Some(t) = self.sibling(i, "circle", &id) {
+                nd.circle = Some((t, self.num(i, "radius").unwrap_or(0.0), self.num(i, "angle").unwrap_or(0.0)));
             }
         }
-        nd.visibility = match src.attr(i, "visivel") {
-            None | Some("sim" | "true" | "1") => Visibility::Visible,
-            Some("invisivel") => Visibility::Invisible,
-            Some("some" | "nao" | "false" | "0") => Visibility::Gone,
+        nd.visibility = match src.attr(i, "visible") {
+            None | Some("yes" | "true" | "1") => Visibility::Visible,
+            Some("invisible") => Visibility::Invisible,
+            Some("gone" | "no" | "false" | "0") => Visibility::Gone,
             Some(v) => {
                 let v = v.to_string();
-                self.bad(i, "visivel", &v);
+                self.bad(i, "visible", &v);
                 Visibility::Visible
             }
         };
-        let g = self.aligns(i, "gravidade");
+        let g = self.aligns(i, "gravity");
         nd.gravity = [g[0].unwrap_or(Align::Start), g[1].unwrap_or(Align::Start)];
-        nd.align = self.aligns(i, "alinhar");
+        nd.align = self.aligns(i, "align");
         nd
     }
 }

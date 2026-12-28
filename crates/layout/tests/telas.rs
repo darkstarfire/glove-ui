@@ -49,19 +49,19 @@ impl Source for Xml {
     }
 }
 
-/// A medida de teste: o texto com 8 pontos por letra e 20 de altura (quebrando na largura dada);
-/// o campo, a senha e a busca ocupam a largura toda e têm 30 de altura; o botão, o texto mais
-/// 32 e 30 de altura.
+/// The test measure: text at 8 points a letter and 20 high (wrapping at the width given);
+/// the field, the password and the search take the whole width and are 30 high; the button,
+/// its text plus 32, and 30 high.
 struct M<'a>(&'a Xml);
 
 impl Measure for M<'_> {
     fn measure(&mut self, i: usize, max_w: f32) -> (f32, f32) {
         let x = self.0;
-        let t = x.attr(i, "texto").unwrap_or("").chars().count() as f32 * 8.0;
+        let t = x.attr(i, "text").unwrap_or("").chars().count() as f32 * 8.0;
         match x.tag(i) {
-            "campo" | "senha" | "busca" => (max_w.min(10000.0), 30.0),
-            "botao" => (t + 32.0, 30.0),
-            "imagem" => (64.0, 64.0),
+            "field" | "password" | "search" => (max_w.min(10000.0), 30.0),
+            "button" => (t + 32.0, 30.0),
+            "image" => (64.0, 64.0),
             _ => {
                 if t <= max_w || max_w <= 0.0 {
                     (t, 20.0)
@@ -88,18 +88,18 @@ fn r(x: &Xml, rects: &[Rect], id: &str) -> (f32, f32, f32, f32) {
 }
 
 const LOGIN: &str = r#"
-<tela titulo="Entrar" largura="420" altura="560" recuo="0">
-  <restricoes recuo="24" largura="preencher" altura="preencher">
-    <imagem id="logo" fonte="logo.png" largura="96" altura="96"
-            topo="pai.topo" esquerda="pai.esquerda" direita="pai.direita" margem-topo="32"/>
-    <campo id="usuario" largura="restricao"
-           topo="logo.baixo" esquerda="pai.esquerda" direita="pai.direita" margem-topo="32"/>
-    <senha id="senha" largura="restricao"
-           topo="usuario.baixo" esquerda="usuario.esquerda" direita="usuario.direita" margem-topo="12"/>
-    <botao id="entrar" texto="Entrar" largura="restricao"
-           baixo="pai.baixo" esquerda="pai.esquerda" direita="pai.direita"/>
-  </restricoes>
-</tela>"#;
+<screen title="Entrar" width="420" height="560" padding="0">
+  <constraints padding="24" width="fill" height="fill">
+    <image id="logo" src="logo.png" width="96" height="96"
+            top="parent.top" left="parent.left" right="parent.right" margin-top="32"/>
+    <field id="usuario" width="match"
+           top="logo.bottom" left="parent.left" right="parent.right" margin-top="32"/>
+    <password id="senha" width="match"
+           top="usuario.bottom" left="usuario.left" right="usuario.right" margin-top="12"/>
+    <button id="entrar" text="Entrar" width="match"
+           bottom="parent.bottom" left="parent.left" right="parent.right"/>
+  </constraints>
+</screen>"#;
 
 #[test]
 fn a_tela_de_login_em_cada_largura() {
@@ -120,11 +120,11 @@ fn a_tela_de_login_em_cada_largura() {
 
 #[test]
 fn preso_embaixo_e_embaixo_de_outro() {
-    let s = r#"<restricoes>
-        <botao id="a" texto="A" topo="pai.topo" inicio="pai.inicio"/>
-        <botao id="b" texto="B" topo="a.baixo" inicio="a.inicio" margem-topo="10"/>
-        <botao id="c" texto="C" baixo="pai.baixo" fim="pai.fim" margem-baixo="5" margem-fim="7"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <button id="a" text="A" top="parent.top" start="parent.start"/>
+        <button id="b" text="B" top="a.bottom" start="a.start" margin-top="10"/>
+        <button id="c" text="C" bottom="parent.bottom" end="parent.end" margin-bottom="5" margin-end="7"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 400.0, 300.0);
     assert_eq!(r(&x, &rects, "a"), (0.0, 0.0, 40.0, 30.0));
     assert_eq!(r(&x, &rects, "b"), (0.0, 40.0, 40.0, 30.0));
@@ -133,9 +133,9 @@ fn preso_embaixo_e_embaixo_de_outro() {
 
 #[test]
 fn o_vies_entre_duas_ancoras() {
-    let s = r#"<restricoes>
-        <botao id="a" texto="A" inicio="pai.inicio" fim="pai.fim" vies-h="0.25" topo="pai.topo"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <button id="a" text="A" start="parent.start" end="parent.end" bias-h="0.25" top="parent.top"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 440.0, 100.0);
     assert_eq!(r(&x, &rects, "a").0, 100.0);
 }
@@ -144,11 +144,11 @@ fn o_vies_entre_duas_ancoras() {
 fn as_cadeias() {
     let base = |estilo: &str| {
         format!(
-            r#"<restricoes>
-            <botao id="a" texto="AA" largura="50" topo="pai.topo" inicio="pai.inicio" fim="b.inicio" cadeia-h="{estilo}"/>
-            <botao id="b" texto="BB" largura="50" topo="pai.topo" inicio="a.fim" fim="c.inicio"/>
-            <botao id="c" texto="CC" largura="50" topo="pai.topo" inicio="b.fim" fim="pai.fim"/>
-        </restricoes>"#
+            r#"<constraints>
+            <button id="a" text="AA" width="50" top="parent.top" start="parent.start" end="b.start" chain-h="{estilo}"/>
+            <button id="b" text="BB" width="50" top="parent.top" start="a.end" end="c.start"/>
+            <button id="c" text="CC" width="50" top="parent.top" start="b.end" end="parent.end"/>
+        </constraints>"#
         )
     };
     let xs = |estilo: &str| {
@@ -156,17 +156,17 @@ fn as_cadeias() {
         ["a", "b", "c"].map(|id| r(&x, &rects, id).0)
     };
     // 200 livres: espalhada põe 50 em cada um dos 4 vãos.
-    assert_eq!(xs("espalhada"), [50.0, 150.0, 250.0]);
-    assert_eq!(xs("dentro"), [0.0, 150.0, 300.0]);
-    assert_eq!(xs("agrupada"), [100.0, 150.0, 200.0]);
+    assert_eq!(xs("spread"), [50.0, 150.0, 250.0]);
+    assert_eq!(xs("spread-inside"), [0.0, 150.0, 300.0]);
+    assert_eq!(xs("packed"), [100.0, 150.0, 200.0]);
 }
 
 #[test]
 fn a_cadeia_com_pesos() {
-    let s = r#"<restricoes>
-        <campo id="a" largura="restricao" peso-h="1" topo="pai.topo" inicio="pai.inicio" fim="b.inicio"/>
-        <campo id="b" largura="restricao" peso-h="3" topo="pai.topo" inicio="a.fim" fim="pai.fim" margem-inicio="20"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <field id="a" width="match" weight-h="1" top="parent.top" start="parent.start" end="b.start"/>
+        <field id="b" width="match" weight-h="3" top="parent.top" start="a.end" end="parent.end" margin-start="20"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 420.0, 100.0);
     assert_eq!(r(&x, &rects, "a"), (0.0, 0.0, 100.0, 30.0));
     assert_eq!(r(&x, &rects, "b"), (120.0, 0.0, 300.0, 30.0));
@@ -174,15 +174,15 @@ fn a_cadeia_com_pesos() {
 
 #[test]
 fn as_guias_e_a_barreira() {
-    let s = r#"<restricoes>
-        <guia id="g" orientacao="vertical" pos="30%"/>
-        <guia id="d" orientacao="vertical" pos="-40"/>
-        <rotulo id="nome" texto="Nome" topo="pai.topo" inicio="pai.inicio"/>
-        <rotulo id="endereco" texto="Endereço completo" topo="nome.baixo" inicio="pai.inicio"/>
-        <barreira id="b" lado="fim" ids="nome,endereco"/>
-        <campo id="campo" largura="restricao" topo="pai.topo" inicio="b.fim" fim="d.inicio" margem-inicio="8"/>
-        <botao id="x" texto="X" topo="campo.baixo" inicio="g.inicio"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <guide id="g" orientation="vertical" position="30%"/>
+        <guide id="d" orientation="vertical" position="-40"/>
+        <label id="nome" text="Nome" top="parent.top" start="parent.start"/>
+        <label id="endereco" text="Endereço completo" top="nome.bottom" start="parent.start"/>
+        <barrier id="b" side="end" ids="nome,endereco"/>
+        <field id="campo" width="match" top="parent.top" start="b.end" end="d.start" margin-start="8"/>
+        <button id="x" text="X" top="campo.bottom" start="g.start"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 500.0, 300.0);
     // A barreira no fim do rótulo mais largo (17 letras: 136).
     assert_eq!(r(&x, &rects, "campo"), (144.0, 0.0, 500.0 - 40.0 - 144.0, 30.0));
@@ -193,40 +193,40 @@ fn as_guias_e_a_barreira() {
 fn some_e_a_margem_de_quando_some() {
     let s = |vis: &str| {
         format!(
-            r#"<restricoes>
-            <botao id="a" texto="A" topo="pai.topo" inicio="pai.inicio" visivel="{vis}"/>
-            <botao id="b" texto="B" topo="pai.topo" inicio="a.fim" margem-inicio="10" margem-se-sumir-inicio="2"/>
-        </restricoes>"#
+            r#"<constraints>
+            <button id="a" text="A" top="parent.top" start="parent.start" visible="{vis}"/>
+            <button id="b" text="B" top="parent.top" start="a.end" margin-start="10" gone-margin-start="2"/>
+        </constraints>"#
         )
     };
-    let (x, rects, _) = solve(&s("sim"), 300.0, 100.0);
+    let (x, rects, _) = solve(&s("yes"), 300.0, 100.0);
     assert_eq!(r(&x, &rects, "b").0, 50.0);
-    let (x, rects, _) = solve(&s("invisivel"), 300.0, 100.0);
+    let (x, rects, _) = solve(&s("invisible"), 300.0, 100.0);
     assert_eq!(r(&x, &rects, "b").0, 50.0);
-    let (x, rects, _) = solve(&s("some"), 300.0, 100.0);
+    let (x, rects, _) = solve(&s("gone"), 300.0, 100.0);
     assert_eq!(r(&x, &rects, "b").0, 2.0);
     assert_eq!(r(&x, &rects, "a").2, 0.0);
 }
 
 #[test]
 fn o_grupo_some_com_todos() {
-    let s = r#"<restricoes>
-        <botao id="a" texto="A" topo="pai.topo" inicio="pai.inicio"/>
-        <botao id="b" texto="B" topo="a.baixo" inicio="pai.inicio"/>
-        <botao id="c" texto="C" topo="b.baixo" inicio="pai.inicio"/>
-        <grupo ids="a,b" visivel="some"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <button id="a" text="A" top="parent.top" start="parent.start"/>
+        <button id="b" text="B" top="a.bottom" start="parent.start"/>
+        <button id="c" text="C" top="b.bottom" start="parent.start"/>
+        <group ids="a,b" visible="gone"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 300.0, 300.0);
     assert_eq!(r(&x, &rects, "c").1, 0.0);
 }
 
 #[test]
 fn a_proporcao_e_os_limites() {
-    let s = r#"<restricoes>
-        <imagem id="v" largura="restricao" altura="restricao" proporcao="16:9" topo="pai.topo" inicio="pai.inicio" fim="pai.fim"/>
-        <campo id="c" largura="restricao" max-largura="200" topo="v.baixo" inicio="pai.inicio" fim="pai.fim"/>
-        <campo id="p" largura="50%" topo="c.baixo" inicio="pai.inicio"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <image id="v" width="match" height="match" ratio="16:9" top="parent.top" start="parent.start" end="parent.end"/>
+        <field id="c" width="match" max-width="200" top="v.bottom" start="parent.start" end="parent.end"/>
+        <field id="p" width="50%" top="c.bottom" start="parent.start"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 640.0, 800.0);
     assert_eq!(r(&x, &rects, "v"), (0.0, 0.0, 640.0, 360.0));
     assert_eq!(r(&x, &rects, "c"), (220.0, 360.0, 200.0, 30.0));
@@ -235,12 +235,12 @@ fn a_proporcao_e_os_limites() {
 
 #[test]
 fn o_circulo_e_a_base() {
-    let s = r#"<restricoes>
-        <botao id="centro" texto="C" largura="40" altura="40" topo="pai.topo" baixo="pai.baixo" inicio="pai.inicio" fim="pai.fim"/>
-        <botao id="lua" texto="L" largura="20" altura="20" circulo="centro" raio="100" angulo="90"/>
-        <rotulo id="r" texto="Nome" base="campo.base" inicio="pai.inicio"/>
-        <campo id="campo" largura="200" topo="pai.topo" inicio="r.fim" margem-topo="50"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <button id="centro" text="C" width="40" height="40" top="parent.top" bottom="parent.bottom" start="parent.start" end="parent.end"/>
+        <button id="lua" text="L" width="20" height="20" circle="centro" radius="100" angle="90"/>
+        <label id="r" text="Nome" baseline="campo.baseline" start="parent.start"/>
+        <field id="campo" width="200" top="parent.top" start="r.end" margin-top="50"/>
+    </constraints>"#;
     let (x, rects, _) = solve(s, 400.0, 400.0);
     assert_eq!(r(&x, &rects, "lua"), (290.0, 190.0, 20.0, 20.0));
     // A base do campo (30 de altura: 21) e a do rótulo (20: 14).
@@ -249,17 +249,17 @@ fn o_circulo_e_a_base() {
 
 #[test]
 fn o_ciclo_vira_aviso() {
-    let s = r#"<restricoes>
-        <botao id="a" texto="A" topo="b.baixo" inicio="pai.inicio"/>
-        <botao id="b" texto="B" topo="a.baixo" inicio="pai.inicio"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <button id="a" text="A" top="b.bottom" start="parent.start"/>
+        <button id="b" text="B" top="a.bottom" start="parent.start"/>
+    </constraints>"#;
     let (_, _, problems) = solve(s, 300.0, 300.0);
     assert!(problems.iter().any(|p| matches!(p, Problem::Cycle { axis: 1, .. })), "{problems:?}");
 }
 
 #[test]
 fn sem_ancora_vira_aviso() {
-    let s = r#"<restricoes><botao id="a" texto="A" topo="pai.topo"/></restricoes>"#;
+    let s = r#"<constraints><button id="a" text="A" top="parent.top"/></constraints>"#;
     let (x, rects, problems) = solve(s, 300.0, 300.0);
     assert_eq!(problems, vec![Problem::NoAnchors { node: x.id("a"), axis: 0 }]);
     assert_eq!(r(&x, &rects, "a").0, 0.0);
@@ -267,24 +267,24 @@ fn sem_ancora_vira_aviso() {
 
 #[test]
 fn os_erros_do_arquivo() {
-    let x = Xml::parse(r#"<restricoes><botao id="a" topo="z.baixo" inicio="pai.topo" largura="muito"/><botao id="a"/></restricoes>"#);
+    let x = Xml::parse(r#"<constraints><button id="a" top="z.bottom" start="parent.top" width="muito"/><button id="a"/></constraints>"#);
     let p = build(&x, 0).problems;
     assert!(p.iter().any(|p| matches!(p, BuildProblem::UnknownId { id, .. } if id == "z")), "{p:?}");
-    assert!(p.iter().any(|p| matches!(p, BuildProblem::WrongAxis { attr, .. } if attr == "inicio")), "{p:?}");
-    assert!(p.iter().any(|p| matches!(p, BuildProblem::BadValue { attr, .. } if attr == "largura")), "{p:?}");
+    assert!(p.iter().any(|p| matches!(p, BuildProblem::WrongAxis { attr, .. } if attr == "start")), "{p:?}");
+    assert!(p.iter().any(|p| matches!(p, BuildProblem::BadValue { attr, .. } if attr == "width")), "{p:?}");
     assert!(p.iter().any(|p| matches!(p, BuildProblem::DuplicateId { .. })), "{p:?}");
 }
 
 #[test]
 fn coluna_e_linha_com_peso_gravidade_e_alinhar() {
-    let s = r#"<coluna recuo="10" espaco="10">
-        <botao id="a" texto="A" alinhar="centro-h"/>
-        <campo id="meio" altura="restricao" peso="1"/>
-        <linha id="l" espaco="0" gravidade="fim" largura="preencher">
-            <botao id="ok" texto="OK"/>
-            <botao id="cancelar" texto="Não"/>
-        </linha>
-    </coluna>"#;
+    let s = r#"<column padding="10" spacing="10">
+        <button id="a" text="A" align="center-h"/>
+        <field id="meio" height="match" weight="1"/>
+        <row id="l" spacing="0" gravity="end" width="fill">
+            <button id="ok" text="OK"/>
+            <button id="cancelar" text="Não"/>
+        </row>
+    </column>"#;
     let (x, rects, _) = solve(s, 300.0, 400.0);
     assert_eq!(r(&x, &rects, "a"), (130.0, 10.0, 40.0, 30.0));
     // 380 de altura menos 2 × 30 e 2 × 10 de espaço.
@@ -295,13 +295,13 @@ fn coluna_e_linha_com_peso_gravidade_e_alinhar() {
 
 #[test]
 fn camadas_e_rolagem() {
-    let s = r#"<camadas>
-        <campo id="fundo" largura="preencher" altura="preencher"/>
-        <botao id="fab" texto="+" alinhar="fim baixo" margem="16"/>
-        <rolagem id="rol" largura="preencher" altura="100" espaco="0">
-            <rotulo texto="1"/><rotulo texto="2"/><rotulo texto="3"/><rotulo texto="4"/><rotulo texto="5"/><rotulo id="ult" texto="6"/>
-        </rolagem>
-    </camadas>"#;
+    let s = r#"<stack>
+        <field id="fundo" width="fill" height="fill"/>
+        <button id="fab" text="+" align="end bottom" margin="16"/>
+        <scroll id="rol" width="fill" height="100" spacing="0">
+            <label text="1"/><label text="2"/><label text="3"/><label text="4"/><label text="5"/><label id="ult" text="6"/>
+        </scroll>
+    </stack>"#;
     let (x, rects, _) = solve(s, 300.0, 200.0);
     assert_eq!(r(&x, &rects, "fundo"), (0.0, 0.0, 300.0, 200.0));
     assert_eq!(r(&x, &rects, "fab"), (300.0 - 16.0 - 40.0, 200.0 - 16.0 - 30.0, 40.0, 30.0));
@@ -311,13 +311,13 @@ fn camadas_e_rolagem() {
 
 #[test]
 fn o_fluxo_quebra_a_linha() {
-    let s = r#"<restricoes>
-        <fluxo id="f" ids="a,b,c" quebra="sim" espaco="10" largura="restricao" topo="pai.topo" inicio="pai.inicio" fim="pai.fim"/>
-        <botao id="a" texto="AAAAAAAA"/>
-        <botao id="b" texto="BBBBBBBB"/>
-        <botao id="c" texto="CCCCCCCC"/>
-        <rotulo id="depois" texto="x" topo="f.baixo" inicio="pai.inicio"/>
-    </restricoes>"#;
+    let s = r#"<constraints>
+        <flow id="f" ids="a,b,c" wrap="yes" spacing="10" width="match" top="parent.top" start="parent.start" end="parent.end"/>
+        <button id="a" text="AAAAAAAA"/>
+        <button id="b" text="BBBBBBBB"/>
+        <button id="c" text="CCCCCCCC"/>
+        <label id="depois" text="x" top="f.bottom" start="parent.start"/>
+    </constraints>"#;
     let (x, rects, problems) = solve(s, 210.0, 300.0);
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(r(&x, &rects, "a"), (0.0, 0.0, 96.0, 30.0));
@@ -328,7 +328,7 @@ fn o_fluxo_quebra_a_linha() {
 
 #[test]
 fn da_direita_para_a_esquerda() {
-    let x = Xml::parse(r#"<restricoes><botao id="a" texto="A" topo="pai.topo" inicio="pai.inicio" margem-inicio="10"/></restricoes>"#);
+    let x = Xml::parse(r#"<constraints><button id="a" text="A" top="parent.top" start="parent.start" margin-start="10"/></constraints>"#);
     let mut b = build(&x, 0);
     b.layout.rtl = true;
     let rects = b.layout.solve(300.0, 100.0, &mut M(&x)).rects;
@@ -337,13 +337,13 @@ fn da_direita_para_a_esquerda() {
 
 #[test]
 fn o_restricoes_do_tamanho_do_conteudo() {
-    let s = r#"<coluna espaco="0">
-        <restricoes id="caixa" recuo="5">
-            <botao id="a" texto="AA" topo="pai.topo" inicio="pai.inicio" margem="10"/>
-            <botao id="b" texto="BB" topo="a.baixo" inicio="a.fim" margem-topo="4"/>
-        </restricoes>
-        <rotulo id="depois" texto="x"/>
-    </coluna>"#;
+    let s = r#"<column spacing="0">
+        <constraints id="caixa" padding="5">
+            <button id="a" text="AA" top="parent.top" start="parent.start" margin="10"/>
+            <button id="b" text="BB" top="a.bottom" start="a.end" margin-top="4"/>
+        </constraints>
+        <label id="depois" text="x"/>
+    </column>"#;
     let (x, rects, _) = solve(s, 400.0, 400.0);
     // 5 + 10 + 48 + 48 + 5 de largura; 5 + 10 + 30 + 4 + 30 + 5 de altura.
     assert_eq!(r(&x, &rects, "caixa").3, 84.0);
@@ -353,17 +353,17 @@ fn o_restricoes_do_tamanho_do_conteudo() {
 
 #[test]
 fn duzentos_componentes_em_menos_de_meio_ms() {
-    let mut s = String::from("<restricoes>");
+    let mut s = String::from("<constraints>");
     for i in 0..200 {
         if i == 0 {
-            s.push_str(r#"<botao id="c0" texto="Item" topo="pai.topo" inicio="pai.inicio"/>"#);
+            s.push_str(r#"<button id="c0" text="Item" top="parent.top" start="parent.start"/>"#);
         } else if i % 10 == 0 {
-            s.push_str(&format!(r#"<botao id="c{i}" texto="Item {i}" topo="c{}.baixo" inicio="pai.inicio" margem-topo="4"/>"#, i - 10));
+            s.push_str(&format!(r#"<button id="c{i}" text="Item {i}" top="c{}.bottom" start="parent.start" margin-top="4"/>"#, i - 10));
         } else {
-            s.push_str(&format!(r#"<campo id="c{i}" largura="restricao" topo="c{p}.topo" inicio="c{p}.fim" fim="pai.fim" margem-inicio="4"/>"#, p = i - 1));
+            s.push_str(&format!(r#"<field id="c{i}" width="match" top="c{p}.top" start="c{p}.end" end="parent.end" margin-start="4"/>"#, p = i - 1));
         }
     }
-    s.push_str("</restricoes>");
+    s.push_str("</constraints>");
     let x = Xml::parse(&s);
     let b = build(&x, 0);
     assert!(b.problems.is_empty());

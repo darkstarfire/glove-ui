@@ -1,0 +1,328 @@
+# The `.gform` format: screens of Glove apps
+
+A `.gform` file is one screen of an app, written in XML. The app loads it with
+`glove_ui::form::Form` and talks to its components by their ids. Glove Forms (`gforms`) and the
+Design tab of Glove Code draw the screen and write the file for you. You can also write it by
+hand: both ways give the same file.
+
+The layout engine is the `glove-layout` crate. It works like the layouts of Android:
+- `<constraints>` is the ConstraintLayout;
+- `<column>` and `<row>` are the LinearLayout;
+- `<stack>` is the FrameLayout;
+- `<grid>` is a GridLayout of label/field rows;
+- `<scroll>` is the ScrollView.
+
+The same file adapts to the size of the window. Each component is placed by **rules**, not by
+fixed coordinates.
+
+> **English is the base.** The tags, attributes and values are English. The first screens of
+> Glove were written in Portuguese (`<tela>`, `<botao texto="…">`, `margem-topo`, `pai.topo`).
+> Those names are still read as **aliases**, so old files keep loading. When the designer
+> changes such a file, it keeps the names that are already there and writes new attributes in
+> English. To convert a file once, run `tools/gform-en.py file.gform` (in glove-ui).
+
+---
+
+## 1. A first screen
+
+```xml
+<screen title="Sign in" width="420" height="300" min-width="320" min-height="260" padding="0">
+  <constraints width="fill" height="fill" padding="24">
+    <title  id="logo" text="Glove" top="parent.top" start="parent.start" end="parent.end"/>
+    <field  id="user" width="match" top="logo.bottom" start="parent.start" end="parent.end" margin-top="24"/>
+    <password id="pass" width="match" top="user.bottom" start="user.start" end="user.end" margin-top="12"/>
+    <label  id="forgot" text="Forgot the password?" top="pass.bottom" end="pass.end" margin-top="8"/>
+    <button id="cancel" text="Cancel" bottom="parent.bottom" end="enter.start" margin-end="8"/>
+    <button id="enter"  text="Enter" default="yes" bottom="parent.bottom" end="parent.end"/>
+  </constraints>
+</screen>
+```
+
+Each rule here reads as plain English:
+- **Logo:** its top goes on the top of the parent. It is held between the start and the end, so
+  it is centered.
+- **Fields:** they stretch between the two sides (`width="match"`), one below the other.
+- **Buttons:** they stay in the bottom right corner at any size of the window.
+
+The Rust side:
+
+```rust
+let mut screen = Form::load("screens/main.gform")?;
+// each frame:
+screen.show(ui);
+if screen.clicked("enter") { login(screen.text("user"), screen.text("pass")); }
+screen.set_text("forgot", "Ask the administrator");
+```
+
+---
+
+## 2. The root: `<screen>`
+
+| Attribute | Value | Meaning |
+|---|---|---|
+| `title` | text | The title of the window (`Form::title()`). |
+| `width`, `height` | number | The size of the window when it opens (`Form::window().size`). |
+| `min-width`, `min-height` | number | The smallest size of the window (`Form::window().min`). |
+| `resizable` | `yes` / `no` | Whether the window can change size (default `yes`). |
+| `padding` | number | The space between the edge of the window and the content (default **20**). `0` lets a `<constraints>` reach the edge. |
+| `spacing` | number | The space between the children, one below the other (default 8). |
+
+`<screen>` lays its children out as a column. To place them by rules, put a
+`<constraints width="fill" height="fill">` inside it.
+
+Opening the window from the file:
+
+```rust
+let win = screen.window();
+let opts = WindowOptions {
+    title: screen.title().into(),
+    app_id: "app.example".into(),
+    size: win.size.map_or((460, 360), |(w, h)| (w as u32, h as u32)),
+    fixed: !win.resizable,
+    min_size: win.min.map(|(w, h)| (w as u32, h as u32)),
+};
+```
+
+---
+
+## 3. Attributes every component has
+
+| Attribute | Value | Meaning |
+|---|---|---|
+| `id` | name | How the code and the rules find the component. Unique in the file. |
+| `visible` | `yes`, `invisible`, `gone` | `invisible` keeps its space; `gone` takes it out (the rules that pointed to it use its `gone-margin-*`). |
+| `enabled` | `yes` / `no` | Disabled: drawn faded, no clicks. |
+| `tooltip` | text | Shown when the mouse rests on it. |
+| `width`, `height` | see §4 | The size. |
+| `min-width`, `max-width`, `min-height`, `max-height` | number | Limits for any size mode. |
+| `margin`, `margin-h`, `margin-v`, `margin-top`, `margin-bottom`, `margin-start`, `margin-end`, `margin-left`, `margin-right` | number | Space **outside** the component. The more specific one wins (`margin-top` over `margin-v` over `margin`). |
+| `padding`, `padding-h`, `padding-v`, `padding-top`, … | number | Space **inside** a container, between its edge and its children. |
+
+`start` and `end` follow the direction of the language. In a right-to-left language, `start` is
+the right side. `left` and `right` never flip: use them only when the side must not depend on
+the language.
+
+## 4. Sizes
+
+`width` and `height` take:
+
+| Value | Name in Android | Meaning |
+|---|---|---|
+| `120` | fixed dp | Exactly 120 points. |
+| `wrap` (or no attribute) | `wrap_content` | As big as the content (the text of a button, the children of a container). |
+| `fill` (or `*`) | `match_parent` | All the space of the parent, minus the padding and the margins. |
+| `match` | `0dp` / match constraint | In a `<constraints>`: the space **between its two anchors** on that axis. This is what makes a field stretch between two other components. |
+| `40%` | percent | A part of the parent's space. |
+
+In a `<column>` or `<row>`, `weight` shares the space left over (see §6).
+
+---
+
+## 5. `<constraints>`: placing by rules
+
+A child of `<constraints>` is placed by **anchors**. An anchor holds one of its sides to a side of
+the parent, of a sibling or of a guide.
+
+### 5.1 Anchors
+
+| Attribute | Value |
+|---|---|
+| `top`, `bottom` | `parent.top`, `parent.bottom`, `ID.top`, `ID.bottom` |
+| `start`, `end` (`left`, `right`) | `parent.start`, `parent.end`, `ID.start`, `ID.end` |
+| `baseline` | `ID`: the baseline of my text on the baseline of the text of `ID` (a label beside a field). |
+
+The side after the dot can be left out: `top="logo"` means `logo.top`.
+
+- **One anchor on an axis:** the component sits there, moved by its margin.
+  `top="logo.bottom" margin-top="12"` means "12 below the logo".
+- **Two anchors on an axis** (`start` and `end`): the component is held between them.
+  - With `width="match"` it fills the space between them.
+  - With any other width it is centered between them. `bias-h` moves it: `0` is the start side,
+    `1` is the end side, `0.5` is the middle (the default).
+- **No anchor on an axis:** the component goes to the start (or to the top), and the designer
+  shows a warning. Use **Infer rules** or **Fix** to add the anchors.
+
+A rule that goes in a circle (A below B, and B below A) is reported as a problem. The
+components of the circle are placed at the start.
+
+### 5.2 Bias
+
+| Attribute | Value | Meaning |
+|---|---|---|
+| `bias-h` | `0`…`1` | Where between the start and the end anchors. |
+| `bias-v` | `0`…`1` | Where between the top and the bottom anchors. |
+
+### 5.3 Margins when a target is gone
+
+`gone-margin-top`, `gone-margin-bottom`, `gone-margin-start`, `gone-margin-end`: the margin used
+when the component the anchor points to is `visible="gone"`.
+
+### 5.4 Chains
+
+Components anchored to each other in both directions form a **chain**: A.end → B.start and
+B.start → A.end. The first component of the chain says how the chain is spread:
+
+| `chain-h` / `chain-v` | Meaning |
+|---|---|
+| `spread` (default) | The free space is shared equally, including the edges. |
+| `spread-inside` | The first and the last touch the edges; the space is shared between them. |
+| `packed` | Together in the middle (moved by the `bias` of the first one). |
+
+With `width="match"`, `weight-h` (or `weight-v`) shares the space by weight, as in Android.
+
+```xml
+<button id="a" text="One"   start="parent.start" end="b.start" chain-h="spread"/>
+<button id="b" text="Two"   start="a.end"        end="c.start"/>
+<button id="c" text="Three" start="b.end"        end="parent.end"/>
+```
+
+### 5.5 Ratio
+
+`ratio="16:9"` (or `ratio="1.5"`): with one size `match` (or fixed) and the other `match`, the
+second one follows the ratio. Use it for pictures and previews.
+
+### 5.6 Circle
+
+`circle="ID" radius="80" angle="45"`: the center of the component goes on a circle around the
+center of `ID` (`angle` in degrees, 0 is up, clockwise).
+
+### 5.7 Helpers: guides, barriers, groups, flows
+
+They are not drawn in the app. They only help the rules.
+
+```xml
+<guide id="mid" orientation="vertical" position="50%"/>
+<guide id="left-col" orientation="vertical" position="120"/>
+<guide id="from-bottom" orientation="horizontal" position="-48"/>
+```
+
+`position` takes a number from the start (or the top), a negative number from the end (or the
+bottom), or a percent. Anchors point to a guide by its id: `start="mid"`.
+
+```xml
+<barrier id="labels-end" side="end" ids="name-label,email-label"/>
+<field id="name" start="labels-end.end" margin-start="8" …/>
+```
+
+A **barrier** sits on the farthest side of a set of components. Above, the fields start after
+the longest label, whatever the language.
+
+```xml
+<group id="advanced" ids="advanced1,advanced2" visible="gone"/>
+```
+
+A **group** shows or hides several components at once
+(`screen.set("advanced", "visible", "yes")`).
+
+```xml
+<flow ids="tag1,tag2,tag3,tag4" wrap="yes" spacing="8" top="title.bottom" start="parent.start" end="parent.end" width="match"/>
+```
+
+A **flow** lays out the listed components one after the other. With `wrap="yes"`, they go to a
+new line when there is no room, like words in a paragraph.
+
+---
+
+## 6. `<column>` and `<row>`: one after the other
+
+```xml
+<row spacing="8" width="fill" gravity="center-v">
+  <field id="search" weight="1"/>
+  <button id="go" text="Search"/>
+</row>
+```
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `spacing` | container | Space between the children (default 8). |
+| `gravity` | container | Where the children go in the free space: `start`, `end`, `top`, `bottom`, `center`, `center-h`, `center-v`. Several values can be combined: `gravity="end bottom"`. |
+| `weight` | child | Shares the space left over along the axis. `weight="1"` on one child makes it take all of it; `1` and `2` split it 1/3 and 2/3. |
+| `align` | child | Its own place across the axis: `start`, `end`, `center`, `stretch`. |
+
+## 7. `<grid>`: label and field rows
+
+```xml
+<grid columns="2" label-width="90" spacing="6">
+  <label text="Name:"/>  <field id="name" width="240"/>
+  <label text="Plan:"/>  <dropdown id="plan" items="Free|Pro"/>
+</grid>
+```
+
+`columns` sets the number of columns, and `label-width` the width of the first column. A label
+in the first column is aligned to the end, next to its field.
+
+## 8. `<stack>`: one over the other
+
+The children are drawn one over the other. Each one goes where its `align` (or the `gravity` of
+the stack) says: `align="end bottom"` puts it in the bottom right corner. Use it for a badge on
+a picture, or a button floating over a list.
+
+## 9. `<panel>`, `<scroll>`, `<tabs>`
+
+- **`<panel title="…">`** is a box with a title. Its children form a column.
+- **`<scroll height="200">`** scrolls its content. Add `direction="horizontal"` to scroll sideways.
+- **`<tabs selected="0">`** holds only `<tab title="…">` children. One tab is shown at a time.
+
+---
+
+## 10. The components
+
+| Tag | Own attributes | The code reads |
+|---|---|---|
+| `<title>` | `text`, `color` | — |
+| `<label>` | `text`, `color`, `bold`, `size` | `text(id)` |
+| `<small>` | `text`, `color` | — |
+| `<paragraph>` | `text` (wraps) | — |
+| `<button>` | `text`, `default="yes"` (the blue one, Enter) | `clicked(id)` |
+| `<field>` | `value` | `text(id)`, `changed(id)` |
+| `<password>` | `value` | `text(id)` |
+| `<search>` | `value`, `placeholder` | `text(id)` |
+| `<textarea>` | `value` | `text(id)` |
+| `<checkbox>` | `text`, `checked` | `checked(id)` |
+| `<radio>` | `items="A\|B"`, `selected` | `selected(id)` |
+| `<dropdown>` | `items`, `selected` | `selected(id)` |
+| `<slider>` | `min`, `max`, `value` | `value(id)` |
+| `<list>` | `items`, `selected` | `selected(id)` |
+| `<progress>` | `value` (0…1) | — |
+| `<separator>` | — | — |
+| `<spacer>` | `size` | — |
+
+`color` takes `#rrggbb` or a color of the theme: `theme.accent`, `theme.text`,
+`theme.text-dim`, `theme.separator`. With the theme colors, the screen follows the light and
+dark modes.
+
+## 11. The API (`glove_ui::form::Form`)
+
+| Call | Does |
+|---|---|
+| `Form::load(path)`, `Form::parse(text)` | Reads a screen. Errors say the line and the column. |
+| `show(ui)` | Draws it (each frame). |
+| `clicked(id)`, `changed(id)`, `events()` | What happened this frame. |
+| `text(id)`, `checked(id)`, `value(id)`, `selected(id)` | What the user typed or chose. |
+| `set(id, attr, value)` | Changes any attribute while running, for example `set("save", "enabled", "no")` or `set("status", "text", "Saved")`. Portuguese names work here too. |
+| `set_text(id, text)` | Sets the text of a label or a button, or the value of a field. |
+| `window()` | The size, minimum and resizable flag the `<screen>` asks for. |
+| `set_rtl(true)` | Lays the screen out right to left. |
+| `build_problems()`, `layout_problems()` | What the engine could not understand: an unknown id, a bad value, a circle of rules. |
+
+## 12. Errors
+
+- **Reading errors stop the load.** These are an unknown tag, an attribute a tag doesn't have,
+  an id used twice, or loose text inside a tag. The error gives the line and the column, and
+  Glove Code underlines the place.
+- **Rule problems don't stop anything.** These are an anchor to an id that doesn't exist, a
+  wrong value, a component without anchors, or a circle of rules. The screen is still drawn,
+  and the designer lists the problems with a **Fix** button.
+
+## 13. Portuguese aliases (old files)
+
+| Portuguese | English |
+|---|---|
+| `tela`, `restricoes`, `coluna`, `linha`, `grade`, `camadas`, `painel`, `rolagem`, `abas`, `aba` | `screen`, `constraints`, `column`, `row`, `grid`, `stack`, `panel`, `scroll`, `tabs`, `tab` |
+| `guia`, `barreira`, `grupo`, `fluxo` | `guide`, `barrier`, `group`, `flow` |
+| `titulo`, `rotulo`, `pequeno`, `paragrafo`, `botao`, `campo`, `senha`, `busca`, `texto`, `caixa`, `opcoes`, `menu`, `deslizante`, `lista`, `progresso`, `separador`, `espaco` | `title`, `label`, `small`, `paragraph`, `button`, `field`, `password`, `search`, `textarea`, `checkbox`, `radio`, `dropdown`, `slider`, `list`, `progress`, `separator`, `spacer` |
+| `texto`, `titulo`, `largura`, `altura`, `margem-*`, `recuo-*`, `margem-se-sumir-*`, `visivel`, `ativo`, `dica`, `valor`, `marcado`, `itens`, `selecionado`, `padrao`, `cor`, `negrito`, `tamanho`, `dica-vazia`, `espaco`, `colunas`, `largura-rotulo`, `gravidade`, `alinhar`, `peso`, `vies-h/v`, `cadeia-h/v`, `proporcao`, `circulo`, `raio`, `angulo`, `orientacao`, `pos`, `lado`, `quebra`, `direcao`, `redimensionavel` | `text`, `title`, `width`, `height`, `margin-*`, `padding-*`, `gone-margin-*`, `visible`, `enabled`, `tooltip`, `value`, `checked`, `items`, `selected`, `default`, `color`, `bold`, `size`, `placeholder`, `spacing`, `columns`, `label-width`, `gravity`, `align`, `weight`, `bias-h/v`, `chain-h/v`, `ratio`, `circle`, `radius`, `angle`, `orientation`, `position`, `side`, `wrap`, `direction`, `resizable` |
+| sides `topo`, `baixo`, `inicio`, `fim`, `esquerda`, `direita`, `base`; target `pai` | `top`, `bottom`, `start`, `end`, `left`, `right`, `baseline`; `parent` |
+| values `conteudo`, `preencher`, `restricao`, `sim`, `nao`, `invisivel`, `some`, `espalhada`, `dentro`, `agrupada`, `centro`, `esticar` | `wrap`, `fill`, `match`, `yes`, `no`, `invisible`, `gone`, `spread`, `spread-inside`, `packed`, `center`, `stretch` |
+
+The table in code is `glove_layout::vocab`.

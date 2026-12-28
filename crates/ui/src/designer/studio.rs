@@ -2,11 +2,14 @@
 //! screen in the middle (drawn by the same loader the apps use, `glove_ui::form`, inside a
 //! window whose size can be dragged) and the attributes on the right.
 //!
-//! In a `<restricoes>` it works like the layout editor of Android Studio: the selected
+//! In a `<constraints>` it works like the layout editor of Android Studio: the selected
 //! component shows a circle on each side; dragging a circle to the edge of the parent, to a
-//! side of another component or to a guide makes the rule (`topo="logo.baixo"`) with the
+//! side of another component or to a guide makes the rule (`top="logo.bottom"`) with the
 //! margin of where it is, so nothing jumps; dragging the component changes its margins (or
 //! its bias, when it is held between two anchors); the eight handles change its size.
+//! Shift+click selects more components; the Organize menu (the button on top, or the right
+//! button on the screen) anchors, centers, stretches, aligns, chains, wraps in a column, a row
+//! or a stack, and clears the rules.
 //!
 //! The Studio does not own the text: `show` takes it and gives back an edit, and the owner
 //! (the window of `gforms`, or the tab of Glove Code) keeps the undo. Every edit touches only
@@ -22,7 +25,7 @@ use crate::paint::tiny_skia::{Path, PathBuilder};
 use crate::{Rect, Ui};
 use std::collections::HashMap;
 
-const SIDE: [&str; 4] = ["inicio", "topo", "fim", "baixo"];
+const SIDE: [&str; 4] = ["start", "top", "end", "bottom"];
 /// How near (points) a drag snaps to an edge, a center or a guide.
 const SNAP: f32 = 8.0;
 const BAR_H: f32 = 34.0;
@@ -36,34 +39,34 @@ pub fn palette() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
         (
             tr!("Disposição"),
             vec![
-                ("restricoes", tr!("Restrições")),
-                ("coluna", tr!("Coluna")),
-                ("linha", tr!("Linha")),
-                ("grade", tr!("Grade")),
-                ("camadas", tr!("Camadas")),
-                ("painel", tr!("Painel")),
-                ("rolagem", tr!("Rolagem")),
-                ("abas", tr!("Abas")),
+                ("constraints", tr!("Restrições")),
+                ("column", tr!("Coluna")),
+                ("row", tr!("Linha")),
+                ("grid", tr!("Grade")),
+                ("stack", tr!("Camadas")),
+                ("panel", tr!("Painel")),
+                ("scroll", tr!("Rolagem")),
+                ("tabs", tr!("Abas")),
             ],
         ),
-        (tr!("Ajudantes"), vec![("guia-v", tr!("Guia vertical")), ("guia-h", tr!("Guia horizontal")), ("barreira", tr!("Barreira")), ("fluxo", tr!("Fluxo"))]),
-        (tr!("Texto"), vec![("titulo", tr!("Título")), ("rotulo", tr!("Rótulo")), ("pequeno", tr!("Texto pequeno")), ("paragrafo", tr!("Parágrafo"))]),
+        (tr!("Ajudantes"), vec![("guide-v", tr!("Guia vertical")), ("guide-h", tr!("Guia horizontal")), ("barrier", tr!("Barreira")), ("flow", tr!("Fluxo"))]),
+        (tr!("Texto"), vec![("title", tr!("Título")), ("label", tr!("Rótulo")), ("small", tr!("Texto pequeno")), ("paragraph", tr!("Parágrafo"))]),
         (
             tr!("Entrada"),
             vec![
-                ("botao", tr!("Botão")),
-                ("campo", tr!("Campo")),
-                ("senha", tr!("Senha")),
-                ("busca", tr!("Busca")),
-                ("texto", tr!("Texto longo")),
-                ("caixa", tr!("Caixa de marcar")),
-                ("opcoes", tr!("Opções")),
-                ("menu", tr!("Menu")),
-                ("deslizante", tr!("Deslizante")),
-                ("lista", tr!("Lista")),
+                ("button", tr!("Botão")),
+                ("field", tr!("Campo")),
+                ("password", tr!("Senha")),
+                ("search", tr!("Busca")),
+                ("textarea", tr!("Texto longo")),
+                ("checkbox", tr!("Caixa de marcar")),
+                ("radio", tr!("Opções")),
+                ("dropdown", tr!("Menu")),
+                ("slider", tr!("Deslizante")),
+                ("list", tr!("Lista")),
             ],
         ),
-        (tr!("Outros"), vec![("progresso", tr!("Progresso")), ("separador", tr!("Separador")), ("espaco", tr!("Espaço"))]),
+        (tr!("Outros"), vec![("progress", tr!("Progresso")), ("separator", tr!("Separador")), ("spacer", tr!("Espaço"))]),
     ]
 }
 
@@ -139,6 +142,9 @@ pub struct Studio {
     tree_scroll: f32,
     /// The height of the box of the rules in the last frame.
     rules_h_last: f32,
+    /// The other components selected with Shift+click (indices in the nodes): the selection is
+    /// the first, the one the others align to.
+    extra: Vec<usize>,
 }
 
 impl Default for Studio {
@@ -176,19 +182,19 @@ fn num(n: &Node, k: &str) -> Option<f32> {
 /// The margin of a side as the engine reads it (`margem-topo`, else `margem-v`, else `margem`).
 fn margin_of(n: &Node, slot: usize) -> f32 {
     let alias = match slot {
-        0 => Some("margem-esquerda"),
-        2 => Some("margem-direita"),
+        0 => Some("margin-left"),
+        2 => Some("margin-right"),
         _ => None,
     };
-    num(n, &format!("margem-{}", SIDE[slot]))
+    num(n, &format!("margin-{}", SIDE[slot]))
         .or_else(|| alias.and_then(|a| num(n, a)))
-        .or_else(|| num(n, if slot % 2 == 0 { "margem-h" } else { "margem-v" }))
-        .or_else(|| if matches!(n.tag.as_str(), "tela" | "painel") { None } else { num(n, "margem") })
+        .or_else(|| num(n, if slot % 2 == 0 { "margin-h" } else { "margin-v" }))
+        .or_else(|| if matches!(n.tag.as_str(), "screen" | "panel") { None } else { num(n, "margin") })
         .unwrap_or(0.0)
 }
 
 fn padding_of(n: &Node) -> [f32; 4] {
-    let mut p = if n.tag == "tela" { [20.0; 4] } else { [0.0; 4] };
+    let mut p = if n.tag == "screen" { [20.0; 4] } else { [0.0; 4] };
     let mut read = |base: &str| {
         if let Some(v) = num(n, base) {
             p = [v; 4];
@@ -207,20 +213,20 @@ fn padding_of(n: &Node) -> [f32; 4] {
             }
         }
     };
-    if matches!(n.tag.as_str(), "tela" | "painel") {
-        read("margem");
+    if matches!(n.tag.as_str(), "screen" | "panel") {
+        read("margin");
     }
-    read("recuo");
+    read("padding");
     p
 }
 
 /// The attribute of the anchor of a side, if any (`inicio`, or its alias `esquerda`).
 fn anchor_attr(n: &Node, slot: usize) -> Option<&'static str> {
     let names: &[&'static str] = match slot {
-        0 => &["inicio", "esquerda"],
-        1 => &["topo"],
-        2 => &["fim", "direita"],
-        _ => &["baixo"],
+        0 => &["start", "left"],
+        1 => &["top"],
+        2 => &["end", "right"],
+        _ => &["bottom"],
     };
     names.iter().copied().find(|k| n.attr(k).is_some())
 }
@@ -234,10 +240,10 @@ fn anchor_of(n: &Node, slot: usize) -> Option<(String, usize)> {
     };
     let side = match side {
         None => slot,
-        Some("inicio" | "esquerda") => 0,
-        Some("topo") => 1,
-        Some("fim" | "direita") => 2,
-        Some("baixo") => 3,
+        Some("start" | "left") => 0,
+        Some("top") => 1,
+        Some("end" | "right") => 2,
+        Some("bottom") => 3,
         Some(_) => return None,
     };
     Some((who.to_string(), side))
@@ -267,6 +273,7 @@ impl Studio {
             rtl: false,
             tree_scroll: 0.0,
             rules_h_last: 150.0,
+            extra: Vec::new(),
         }
     }
 
@@ -325,6 +332,7 @@ impl Studio {
 
     pub fn deselect(&mut self) {
         self.sel = None;
+        self.extra.clear();
         self.drag = None;
     }
 
@@ -345,6 +353,12 @@ impl Studio {
         if self.sel_index().is_none() {
             self.sel = None;
         }
+        // A change of the structure (a tag in or out) moves the indices: the others go.
+        if keep.is_none() {
+            self.extra.clear();
+        }
+        let len = self.form.as_ref().map_or(0, |f| f.nodes().len());
+        self.extra.retain(|&k| k < len);
         self.fields_for = None;
         self.out = Some(StudioEdit { text, coalesce });
     }
@@ -380,17 +394,17 @@ impl Studio {
     fn insert(&mut self, tag: &str, drop: Drop, at: Option<(f32, f32)>) {
         let Some(f) = &self.form else { return };
         let e = edit::insert(&self.src, f, drop, &edit::snippet(tag));
-        let parent_is_constraint = f.nodes()[drop.parent].tag == "restricoes";
+        let parent_is_constraint = f.nodes()[drop.parent].tag == "constraints";
         let content = self.content_rect(drop.parent);
         let mut text = e.text;
         let mut start = e.start;
-        if parent_is_constraint && !matches!(tag, "guia-v" | "guia-h" | "barreira" | "fluxo") {
+        if parent_is_constraint && !matches!(tag, "guide-v" | "guide-h" | "barrier" | "flow") {
             if let (Ok(nf), Some(c)) = (Form::parse(&text), content) {
                 if let Some(i) = nf.nodes().iter().position(|n| n.start == start) {
                     let (x, y) = at.unwrap_or((c.x + 16.0, c.y + 16.0));
                     let mx = (x - c.x).max(0.0).round();
                     let my = (y - c.y).max(0.0).round();
-                    let ch = vec![(i, "topo", "pai.topo".to_string()), (i, "inicio", "pai.inicio".to_string()), (i, "margem-topo", my.to_string()), (i, "margem-inicio", mx.to_string())];
+                    let ch = vec![(i, "top", "parent.top".to_string()), (i, "start", "parent.start".to_string()), (i, "margin-top", my.to_string()), (i, "margin-start", mx.to_string())];
                     text = edit::set_many(&text, &nf, &ch);
                     start = nf.nodes()[i].start;
                 }
@@ -442,7 +456,7 @@ impl Studio {
     }
 
     fn who(&self, parent: usize, name: &str) -> Option<Option<usize>> {
-        if name == "pai" { Some(None) } else { self.sibling(parent, name).map(Some) }
+        if name == "parent" { Some(None) } else { self.sibling(parent, name).map(Some) }
     }
 
     /// The id of a node, made (and put in the text) when it has none.
@@ -477,7 +491,7 @@ impl Studio {
         let Some(edge) = self.edge_of(parent, t.who, t.side) else { return Vec::new() };
         let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
         let who = match t.who {
-            None => "pai".to_string(),
+            None => "parent".to_string(),
             Some(j) => self.id_for(j, &mut ch),
         };
         let a = slot % 2;
@@ -490,7 +504,7 @@ impl Studio {
         ch.push((i, SIDE[slot], format!("{who}.{}", SIDE[t.side])));
         let (start, len) = if a == 0 { (r.x, r.w) } else { (r.y, r.h) };
         let opposite = (slot + 2) % 4;
-        let margin_key = |s: usize| -> &'static str { ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][s] };
+        let margin_key = |s: usize| -> &'static str { ["margin-start", "margin-top", "margin-end", "margin-bottom"][s] };
         match anchor_of(n, opposite).and_then(|(w, s)| Some((self.who(parent, &w)?, s))) {
             Some((ow, os)) => {
                 // Held between two: the margin of the new side is 0, the bias keeps the place.
@@ -500,7 +514,7 @@ impl Studio {
                 ch.push((i, margin_key(slot), String::new()));
                 if free > 0.5 {
                     let b = ((start - lo) / free).clamp(0.0, 1.0);
-                    ch.push((i, if a == 0 { "vies-h" } else { "vies-v" }, format!("{:.2}", b).trim_end_matches('0').trim_end_matches('.').to_string()));
+                    ch.push((i, if a == 0 { "bias-h" } else { "bias-v" }, format!("{:.2}", b).trim_end_matches('0').trim_end_matches('.').to_string()));
                 }
             }
             None => {
@@ -519,8 +533,8 @@ impl Studio {
         if let Some(k) = anchor_attr(n, slot) {
             ch.push((i, k, String::new()));
         }
-        ch.push((i, ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][slot], String::new()));
-        ch.push((i, if slot % 2 == 0 { "vies-h" } else { "vies-v" }, String::new()));
+        ch.push((i, ["margin-start", "margin-top", "margin-end", "margin-bottom"][slot], String::new()));
+        ch.push((i, if slot % 2 == 0 { "bias-h" } else { "bias-v" }, String::new()));
         ch
     }
 
@@ -532,7 +546,7 @@ impl Studio {
         let parent = n.parent.unwrap_or(0);
         let s = anchor_of(n, a).and_then(|(w, sd)| Some((self.who(parent, &w)?, sd)));
         let e = anchor_of(n, a + 2).and_then(|(w, sd)| Some((self.who(parent, &w)?, sd)));
-        let mk = |s: usize| -> &'static str { ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][s] };
+        let mk = |s: usize| -> &'static str { ["margin-start", "margin-top", "margin-end", "margin-bottom"][s] };
         let fmt = |v: f32| v.round().to_string();
         match (s, e) {
             (Some((sw, ss)), Some((ew, es))) => {
@@ -541,7 +555,7 @@ impl Studio {
                 let free = hi - lo - size;
                 if free > 0.5 {
                     let b = ((pos - lo) / free).clamp(0.0, 1.0);
-                    ch.push((i, if a == 0 { "vies-h" } else { "vies-v" }, format!("{:.2}", b)));
+                    ch.push((i, if a == 0 { "bias-h" } else { "bias-v" }, format!("{:.2}", b)));
                 }
             }
             (Some((sw, ss)), None) => {
@@ -555,11 +569,291 @@ impl Studio {
             (None, None) => {
                 if let Some(c) = self.content_rect(parent) {
                     let edge = if a == 0 { c.x } else { c.y };
-                    ch.push((i, SIDE[a], format!("pai.{}", SIDE[a])));
+                    ch.push((i, SIDE[a], format!("parent.{}", SIDE[a])));
                     ch.push((i, mk(a), fmt((pos - edge).max(0.0))));
                 }
             }
         }
+    }
+
+    // ---- Organize (the menu of Android Studio's layout editor) ----
+
+    /// The selection: the first one, then the others of Shift+click.
+    fn group(&self) -> Vec<usize> {
+        let Some(i) = self.sel_index().filter(|&i| i != 0) else { return Vec::new() };
+        let mut g = vec![i];
+        g.extend(self.extra.iter().copied().filter(|&k| k != i));
+        g
+    }
+
+    fn organize_items(&self) -> Vec<crate::menu::MenuItem> {
+        use crate::menu::MenuItem as M;
+        let g = self.group();
+        let in_c = !g.is_empty() && g.iter().all(|&k| self.constraint_parent(k).is_some());
+        let many = g.len() > 1;
+        let one = |id: &str, label: &str, on: bool| M::new(&format!("studio.{id}"), label, "").enabled(on);
+        vec![
+            M::submenu(
+                tr!("Ancorar no pai"),
+                vec![
+                    one("anchor.0", tr!("À esquerda (início)"), in_c),
+                    one("anchor.2", tr!("À direita (fim)"), in_c),
+                    one("anchor.1", tr!("Em cima"), in_c),
+                    one("anchor.3", tr!("Embaixo"), in_c),
+                    M::Separator,
+                    one("anchor.all", tr!("Nos quatro lados"), in_c),
+                ],
+            )
+            .enabled(in_c),
+            M::submenu(
+                tr!("Centralizar"),
+                vec![one("center.h", tr!("Na horizontal"), in_c), one("center.v", tr!("Na vertical"), in_c), one("center.both", tr!("Nas duas direções"), in_c)],
+            )
+            .enabled(in_c),
+            M::submenu(
+                tr!("Esticar"),
+                vec![one("expand.h", tr!("Na horizontal (entre as âncoras)"), in_c), one("expand.v", tr!("Na vertical (entre as âncoras)"), in_c)],
+            )
+            .enabled(in_c),
+            M::submenu(
+                tr!("Alinhar ao primeiro"),
+                vec![
+                    one("align.0", tr!("Bordas da esquerda"), in_c && many),
+                    one("align.2", tr!("Bordas da direita"), in_c && many),
+                    one("align.1", tr!("Topos"), in_c && many),
+                    one("align.3", tr!("Bases das caixas"), in_c && many),
+                    M::Separator,
+                    one("align.center-h", tr!("Centros na horizontal"), in_c && many),
+                    one("align.center-v", tr!("Centros na vertical"), in_c && many),
+                    one("align.baseline", tr!("Linhas de base do texto"), in_c && many),
+                ],
+            )
+            .enabled(in_c && many),
+            M::submenu(
+                tr!("Cadeia"),
+                vec![
+                    one("chain.h.spread", tr!("Horizontal, espalhada"), in_c && many),
+                    one("chain.h.spread-inside", tr!("Horizontal, nas pontas"), in_c && many),
+                    one("chain.h.packed", tr!("Horizontal, agrupada"), in_c && many),
+                    M::Separator,
+                    one("chain.v.spread", tr!("Vertical, espalhada"), in_c && many),
+                    one("chain.v.spread-inside", tr!("Vertical, nas pontas"), in_c && many),
+                    one("chain.v.packed", tr!("Vertical, agrupada"), in_c && many),
+                ],
+            )
+            .enabled(in_c && many),
+            M::Separator,
+            M::submenu(
+                tr!("Envolver em"),
+                vec![
+                    one("wrap.column", tr!("Coluna (um embaixo do outro)"), !g.is_empty()),
+                    one("wrap.row", tr!("Linha (um ao lado do outro)"), !g.is_empty()),
+                    one("wrap.stack", tr!("Camadas (um sobre o outro)"), !g.is_empty()),
+                    one("wrap.constraints", tr!("Restrições"), !g.is_empty()),
+                ],
+            )
+            .enabled(!g.is_empty()),
+            M::Separator,
+            one("clear", tr!("Limpar as regras da seleção"), in_c),
+            one("clear.all", tr!("Limpar todas as regras"), self.form.as_ref().is_some_and(|f| f.nodes().iter().any(|n| n.tag == "constraints"))),
+            one("infer", tr!("Inferir regras"), true),
+        ]
+    }
+
+    /// The anchors, margins and biases of a side (to clear it).
+    fn clear_side(i: usize, slot: usize, ch: &mut Vec<(usize, &'static str, String)>) {
+        let names: &[&'static str] = match slot {
+            0 => &["start", "left", "margin-start", "margin-left", "gone-margin-start"],
+            1 => &["top", "baseline", "margin-top", "gone-margin-top"],
+            2 => &["end", "right", "margin-end", "margin-right", "gone-margin-end"],
+            _ => &["bottom", "margin-bottom", "gone-margin-bottom"],
+        };
+        for k in names {
+            ch.push((i, k, String::new()));
+        }
+        ch.push((i, if slot % 2 == 0 { "bias-h" } else { "bias-v" }, String::new()));
+    }
+
+    /// Does what the Organize menu picked (`anchor.0`, `center.h`, `chain.h.packed`…).
+    pub fn organize(&mut self, action: &str) {
+        let Some(f) = self.form.as_ref() else { return };
+        let nodes = f.nodes().to_vec();
+        let g = self.group();
+        let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
+        let parent_side = |slot: usize| format!("parent.{}", SIDE[slot]);
+        let (kind, arg) = action.split_once('.').unwrap_or((action, ""));
+        match kind {
+            "anchor" => {
+                let slots: Vec<usize> = if arg == "all" { vec![0, 1, 2, 3] } else { arg.parse().ok().into_iter().collect() };
+                for &i in &g {
+                    for &slot in &slots {
+                        let t = Target { who: None, side: slot, line: Rect::default() };
+                        let mut c = self.link(i, slot, &t);
+                        if c.is_empty() {
+                            // Not drawn yet (no place to keep): only the rule.
+                            c.push((i, SIDE[slot], parent_side(slot)));
+                        }
+                        ch.extend(c);
+                    }
+                }
+            }
+            "center" | "expand" => {
+                let axes: &[usize] = match arg {
+                    "h" => &[0],
+                    "v" => &[1],
+                    _ => &[0, 1],
+                };
+                for &i in &g {
+                    for &a in axes {
+                        Self::clear_side(i, a, &mut ch);
+                        Self::clear_side(i, a + 2, &mut ch);
+                        ch.push((i, SIDE[a], parent_side(a)));
+                        ch.push((i, SIDE[a + 2], parent_side(a + 2)));
+                        if kind == "expand" {
+                            ch.push((i, if a == 0 { "width" } else { "height" }, "match".into()));
+                        }
+                    }
+                }
+            }
+            "align" if g.len() > 1 => {
+                let first = g[0];
+                let id = self.id_for(first, &mut ch);
+                for &k in &g[1..] {
+                    match arg {
+                        "center-h" | "center-v" => {
+                            let a = if arg == "center-h" { 0 } else { 1 };
+                            Self::clear_side(k, a, &mut ch);
+                            Self::clear_side(k, a + 2, &mut ch);
+                            ch.push((k, SIDE[a], format!("{id}.{}", SIDE[a])));
+                            ch.push((k, SIDE[a + 2], format!("{id}.{}", SIDE[a + 2])));
+                        }
+                        "baseline" => {
+                            Self::clear_side(k, 1, &mut ch);
+                            Self::clear_side(k, 3, &mut ch);
+                            ch.push((k, "baseline", id.clone()));
+                        }
+                        _ => {
+                            let Ok(slot) = arg.parse::<usize>() else { return };
+                            Self::clear_side(k, slot, &mut ch);
+                            Self::clear_side(k, (slot + 2) % 4, &mut ch);
+                            ch.push((k, SIDE[slot], format!("{id}.{}", SIDE[slot])));
+                        }
+                    }
+                }
+            }
+            "chain" if g.len() > 1 => {
+                let (axis, style) = arg.split_once('.').unwrap_or((arg, "spread"));
+                let a = if axis == "v" { 1 } else { 0 };
+                // In the order they are on the screen.
+                let mut order = g.clone();
+                order.sort_by(|&x, &y| {
+                    let px = self.rect(x).map_or(0.0, |r| if a == 0 { r.x } else { r.y });
+                    let py = self.rect(y).map_or(0.0, |r| if a == 0 { r.x } else { r.y });
+                    px.total_cmp(&py)
+                });
+                let ids: Vec<String> = order.iter().map(|&k| self.id_for(k, &mut ch)).collect();
+                for (n, &k) in order.iter().enumerate() {
+                    Self::clear_side(k, a, &mut ch);
+                    Self::clear_side(k, a + 2, &mut ch);
+                    ch.push((k, if a == 0 { "chain-h" } else { "chain-v" }, String::new()));
+                    let start = if n == 0 { parent_side(a) } else { format!("{}.{}", ids[n - 1], SIDE[a + 2]) };
+                    let end = if n + 1 == order.len() { parent_side(a + 2) } else { format!("{}.{}", ids[n + 1], SIDE[a]) };
+                    ch.push((k, SIDE[a], start));
+                    ch.push((k, SIDE[a + 2], end));
+                }
+                ch.push((order[0], if a == 0 { "chain-h" } else { "chain-v" }, style.to_string()));
+            }
+            "clear" => {
+                let all: Vec<usize> = if arg == "all" { (0..nodes.len()).filter(|&k| self.constraint_parent(k).is_some()).collect() } else { g.clone() };
+                for k in all {
+                    for slot in 0..4 {
+                        Self::clear_side(k, slot, &mut ch);
+                    }
+                    for a in ["chain-h", "chain-v", "circle", "radius", "angle"] {
+                        ch.push((k, a, String::new()));
+                    }
+                    for (a, key) in [(0, "width"), (1, "height")] {
+                        if nodes[k].attr(key) == Some("match") {
+                            let r = self.rect(k).unwrap_or_default();
+                            ch.push((k, key, (if a == 0 { r.w } else { r.h }).round().to_string()));
+                        }
+                    }
+                }
+            }
+            "wrap" => return self.wrap(arg, &g),
+            "infer" => return self.infer(None),
+            _ => return,
+        }
+        // Only the attributes there: an empty value of one not there changes nothing.
+        ch.retain(|(k, a, v)| !v.is_empty() || nodes[*k].attr(a).is_some());
+        self.set_attrs(ch, None);
+    }
+
+    /// Puts the selection inside a new container (`column`, `row`, `stack`, `constraints`). In
+    /// a `<constraints>`, the container takes the place of the selection (anchored to the parent
+    /// where the selection was) and the components lose their rules (in a column they follow
+    /// the column); in a `<constraints>` they keep them.
+    fn wrap(&mut self, tag: &str, g: &[usize]) {
+        let Some(f) = self.form.as_ref() else { return };
+        let nodes = f.nodes();
+        if g.is_empty() || !g.iter().all(|&k| nodes[k].parent == nodes[g[0]].parent) {
+            self.notice = Some(tr!("Escolha componentes do mesmo contêiner.").to_string());
+            return;
+        }
+        let parent = nodes[g[0]].parent.unwrap_or(0);
+        let mut order = g.to_vec();
+        order.sort_by_key(|&k| nodes[k].start);
+        // They must be one after the other in the file.
+        let kids = &nodes[parent].children;
+        let pos: Vec<usize> = order.iter().filter_map(|k| kids.iter().position(|c| c == k)).collect();
+        if pos.windows(2).any(|w| w[1] != w[0] + 1) {
+            self.notice = Some(tr!("Para envolver, os componentes precisam estar um depois do outro no arquivo (veja a árvore).").to_string());
+            return;
+        }
+        let in_c = nodes[parent].tag == "constraints";
+        let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
+        let mut wrapper = String::new();
+        if in_c {
+            // Where the selection is: the box of all of it.
+            let rs: Vec<Rect> = order.iter().filter_map(|&k| self.rect(k)).collect();
+            if let (Some(c), false) = (self.content_rect(parent), rs.is_empty()) {
+                let x = rs.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+                let y = rs.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+                wrapper = format!(r#" top="parent.top" start="parent.start" margin-top="{}" margin-start="{}""#, (y - c.y).max(0.0).round(), (x - c.x).max(0.0).round());
+            }
+            if tag != "constraints" {
+                for &k in &order {
+                    for slot in 0..4 {
+                        Self::clear_side(k, slot, &mut ch);
+                    }
+                    for a in ["chain-h", "chain-v", "circle", "radius", "angle"] {
+                        ch.push((k, a, String::new()));
+                    }
+                    if nodes[k].attr("width") == Some("match") {
+                        ch.push((k, "width", String::new()));
+                    }
+                }
+                ch.retain(|(k, a, v)| !v.is_empty() || nodes[*k].attr(a).is_some());
+            }
+        }
+        if tag == "constraints" || tag == "stack" {
+            let r: Vec<Rect> = order.iter().filter_map(|&k| self.rect(k)).collect();
+            if !r.is_empty() {
+                let w = r.iter().map(|q| q.x + q.w).fold(f32::MIN, f32::max) - r.iter().map(|q| q.x).fold(f32::MAX, f32::min);
+                let h = r.iter().map(|q| q.y + q.h).fold(f32::MIN, f32::max) - r.iter().map(|q| q.y).fold(f32::MAX, f32::min);
+                wrapper.push_str(&format!(r#" width="{}" height="{}""#, w.round(), h.round()));
+            }
+        }
+        let t1 = if ch.is_empty() { self.src.clone() } else { edit::set_many(&self.src, f, &ch) };
+        let Ok(f1) = Form::parse(&t1) else { return };
+        let (a, b) = (f1.nodes()[order[0]].start, f1.nodes()[*order.last().unwrap()].end);
+        let ls = t1[..a].rfind('\n').map_or(0, |k| k + 1);
+        let indent: String = t1[ls..a].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        // The inside one step more to the right.
+        let inner = t1[a..b].replace(&format!("\n{indent}"), &format!("\n{indent}  "));
+        let text = format!("{}<{tag}{wrapper}>\n{indent}  {inner}\n{indent}</{tag}>{}", &t1[..a], &t1[b..]);
+        self.extra.clear();
+        self.emit(text, None, None, Some(a));
     }
 
     /// Infer the rules: each component of a `<restricoes>` without a rule in an axis gets one, to
@@ -570,24 +864,24 @@ impl Studio {
         let nodes = f.nodes().to_vec();
         let mut ch: Vec<(usize, &'static str, String)> = Vec::new();
         for (p, pn) in nodes.iter().enumerate() {
-            if pn.tag != "restricoes" {
+            if pn.tag != "constraints" {
                 continue;
             }
             let Some(c) = self.content_rect(p) else { continue };
             for &k in &pn.children {
-                if only.is_some_and(|o| o != k) || matches!(nodes[k].tag.as_str(), "guia" | "barreira" | "grupo" | "fluxo") {
+                if only.is_some_and(|o| o != k) || matches!(nodes[k].tag.as_str(), "guide" | "barrier" | "group" | "flow") {
                     continue;
                 }
                 let Some(r) = self.rect(k) else { continue };
                 for a in 0..2 {
-                    if anchor_attr(&nodes[k], a).is_some() || anchor_attr(&nodes[k], a + 2).is_some() || (a == 1 && nodes[k].attr("base").is_some()) {
+                    if anchor_attr(&nodes[k], a).is_some() || anchor_attr(&nodes[k], a + 2).is_some() || (a == 1 && nodes[k].attr("baseline").is_some()) {
                         continue;
                     }
                     let (start, cstart) = if a == 0 { (r.x, c.x) } else { (r.y, c.y) };
                     // The nearest one before, overlapping in the other axis.
                     let mut best: Option<(usize, f32)> = None;
                     for &j in &pn.children {
-                        if j == k || matches!(nodes[j].tag.as_str(), "guia" | "barreira" | "grupo" | "fluxo") {
+                        if j == k || matches!(nodes[j].tag.as_str(), "guide" | "barrier" | "group" | "flow") {
                             continue;
                         }
                         let Some(q) = self.rect(j) else { continue };
@@ -597,7 +891,7 @@ impl Studio {
                             best = Some((j, d));
                         }
                     }
-                    let mk = ["margem-inicio", "margem-topo"][a];
+                    let mk = ["margin-start", "margin-top"][a];
                     match best {
                         Some((j, d)) if d < start - cstart => {
                             let id = self.id_for(j, &mut ch);
@@ -605,7 +899,7 @@ impl Studio {
                             ch.push((k, mk, d.max(0.0).round().to_string()));
                         }
                         _ => {
-                            ch.push((k, SIDE[a], format!("pai.{}", SIDE[a])));
+                            ch.push((k, SIDE[a], format!("parent.{}", SIDE[a])));
                             ch.push((k, mk, (start - cstart).max(0.0).round().to_string()));
                         }
                     }
@@ -621,6 +915,12 @@ impl Studio {
     /// Draws the Studio in `r`. Gives the edit of the frame, if any.
     pub fn show(&mut self, ui: &mut Ui, r: Rect, src: &str, panels: Panels) -> Option<StudioEdit> {
         self.sync(src);
+        // A pick of the Organize menu (it comes back as a menu action).
+        for a in ui.menu_actions().to_vec() {
+            if let Some(a) = a.strip_prefix("studio.") {
+                self.organize(a);
+            }
+        }
         let lw = if panels.left { 210.0 } else { 0.0 };
         let rw = if panels.right { 300.0 } else { 0.0 };
         let canvas = Rect::new(r.x + lw, r.y, r.w - lw - rw, r.h);
@@ -691,7 +991,7 @@ impl Studio {
                         ui.set_cursor(Cursor::Hand);
                     }
                     ui.fonts.draw(ui.c, name, ir.x + 10.0, ir.y + 15.5, 12.5, false, t.text);
-                    let shown = if tag.starts_with("guia") { "guia" } else { tag };
+                    let shown = if tag.starts_with("guide") { "guide" } else { tag };
                     let tw = ui.fonts.measure(shown, 10.5, false);
                     ui.fonts.draw(ui.c, shown, ir.x + ir.w - tw - 8.0, ir.y + 15.0, 10.5, false, t.text_dim);
                     if hit.pressed && !testing {
@@ -758,7 +1058,7 @@ impl Studio {
                 let x = rr.x + 12.0 + depth as f32 * 14.0;
                 ui.fonts.draw(ui.c, &n.tag, x, rr.y + 14.0, 12.0, false, fg);
                 let tw = ui.fonts.measure(&n.tag, 12.0, false);
-                let extra = n.attr("id").map(|s| s.to_string()).or_else(|| n.attr("texto").map(|s| format!("\"{s}\""))).unwrap_or_default();
+                let extra = n.attr("id").map(|s| s.to_string()).or_else(|| n.attr("text").map(|s| format!("\"{s}\""))).unwrap_or_default();
                 let extra = ui.fonts.ellipsize(&extra, 11.0, false, (rr.x + rr.w - x - tw - 30.0).max(0.0));
                 ui.fonts.draw(ui.c, &extra, x + tw + 6.0, rr.y + 14.0, 11.0, false, dim);
                 if problems.contains(&i) {
@@ -883,12 +1183,17 @@ impl Studio {
             pick = names.len() - 1;
         }
         let mut infer = false;
+        let mut organize = None;
         let mut rtl = self.rtl;
         ui.area(Rect::new(r.x + 10.0, r.y + 6.0, r.w - 20.0, 24.0), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing(8.0);
                 ui.popup(&mut pick, &names, if r.w > 640.0 { 230.0 } else { 170.0 });
                 if !self.testing {
+                    if ui.small_button(tr!("Organizar")) {
+                        let (x, y) = ui.cursor();
+                        organize = Some((x - 60.0, y + 24.0));
+                    }
                     if ui.small_button(tr!("Inferir regras")) {
                         infer = true;
                     }
@@ -909,6 +1214,10 @@ impl Studio {
         if infer {
             self.infer(None);
         }
+        if let Some(at) = organize {
+            let items = self.organize_items();
+            ui.context_menu(at, &items);
+        }
     }
 
     fn canvas(&mut self, ui: &mut Ui, r: Rect) {
@@ -926,12 +1235,12 @@ impl Studio {
         }
         let Some(form) = self.form.as_ref() else { return };
         let root = &form.nodes()[0];
-        let file = num(root, "largura").zip(num(root, "altura"));
+        let file = num(root, "width").zip(num(root, "height"));
         // Without a height in the file, the window follows the screen; with a `<restricoes>` that
         // fills it, that would be circular: a height like the one of a new screen, then.
-        let fills = form.nodes().iter().any(|n| matches!(n.tag.as_str(), "restricoes" | "camadas") && matches!(n.attr("altura").map(str::trim), Some("preencher" | "*")) || n.attr("altura").is_some_and(|v| v.trim().ends_with('%')));
+        let fills = form.nodes().iter().any(|n| matches!(n.tag.as_str(), "constraints" | "stack") && matches!(n.attr("height").map(str::trim), Some("fill" | "*")) || n.attr("height").is_some_and(|v| v.trim().ends_with('%')));
         let natural_h = if fills { 480.0 } else { self.content_h.max(120.0) };
-        let (w, h) = self.preview.unwrap_or_else(|| (num(root, "largura").unwrap_or(480.0), num(root, "altura").unwrap_or(natural_h)));
+        let (w, h) = self.preview.unwrap_or_else(|| (num(root, "width").unwrap_or(480.0), num(root, "height").unwrap_or(natural_h)));
         let title = form.title().to_string();
         self.top_bar(ui, Rect::new(r.x, r.y, r.w, BAR_H), (w, h), file);
         let warns = if self.testing { Vec::new() } else { self.warnings() };
@@ -1029,7 +1338,7 @@ impl Studio {
     fn constraint_parent(&self, i: usize) -> Option<usize> {
         let f = self.form.as_ref()?;
         let p = f.nodes()[i].parent?;
-        (f.nodes()[p].tag == "restricoes").then_some(p)
+        (f.nodes()[p].tag == "constraints").then_some(p)
     }
 
     /// The selection, the circles of the rules, the handles, the drags.
@@ -1043,7 +1352,7 @@ impl Studio {
         let rect_of = |i: usize| rects.iter().find(|(k, _)| *k == i).map(|(_, r)| *r);
         // The guides of every `<restricoes>`: a dashed line.
         for (i, n) in nodes.iter().enumerate() {
-            if n.tag == "guia" {
+            if n.tag == "guide" {
                 if let Some(g) = rect_of(i) {
                     let vertical = g.w < 1.0;
                     let len = if vertical { g.h } else { g.w };
@@ -1058,7 +1367,7 @@ impl Studio {
             }
         }
         // The component under the pointer.
-        let under = rects.iter().filter(|(k, r)| r.contains(p) && !matches!(nodes[*k].tag.as_str(), "guia" | "barreira" | "grupo")).next_back().copied();
+        let under = rects.iter().filter(|(k, r)| r.contains(p) && !matches!(nodes[*k].tag.as_str(), "guide" | "barrier" | "group")).next_back().copied();
         if over && self.drag.is_none() {
             if let Some((i, hr)) = under {
                 if Some(i) != sel && i != 0 {
@@ -1118,6 +1427,23 @@ impl Studio {
                 }
             }
         }
+        // The others of the selection: a thinner outline.
+        for &k in &self.extra {
+            if let Some(er) = rect_of(k) {
+                ui.c.stroke(rrect(er.x - 1.5, er.y - 1.5, er.w + 3.0, er.h + 3.0, 2.0), &solid(fade(accent, 170)), 1.0);
+            }
+        }
+        // The right button: the Organize menu, for the component under it (or the selection).
+        if over && self.drag.is_none() && ui.unreserved(|ui| ui.right_clicked(body)) {
+            if let Some((i, _)) = under {
+                if Some(i) != sel && !self.extra.contains(&i) {
+                    self.sel = Some(nodes[i].start);
+                    self.extra.clear();
+                }
+            }
+            let items = self.organize_items();
+            ui.context_menu(p, &items);
+        }
         let on_circle = circles.iter().find(|(_, (cx, cy), _)| (p.0 - cx).hypot(p.1 - cy) < 7.0).copied();
         let on_handle = handles.iter().find(|(_, r)| r.contains(p)).copied();
         if on_circle.is_some() || on_handle.is_some() {
@@ -1134,14 +1460,30 @@ impl Studio {
                 let m0 = [0, 1, 2, 3].map(|s| margin_of(&nodes[i], s));
                 self.drag = Some(Drag::Resize { node: i, dir, at: p, r0, m0 });
             } else {
+                let shift = ui.mods().shift;
                 match under {
+                    // Shift+click: one more (or one less) in the selection.
+                    Some((i, _)) if shift && i != 0 && sel.is_some_and(|s| s != 0 && s != i && nodes[s].parent == nodes[i].parent) => {
+                        match self.extra.iter().position(|&k| k == i) {
+                            Some(k) => {
+                                self.extra.remove(k);
+                            }
+                            None => self.extra.push(i),
+                        }
+                    }
                     Some((i, _)) => {
+                        if !self.extra.contains(&i) {
+                            self.extra.clear();
+                        }
                         self.sel = Some(nodes[i].start);
                         if i != 0 {
                             self.drag = Some(Drag::Press(i, p));
                         }
                     }
-                    None => self.sel = None,
+                    None => {
+                        self.sel = None;
+                        self.extra.clear();
+                    }
                 }
             }
         }
@@ -1253,7 +1595,7 @@ impl Studio {
         let a = slot % 2;
         let col = rgba(40, 200, 90, 200);
         for &j in &f.nodes()[parent].children {
-            if j == i || matches!(f.nodes()[j].tag.as_str(), "grupo" | "fluxo") {
+            if j == i || matches!(f.nodes()[j].tag.as_str(), "group" | "flow") {
                 continue;
             }
             let Some(r) = self.rect(j) else { continue };
@@ -1298,12 +1640,12 @@ impl Studio {
         }
         // The sides of the others (and the guides of this axis).
         for &j in &f.nodes()[parent].children {
-            if j == i || matches!(f.nodes()[j].tag.as_str(), "grupo" | "fluxo") {
+            if j == i || matches!(f.nodes()[j].tag.as_str(), "group" | "flow") {
                 continue;
             }
             let Some(r) = self.rect(j) else { continue };
             let tag = f.nodes()[j].tag.as_str();
-            if tag == "guia" || tag == "barreira" {
+            if tag == "guide" || tag == "barrier" {
                 let vertical = r.w < 1.0;
                 if vertical != (a == 0) {
                     continue;
@@ -1399,20 +1741,20 @@ impl Studio {
         let free = self.constraint_parent(i).is_some();
         if dir.0 != 0 {
             let w = (r0.w + dir.0 as f32 * dx).round().max(8.0);
-            ch.push((i, "largura", w.to_string()));
+            ch.push((i, "width", w.to_string()));
             if dir.0 < 0 && free {
                 self.place(i, 0, r0.x + r0.w - w, w, m0, &mut ch);
             }
         }
         if dir.1 != 0 {
             let h = (r0.h + dir.1 as f32 * dy).round().max(8.0);
-            ch.push((i, "altura", h.to_string()));
+            ch.push((i, "height", h.to_string()));
             if dir.1 < 0 && free {
                 self.place(i, 1, r0.y + r0.h - h, h, m0, &mut ch);
             }
         }
         let start = self.form.as_ref().unwrap().nodes()[i].start;
-        self.set_attrs(ch, Some((start, "tamanho".into())));
+        self.set_attrs(ch, Some((start, "size".into())));
     }
 
     /// Where something dropped at `p` goes, the line that shows it and, in a `<restricoes>`, the
@@ -1423,7 +1765,7 @@ impl Studio {
         let nodes = f.nodes();
         // The deepest container under the pointer that is a `<restricoes>`: the new one goes
         // where it is dropped.
-        if let Some(&(hit, hr)) = rects.iter().filter(|(k, r)| r.contains(p) && nodes[*k].tag == "restricoes").next_back() {
+        if let Some(&(hit, hr)) = rects.iter().filter(|(k, r)| r.contains(p) && nodes[*k].tag == "constraints").next_back() {
             let deeper = rects.iter().filter(|(k, r)| r.contains(p) && is_container(&nodes[*k].tag) && edit::within(f, *k, hit) && *k != hit).next_back();
             if deeper.is_none() {
                 return Some((Drop { parent: hit, index: nodes[hit].children.len() }, Rect::new(p.0 - 1.0, hr.y, 2.0, 0.0), Some(p)));
@@ -1440,9 +1782,9 @@ impl Studio {
             };
             return Some((Drop { parent: 0, index: kids.len() }, line, None));
         };
-        let horiz = |i: usize| matches!(nodes[i].tag.as_str(), "linha" | "grade");
+        let horiz = |i: usize| matches!(nodes[i].tag.as_str(), "row" | "grid");
         let rect_of = |i: usize| rects.iter().find(|(k, _)| *k == i).map(|(_, r)| *r);
-        if is_container(&nodes[hit].tag) && nodes[hit].tag != "abas" {
+        if is_container(&nodes[hit].tag) && nodes[hit].tag != "tabs" {
             let kids = &nodes[hit].children;
             if kids.is_empty() {
                 return Some((Drop { parent: hit, index: 0 }, Rect::new(hr.x, hr.y, hr.w, 2.0), None));
@@ -1497,7 +1839,7 @@ impl Studio {
                 let (ox, oy) = outer[slot];
                 self.rule_line(ui, (cx, cy), (ox, oy), 0.0, slot % 2 == 0);
                 // The margin, editable.
-                let key = format!("margem-{}", SIDE[slot]);
+                let key = format!("margin-{}", SIDE[slot]);
                 let fr = match slot {
                     0 => Rect::new(b.x + 8.0, cy - 24.0, 34.0, 20.0),
                     1 => Rect::new(cx + 6.0, b.y + 14.0, 34.0, 20.0),
@@ -1506,7 +1848,7 @@ impl Studio {
                 };
                 let v = self.fields.entry(format!("#{key}")).or_insert_with(|| margin_of(&n, slot).round().to_string());
                 let mut changed = false;
-                ui.push_id(("margem", slot, n.start), |ui| {
+                ui.push_id(("margin", slot, n.start), |ui| {
                     ui.area(fr, |ui| {
                         changed = ui.text_field(v, fr.w);
                     });
@@ -1528,13 +1870,13 @@ impl Studio {
         }
         // The mode of the width (across) and of the height (down), inside: a click changes it.
         let mode_of = |k: &str| match n.attr(k).map(str::trim) {
-            Some("restricao") => 2,
-            Some("conteudo") | None => 1,
-            Some("preencher" | "*") => 3,
+            Some("match") => 2,
+            Some("wrap") | None => 1,
+            Some("fill" | "*") => 3,
             Some(_) => 0,
         };
         let mut mode_change = None;
-        for (a, key) in [(0, "largura"), (1, "altura")] {
+        for (a, key) in [(0, "width"), (1, "height")] {
             let m = mode_of(key);
             let r = if a == 0 { Rect::new(inner.x + 6.0, inner.y + inner.h / 2.0 - 6.0, inner.w - 12.0, 12.0) } else { Rect::new(inner.x + inner.w / 2.0 - 6.0, inner.y + 5.0, 12.0, inner.h - 10.0) };
             let hit = ui.hit(r);
@@ -1554,7 +1896,7 @@ impl Studio {
         let mut bias_change = None;
         for a in 0..2 {
             if anchor_of(&n, a).is_some() && anchor_of(&n, a + 2).is_some() {
-                let key = if a == 0 { "vies-h" } else { "vies-v" };
+                let key = if a == 0 { "bias-h" } else { "bias-v" };
                 let mut v = num(&n, key).unwrap_or(0.5);
                 let mut changed = false;
                 ui.area(Rect::new(x, y + h, w, 24.0), |ui| {
@@ -1578,7 +1920,7 @@ impl Studio {
             self.set_attrs(ch, None);
         }
         if let Some((slot, v)) = margin_edit {
-            let key = ["margem-inicio", "margem-topo", "margem-fim", "margem-baixo"][slot];
+            let key = ["margin-start", "margin-top", "margin-end", "margin-bottom"][slot];
             let v = v.trim().to_string();
             if v.is_empty() || v.parse::<f32>().is_ok() {
                 self.set_attrs(vec![(i, key, v)], Some((start, key.to_string())));
@@ -1587,12 +1929,12 @@ impl Studio {
         }
         if let Some((key, m)) = mode_change {
             let r = self.rect(i).unwrap_or_default();
-            let a = if key == "largura" { 0 } else { 1 };
+            let a = if key == "width" { 0 } else { 1 };
             let both = anchor_of(&n, a).is_some() && anchor_of(&n, a + 2).is_some();
             // fixo → conteudo → restricao (only between two anchors) → fixo.
             let next = match m {
-                0 => "conteudo".to_string(),
-                1 if both => "restricao".to_string(),
+                0 => "wrap".to_string(),
+                1 if both => "match".to_string(),
                 _ => (if a == 0 { r.w } else { r.h }).round().max(8.0).to_string(),
             };
             self.set_attrs(vec![(i, key, next)], None);
@@ -1668,7 +2010,7 @@ impl Studio {
         let own: &[&str] = TAGS.iter().find(|(tg, _)| *tg == n.tag).map_or(&[], |(_, a)| a);
         let filter = self.filter.to_lowercase();
         let keep = |k: &&str| filter.is_empty() || k.contains(&filter);
-        let main: Vec<&str> = own.iter().chain(COMMON.iter()).copied().filter(|k| !(n.tag == "tela" && matches!(*k, "visivel" | "ativo" | "dica"))).filter(keep).collect();
+        let main: Vec<&str> = own.iter().chain(COMMON.iter()).copied().filter(|k| !(n.tag == "screen" && matches!(*k, "visible" | "enabled" | "tooltip"))).filter(keep).collect();
         let mut seen = main.clone();
         let layout: Vec<&str> = LAYOUT
             .iter()
@@ -1679,8 +2021,8 @@ impl Studio {
                 }
                 seen.push(k);
                 // The anchors only in a `<restricoes>`; the others only when they are in use.
-                let anchor = matches!(*k, "topo" | "baixo" | "inicio" | "fim" | "esquerda" | "direita" | "base" | "vies-h" | "vies-v" | "cadeia-h" | "cadeia-v" | "circulo" | "raio" | "angulo") || k.starts_with("margem-se-sumir");
-                (in_constraint || !anchor) && (!matches!(*k, "esquerda" | "direita" | "margem-esquerda" | "margem-direita" | "recuo-esquerda" | "recuo-direita") || n.attr(k).is_some())
+                let anchor = matches!(*k, "top" | "bottom" | "start" | "end" | "left" | "right" | "baseline" | "bias-h" | "bias-v" | "chain-h" | "chain-v" | "circle" | "radius" | "angle") || k.starts_with("gone-margin");
+                (in_constraint || !anchor) && (!matches!(*k, "left" | "right" | "margin-left" | "margin-right" | "padding-left" | "padding-right") || n.attr(k).is_some())
             })
             .filter(keep)
             .collect();
