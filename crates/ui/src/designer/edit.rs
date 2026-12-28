@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn cada_componente_novo_e_valido() {
-        for (tag, _) in crate::form::TAGS.iter().filter(|(t, _)| !matches!(*t, "screen" | "tab" | "variant" | "set")) {
+        for (tag, _) in crate::form::TAGS.iter().filter(|(t, _)| !matches!(*t, "screen" | "tab" | "variant" | "set" | "menubar" | "menu" | "item")) {
             let form = f(SRC);
             let e = insert(SRC, &form, Drop { parent: 0, index: 0 }, &snippet(tag));
             assert!(Form::parse(&e.text).is_ok(), "{tag}: {}", e.text);

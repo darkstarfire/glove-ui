@@ -83,11 +83,23 @@ pub const TAGS: &[(&str, &[&str])] = &[
     // change attributes of components while the window fits it.
     ("variant", &["min-width", "max-width", "min-height", "max-height"]),
     ("set", &[]),
+    // The menus of the app, in the global menu bar of Glove (never drawn in the window): a
+    // `<menubar>` right inside `<screen>`, its `<menu>`s (a `<menu>` inside a `<menu>` is a
+    // submenu), their `<item>`s and `<separator/>`s. The order of the file is the order shown.
+    ("menubar", &[]),
+    ("menu", &["title", "role"]),
+    ("item", &["text", "shortcut", "checked"]),
 ];
+
+/// The tags of the menus: the attributes of the layout do not go in them.
+pub const MENU_TAGS: &[&str] = &["menubar", "menu", "item"];
+
+/// The common attributes a menu, an item or a separator of a menu take.
+const MENU_COMMON: &[&str] = &["id", "visible", "enabled"];
 
 pub const COMMON: &[&str] = &["id", "visible", "enabled", "tooltip", "width", "height"];
 
-pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack", "variant"];
+pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack", "variant", "menubar", "menu"];
 
 /// Os atributos de disposição, que valem em todos os componentes (o motor `glove-layout`):
 /// as âncoras num `<restricoes>`, os tamanhos, as margens e os recuos.
@@ -201,6 +213,8 @@ pub struct Form {
     base: Vec<Vec<(String, String)>>,
     /// The variants that hold now (their indices in `variants`).
     active: Vec<usize>,
+    /// The `<menubar>` (not among the children of the screen: it is not drawn in the window).
+    menubar: Option<usize>,
 }
 
 /// A janela como a `<tela>` a pede.
@@ -325,6 +339,7 @@ impl Form {
             variants: Vec::new(),
             base: Vec::new(),
             active: Vec::new(),
+            menubar: None,
         };
         let root = doc.root_element();
         if glove_layout::vocab::tag(root.tag_name().name()) != "screen" {
@@ -356,7 +371,10 @@ impl Form {
 
     fn read(&mut self, doc: &roxmltree::Document, n: roxmltree::Node, parent: Option<usize>, src: &str) -> Result<usize, FormError> {
         // The names are kept in English (the Portuguese ones of the first screens are aliases).
-        let tag = glove_layout::vocab::tag(n.tag_name().name()).to_string();
+        // In the menus, `<menu>` is a menu (outside them, the old Portuguese name of a dropdown).
+        let in_menus = parent.is_some_and(|p| matches!(self.nodes[p].tag.as_str(), "menubar" | "menu"));
+        let raw = n.tag_name().name();
+        let tag = if in_menus && matches!(raw, "menu" | "submenu") { "menu".to_string() } else { glove_layout::vocab::tag(raw).to_string() };
         let start = n.range().start;
         let p = doc.text_pos_at(start);
         let err = |msg: String| FormError { line: p.row, col: p.col, msg };
@@ -373,7 +391,11 @@ impl Form {
             let k = k.as_ref();
             // A <set> takes the attributes of any component.
             let any = tag == "set" && TAGS.iter().any(|(_, a)| a.contains(&k));
-            if !COMMON.contains(&k) && !own.contains(&k) && !LAYOUT.contains(&k) && !any {
+            let menu_part = MENU_TAGS.contains(&tag.as_str()) || (tag == "separator" && in_menus);
+            if menu_part && !own.contains(&k) && !MENU_COMMON.contains(&k) {
+                return Err(err(format!("<{tag}> of a menu has no attribute \"{k}\" (the menus are in the menu bar of Glove, not in the window)")));
+            }
+            if !menu_part && !COMMON.contains(&k) && !own.contains(&k) && !LAYOUT.contains(&k) && !any {
                 return Err(err(format!("<{tag}> não tem o atributo \"{k}\"")));
             }
             attrs.push((k.to_string(), glove_layout::vocab::value(k, a.value()).into_owned()));
@@ -386,6 +408,17 @@ impl Form {
         let attr_at = if self_closing { gt - 1 } else { gt };
         let attr_at = src[..attr_at].trim_end().len();
         let inner_end = if self_closing { attr_at } else { src[..end].rfind("</").unwrap_or(end) };
+        // Where the parts of the menus go (a part out of place would never show, or show wrong).
+        let ptag = parent.map(|p| self.nodes[p].tag.clone()).unwrap_or_default();
+        match tag.as_str() {
+            "menubar" if ptag != "screen" => return Err(err("<menubar> goes right inside <screen>".into())),
+            "menubar" if self.menubar.is_some() => return Err(err("a screen has one <menubar>".into())),
+            "menu" if !matches!(ptag.as_str(), "menubar" | "menu") => return Err(err("<menu> goes inside <menubar> (or inside another <menu>, as a submenu)".into())),
+            "item" if ptag != "menu" => return Err(err("<item> goes inside a <menu> of the <menubar>".into())),
+            _ if ptag == "menubar" && tag != "menu" => return Err(err(format!("only <menu> goes in <menubar>, not <{tag}>"))),
+            _ if ptag == "menu" && !matches!(tag.as_str(), "menu" | "item" | "separator") => return Err(err(format!("a <menu> takes <item>, <menu> and <separator/>, not <{tag}>"))),
+            _ => {}
+        }
         let idx = self.nodes.len();
         self.nodes.push(Node { tag: tag.clone(), attrs, children: Vec::new(), line: p.row, col: p.col, start, end, values, attr_at, inner_end, parent });
         if let Some(id) = self.nodes[idx].get("id").map(str::to_string).filter(|_| tag != "set") {
@@ -415,6 +448,8 @@ impl Form {
                 let k = self.read(doc, c, Some(idx), src)?;
                 if ctag == "variant" {
                     self.variants.push(k);
+                } else if self.nodes[k].tag == "menubar" {
+                    self.menubar = Some(k);
                 } else {
                     kids.push(k);
                 }
@@ -433,6 +468,7 @@ impl Form {
             "field" | "password" | "search" => State::Text(n.get("value").unwrap_or("").to_string()),
             "textarea" => State::Buf(TextBuffer::new(n.get("value").unwrap_or(""))),
             "checkbox" => State::Bool(n.yes("checked", false)),
+            "item" if n.get("checked").is_some() => State::Bool(n.yes("checked", false)),
             "slider" => State::Num(n.num("value").unwrap_or(n.num("min").unwrap_or(0.0))),
             "radio" | "dropdown" => State::Index(n.num("selected").map_or(0, |v| v as usize)),
             "tabs" => State::Index(n.num("selected").map_or(0, |v| v as usize)),
@@ -639,6 +675,9 @@ impl Form {
         self.rects.clear();
         if self.nodes.is_empty() {
             return;
+        }
+        if !self.design {
+            self.menu_input(ui);
         }
         let h = self.fill_h.unwrap_or(f32::MAX);
         self.apply_variants(ui.available_width(), h);
@@ -1028,6 +1067,575 @@ fn color_of(ui: &Ui, s: &str) -> Option<Color> {
             let v = u32::from_str_radix(h, 16).ok()?;
             Some(Color::from_rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255))
         }
+    }
+}
+
+// ---- The menus ---------------------------------------------------------------------------
+
+/// A shortcut as the keys of Glove name it ("ctrl+shift+s" → "Ctrl+Shift+S", "Ctrl+=" →
+/// "Ctrl+equal", "f5" → "F5"): the modifiers in the order Ctrl, Alt, Shift, Super, then the key.
+/// `None`: not a shortcut (an unknown modifier or key). An empty text is no shortcut: `Some("")`.
+pub fn normalize_shortcut(s: &str) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some(String::new());
+    }
+    // `Ctrl++`: the key is the plus.
+    let (mods, key) = match s.strip_suffix("++") {
+        Some(m) => (m, "+"),
+        None if s == "+" => ("", "+"),
+        None => match s.rsplit_once('+') {
+            Some((m, k)) => (m, k),
+            None => ("", s),
+        },
+    };
+    let (mut ctrl, mut alt, mut shift, mut sup) = (false, false, false, false);
+    for m in mods.split('+').map(str::trim).filter(|m| !m.is_empty()) {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "ctl" | "strg" => ctrl = true,
+            "alt" | "option" | "opt" => alt = true,
+            "shift" => shift = true,
+            "super" | "meta" | "win" | "logo" | "cmd" | "command" => sup = true,
+            _ => return None,
+        }
+    }
+    let key = key.trim();
+    let mut chars = key.chars();
+    let name = match (chars.next(), chars.next()) {
+        (Some(c), None) => match c {
+            c if c.is_alphanumeric() => c.to_uppercase().to_string(),
+            '=' => "equal".into(),
+            '-' => "minus".into(),
+            '+' => "plus".into(),
+            ',' => "comma".into(),
+            '.' => "period".into(),
+            '/' => "slash".into(),
+            ';' => "semicolon".into(),
+            '[' => "bracketleft".into(),
+            ']' => "bracketright".into(),
+            '\\' => "backslash".into(),
+            '\'' => "apostrophe".into(),
+            '`' => "grave".into(),
+            _ => return None,
+        },
+        (None, _) => return None,
+        _ => {
+            let l = key.to_ascii_lowercase();
+            if let Some(n) = l.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
+                format!("F{n}")
+            } else {
+                match l.as_str() {
+                    "del" | "delete" => "Delete",
+                    "esc" | "escape" => "Escape",
+                    "enter" | "return" => "Return",
+                    "tab" => "Tab",
+                    "space" | "espaço" | "espaco" => "space",
+                    "backspace" => "BackSpace",
+                    "home" => "Home",
+                    "end" => "End",
+                    "pageup" | "page_up" | "prior" => "Page_Up",
+                    "pagedown" | "page_down" | "next" => "Page_Down",
+                    "insert" | "ins" => "Insert",
+                    "left" => "Left",
+                    "right" => "Right",
+                    "up" => "Up",
+                    "down" => "Down",
+                    "equal" | "minus" | "plus" | "comma" | "period" | "slash" | "semicolon" | "bracketleft" | "bracketright" | "backslash" | "apostrophe" | "grave" => return Some(join(ctrl, alt, shift, sup, &l)),
+                    _ => return None,
+                }
+                .to_string()
+            }
+        }
+    };
+    Some(join(ctrl, alt, shift, sup, &name))
+}
+
+fn join(ctrl: bool, alt: bool, shift: bool, sup: bool, key: &str) -> String {
+    let mut parts = Vec::new();
+    for (on, m) in [(ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift"), (sup, "Super")] {
+        if on {
+            parts.push(m);
+        }
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// What is wrong in the menus (the designer shows it; the app shows the menus anyway, without
+/// the visual faults: no empty menu, no loose separator).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuProblem {
+    /// A menu without a title (and not the menu of the app or Window).
+    NoTitle { node: usize },
+    /// An item without a text.
+    NoText { node: usize },
+    /// An item without an id: the code cannot tell when it is chosen.
+    NoId { node: usize },
+    /// A menu or a submenu with nothing to choose.
+    Empty { node: usize },
+    /// A separator at the start or the end of a menu, or after another one.
+    LooseSeparator { node: usize },
+    /// A submenu inside a submenu: hard to reach with the mouse.
+    TooDeep { node: usize },
+    /// A title or a text too long for the bar or the menu.
+    TooLong { node: usize, max: usize },
+    /// Two menus of the bar, or two items of the same menu, with the same name.
+    SameName { node: usize, name: String },
+    /// The same shortcut in two items (`other` has it first).
+    SameShortcut { node: usize, other: usize, shortcut: String },
+    /// Not a shortcut ("Ctrl+Banana").
+    BadShortcut { node: usize, shortcut: String },
+    /// With Super: the keys of Glove itself.
+    SystemShortcut { node: usize, shortcut: String },
+    /// A key alone (or with Shift) that writes: it would be taken from the fields.
+    BareKey { node: usize, shortcut: String },
+    /// More menus than fit in the bar of a small screen.
+    TooManyMenus { node: usize },
+    /// A second menu of the app, or of Window.
+    SameRole { node: usize },
+    /// `role` in a submenu (it is for the menus of the bar).
+    RoleInSubmenu { node: usize },
+    /// A menu called Window without `role="window"`: Glove already has one.
+    WindowByName { node: usize },
+}
+
+impl MenuProblem {
+    pub fn node(&self) -> usize {
+        match self {
+            MenuProblem::NoTitle { node }
+            | MenuProblem::NoText { node }
+            | MenuProblem::NoId { node }
+            | MenuProblem::Empty { node }
+            | MenuProblem::LooseSeparator { node }
+            | MenuProblem::TooDeep { node }
+            | MenuProblem::TooLong { node, .. }
+            | MenuProblem::SameName { node, .. }
+            | MenuProblem::SameShortcut { node, .. }
+            | MenuProblem::BadShortcut { node, .. }
+            | MenuProblem::SystemShortcut { node, .. }
+            | MenuProblem::BareKey { node, .. }
+            | MenuProblem::TooManyMenus { node }
+            | MenuProblem::SameRole { node }
+            | MenuProblem::RoleInSubmenu { node }
+            | MenuProblem::WindowByName { node } => *node,
+        }
+    }
+}
+
+/// The most menus of the bar that fit beside the name of the app on a small screen.
+pub const MAX_MENUS: usize = 8;
+/// The longest title of a menu of the bar, and text of an item.
+pub const MAX_TITLE: usize = 20;
+pub const MAX_TEXT: usize = 40;
+
+impl Form {
+    /// The `<menubar>` (its index in `nodes`), when the screen has one.
+    pub fn menubar(&self) -> Option<usize> {
+        self.menubar
+    }
+
+    /// The menus for the global menu bar of Glove, as the screen has them now (what the code
+    /// changed with `set` included). The app gives them in `App::menus`:
+    ///
+    /// ```ignore
+    /// fn menus(&self) -> Vec<Menu> { self.form.menus() }
+    /// ```
+    ///
+    /// Hidden parts are left out, and so are the visual faults the file may have: a menu with
+    /// nothing in it, a separator at an end or after another.
+    pub fn menus(&self) -> Vec<crate::menu::Menu> {
+        let Some(mb) = self.menubar else { return Vec::new() };
+        let mut out = Vec::new();
+        for &m in &self.nodes[mb].children {
+            let n = &self.nodes[m];
+            if !n.yes("visible", true) {
+                continue;
+            }
+            let items = self.menu_items(m, n.yes("enabled", true));
+            if items.is_empty() {
+                continue;
+            }
+            let title = match n.get("role") {
+                Some("app") => "@app",
+                Some("window") => "@window",
+                _ => n.get("title").unwrap_or("").trim(),
+            };
+            if !title.is_empty() {
+                out.push(crate::menu::Menu::new(title, items));
+            }
+        }
+        out
+    }
+
+    fn menu_items(&self, m: usize, on: bool) -> Vec<crate::menu::MenuItem> {
+        use crate::menu::MenuItem;
+        let mut v: Vec<MenuItem> = Vec::new();
+        for &c in &self.nodes[m].children {
+            let n = &self.nodes[c];
+            if !n.yes("visible", true) {
+                continue;
+            }
+            let enabled = on && n.yes("enabled", true);
+            match n.tag.as_str() {
+                "separator" => {
+                    if !v.is_empty() && !matches!(v.last(), Some(MenuItem::Separator)) {
+                        v.push(MenuItem::Separator);
+                    }
+                }
+                "item" => {
+                    let shortcut = n.get("shortcut").and_then(normalize_shortcut).filter(|s| !s.contains("Super")).unwrap_or_default();
+                    let checked = matches!(self.state.get(&c), Some(State::Bool(true)));
+                    // Without an id, the place in the file (the app still gets a pick).
+                    let id = n.get("id").map(str::to_string).unwrap_or_else(|| format!("@{}", n.start));
+                    v.push(MenuItem::Item { id, label: n.get("text").unwrap_or("").to_string(), shortcut, enabled, checked, swatch: None });
+                }
+                "menu" => {
+                    let sub = self.menu_items(c, enabled);
+                    if !sub.is_empty() {
+                        v.push(MenuItem::Submenu { label: n.get("title").unwrap_or("").to_string(), items: sub, enabled });
+                    }
+                }
+                _ => {}
+            }
+        }
+        while matches!(v.last(), Some(MenuItem::Separator)) {
+            v.pop();
+        }
+        v
+    }
+
+    /// The items of the menus, in the order of the file.
+    pub fn menu_item_nodes(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        fn walk(f: &Form, i: usize, out: &mut Vec<usize>) {
+            for &c in &f.nodes[i].children {
+                if f.nodes[c].tag == "item" {
+                    out.push(c);
+                }
+                walk(f, c, out);
+            }
+        }
+        if let Some(mb) = self.menubar {
+            walk(self, mb, &mut out);
+        }
+        out
+    }
+
+    /// The item (or menu) can be chosen now: it and its menus are visible and enabled.
+    pub fn menu_live(&self, i: usize) -> bool {
+        let mut k = Some(i);
+        while let Some(j) = k {
+            let n = &self.nodes[j];
+            if n.tag == "menubar" {
+                return true;
+            }
+            if !n.yes("visible", true) || !n.yes("enabled", true) {
+                return false;
+            }
+            k = n.parent;
+        }
+        false
+    }
+
+    /// Chooses the item `id` of the menus, as the menu bar does: `clicked(id)` is true in this
+    /// frame, and an item with `checked` changes its mark. False when it cannot be chosen.
+    pub fn choose(&mut self, id: &str) -> bool {
+        match self.ids.get(id).copied() {
+            Some(i) => self.choose_node(i),
+            None => false,
+        }
+    }
+
+    pub(crate) fn choose_node(&mut self, i: usize) -> bool {
+        if self.nodes.get(i).is_none_or(|n| n.tag != "item") || !self.menu_live(i) {
+            return false;
+        }
+        if let Some(State::Bool(b)) = self.state.get_mut(&i) {
+            *b = !*b;
+        }
+        self.events.push((i, EventKind::Clicked));
+        true
+    }
+
+    /// The picks of the menu bar and the shortcuts typed in this frame.
+    fn menu_input(&mut self, ui: &Ui) {
+        if self.menubar.is_none() {
+            return;
+        }
+        let items = self.menu_item_nodes();
+        for a in ui.menu_actions().to_vec() {
+            let hit = match a.strip_prefix('@').and_then(|s| s.parse::<usize>().ok()) {
+                Some(start) => items.iter().copied().find(|&i| self.nodes[i].start == start && self.nodes[i].get("id").is_none()),
+                None => self.ids.get(&a).copied().filter(|i| items.contains(i)),
+            };
+            if let Some(i) = hit {
+                self.choose_node(i);
+            }
+        }
+        for k in ui.keys().to_vec() {
+            if k.combo.is_empty() {
+                continue;
+            }
+            let hit = items.iter().copied().find(|&i| self.menu_live(i) && self.nodes[i].get("shortcut").and_then(normalize_shortcut).is_some_and(|s| s == k.combo));
+            if let Some(i) = hit {
+                self.choose_node(i);
+            }
+        }
+    }
+
+    /// The faults of the menus, with the node of each (in the order of the file).
+    pub fn menu_problems(&self) -> Vec<MenuProblem> {
+        let mut out = Vec::new();
+        let Some(mb) = self.menubar else { return out };
+        let mut shortcuts: Vec<(String, usize)> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        let (mut app, mut window, mut normal) = (false, false, 0);
+        for &m in &self.nodes[mb].children {
+            let n = &self.nodes[m];
+            match n.get("role") {
+                Some("app") | Some("window") => {
+                    let seen = if n.get("role") == Some("app") { &mut app } else { &mut window };
+                    if *seen {
+                        out.push(MenuProblem::SameRole { node: m });
+                    }
+                    *seen = true;
+                }
+                _ => {
+                    let t = n.get("title").unwrap_or("").trim().to_string();
+                    if t.is_empty() {
+                        out.push(MenuProblem::NoTitle { node: m });
+                    } else {
+                        let low = t.to_lowercase();
+                        if matches!(low.as_str(), "janela" | "window") {
+                            out.push(MenuProblem::WindowByName { node: m });
+                        } else if titles.contains(&low) {
+                            out.push(MenuProblem::SameName { node: m, name: t.clone() });
+                        }
+                        titles.push(low);
+                        if t.chars().count() > MAX_TITLE {
+                            out.push(MenuProblem::TooLong { node: m, max: MAX_TITLE });
+                        }
+                    }
+                    if n.yes("visible", true) {
+                        normal += 1;
+                        if normal == MAX_MENUS + 1 {
+                            out.push(MenuProblem::TooManyMenus { node: m });
+                        }
+                    }
+                }
+            }
+            self.menu_check(m, 1, &mut shortcuts, &mut out);
+        }
+        out.sort_by_key(|p| self.nodes[p.node()].start);
+        out
+    }
+
+    fn menu_check(&self, m: usize, depth: usize, shortcuts: &mut Vec<(String, usize)>, out: &mut Vec<MenuProblem>) {
+        let n = &self.nodes[m];
+        if depth >= 3 {
+            out.push(MenuProblem::TooDeep { node: m });
+        }
+        if depth > 1 {
+            if n.get("role").is_some() {
+                out.push(MenuProblem::RoleInSubmenu { node: m });
+            }
+            if n.get("title").unwrap_or("").trim().is_empty() {
+                out.push(MenuProblem::NoTitle { node: m });
+            }
+        }
+        let kids = &n.children;
+        if !kids.iter().any(|&c| self.nodes[c].tag != "separator") {
+            out.push(MenuProblem::Empty { node: m });
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (k, &c) in kids.iter().enumerate() {
+            let cn = &self.nodes[c];
+            match cn.tag.as_str() {
+                "separator" => {
+                    let first = k == 0;
+                    let last = k + 1 == kids.len();
+                    let after_sep = k > 0 && self.nodes[kids[k - 1]].tag == "separator";
+                    if first || last || after_sep {
+                        out.push(MenuProblem::LooseSeparator { node: c });
+                    }
+                }
+                "item" | "menu" => {
+                    let name = if cn.tag == "item" { cn.get("text") } else { cn.get("title") }.unwrap_or("").trim().to_string();
+                    if cn.tag == "item" {
+                        if name.is_empty() {
+                            out.push(MenuProblem::NoText { node: c });
+                        }
+                        if cn.get("id").is_none_or(|v| v.trim().is_empty()) {
+                            out.push(MenuProblem::NoId { node: c });
+                        }
+                        if let Some(raw) = cn.get("shortcut").filter(|v| !v.trim().is_empty()) {
+                            match normalize_shortcut(raw) {
+                                None => out.push(MenuProblem::BadShortcut { node: c, shortcut: raw.to_string() }),
+                                Some(sc) if sc.contains("Super") => out.push(MenuProblem::SystemShortcut { node: c, shortcut: sc }),
+                                Some(sc) => {
+                                    let key = sc.rsplit('+').next().unwrap_or("").to_string();
+                                    let writes = key.chars().count() == 1 || matches!(key.as_str(), "space" | "Return" | "Tab" | "BackSpace" | "equal" | "minus" | "plus" | "comma" | "period" | "slash" | "semicolon" | "bracketleft" | "bracketright" | "backslash" | "apostrophe" | "grave");
+                                    if writes && !sc.contains("Ctrl") && !sc.contains("Alt") {
+                                        out.push(MenuProblem::BareKey { node: c, shortcut: sc.clone() });
+                                    }
+                                    match shortcuts.iter().find(|(s, _)| *s == sc) {
+                                        Some((_, other)) => out.push(MenuProblem::SameShortcut { node: c, other: *other, shortcut: sc }),
+                                        None => shortcuts.push((sc, c)),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !name.is_empty() {
+                        if name.chars().count() > MAX_TEXT {
+                            out.push(MenuProblem::TooLong { node: c, max: MAX_TEXT });
+                        }
+                        let low = name.to_lowercase();
+                        if names.contains(&low) {
+                            out.push(MenuProblem::SameName { node: c, name });
+                        }
+                        names.push(low);
+                    }
+                    if cn.tag == "menu" {
+                        self.menu_check(c, depth + 1, shortcuts, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+    use crate::menu::{Menu, MenuItem};
+
+    const MENUS: &str = r#"<screen title="Notes">
+  <menubar>
+    <menu role="app">
+      <item id="prefs" text="Preferences…" shortcut="ctrl+,"/>
+    </menu>
+    <menu title="File">
+      <item id="new" text="New" shortcut="Ctrl+N"/>
+      <separator/>
+      <menu title="Open Recent">
+        <item id="r1" text="a.txt"/>
+      </menu>
+      <separator/>
+      <separator/>
+      <item id="hidden" text="Hidden" visible="no"/>
+    </menu>
+    <menu title="View">
+      <item id="bar" text="Show Toolbar" checked="yes"/>
+    </menu>
+    <menu title="Empty"/>
+  </menubar>
+  <button id="ok" text="OK"/>
+</screen>"#;
+
+    #[test]
+    fn the_menus_go_to_the_bar_without_their_faults() {
+        let f = Form::parse(MENUS).unwrap();
+        // Not a child of the screen: not drawn in the window.
+        assert_eq!(f.nodes()[0].children.len(), 1);
+        let m = f.menus();
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert_eq!(m[0], Menu::app(vec![MenuItem::new("prefs", "Preferences…", "Ctrl+comma")]));
+        assert_eq!(m[1].title, "File");
+        // The two separators in a row and the one at the end (before the hidden item) go.
+        assert_eq!(m[1].items, vec![MenuItem::new("new", "New", "Ctrl+N"), MenuItem::Separator, MenuItem::submenu("Open Recent", vec![MenuItem::new("r1", "a.txt", "")])]);
+        assert_eq!(m[2].items, vec![MenuItem::new("bar", "Show Toolbar", "").checked(true)]);
+    }
+
+    #[test]
+    fn choosing_an_item_is_a_click_and_changes_its_mark() {
+        let mut f = Form::parse(MENUS).unwrap();
+        assert!(f.checked("bar"));
+        assert!(f.choose("bar"));
+        assert!(f.clicked("bar"));
+        assert!(!f.checked("bar"));
+        assert!(!f.choose("hidden"), "a hidden item cannot be chosen");
+        assert!(!f.choose("ok"), "a button is not an item");
+        f.set("new", "enabled", "no");
+        assert!(!f.choose("new"));
+        assert!(matches!(&f.menus()[1].items[0], MenuItem::Item { enabled: false, .. }));
+    }
+
+    #[test]
+    fn the_parts_of_the_menus_go_in_their_places() {
+        for (src, what) in [
+            (r#"<screen><column><menubar/></column></screen>"#, "inside <screen>"),
+            (r#"<screen><menubar/><menubar/></screen>"#, "one <menubar>"),
+            (r#"<screen><menubar><item id="a" text="A"/></menubar></screen>"#, "inside a <menu>"),
+            (r#"<screen><menubar><menu title="F"><button text="B"/></menu></menubar></screen>"#, "takes <item>"),
+            (r#"<screen><menubar><menu title="F"><item id="a" text="A" width="20"/></menu></menubar></screen>"#, "no attribute"),
+            (r#"<screen><item id="a" text="A"/></screen>"#, "inside a <menu>"),
+        ] {
+            let e = Form::parse(src).err().unwrap_or_else(|| panic!("{src} should fail"));
+            assert!(e.msg.contains(what), "{src}: {}", e.msg);
+        }
+        // Outside the menus, `<menu>` is still the old dropdown.
+        let f = Form::parse(r#"<tela><menu id="p" itens="A|B"/></tela>"#).unwrap();
+        assert_eq!(f.nodes()[1].tag, "dropdown");
+        // The Portuguese names.
+        let f = Form::parse(r#"<tela><barra-de-menus><menu titulo="Arquivo"><item id="s" texto="Salvar" atalho="Ctrl+S"/></menu><menu papel="janela"><item id="z" texto="Z"/></menu></barra-de-menus></tela>"#).unwrap();
+        assert_eq!(f.menus()[0].items, vec![MenuItem::new("s", "Salvar", "Ctrl+S")]);
+        assert_eq!(f.menus()[1].title, "@window");
+    }
+
+    #[test]
+    fn shortcuts_have_one_name() {
+        for (a, b) in [("ctrl+shift+s", "Ctrl+Shift+S"), ("Shift+Ctrl+S", "Ctrl+Shift+S"), ("Ctrl+=", "Ctrl+equal"), ("Ctrl++", "Ctrl+plus"), ("f5", "F5"), ("Alt+Del", "Alt+Delete"), ("cmd+q", "Super+Q"), ("", "")] {
+            assert_eq!(normalize_shortcut(a).as_deref(), Some(b), "{a}");
+        }
+        assert_eq!(normalize_shortcut("Ctrl+Banana"), None);
+        assert_eq!(normalize_shortcut("Hyper+S"), None);
+    }
+
+    #[test]
+    fn the_rules_of_the_menus() {
+        let src = r#"<screen>
+  <menubar>
+    <menu title="File">
+      <separator/>
+      <item id="a" text="Save" shortcut="Ctrl+S"/>
+      <item id="b" text="Save" shortcut="ctrl+s"/>
+      <item text="No id" shortcut="S"/>
+      <item id="c" text="" shortcut="Super+K"/>
+      <item id="d" text="D" shortcut="Ctrl+Banana"/>
+      <menu title="Sub"><menu title="Deeper"><item id="e" text="E"/></menu></menu>
+    </menu>
+    <menu title="Window"><item id="w" text="W"/></menu>
+    <menu title=""/>
+  </menubar>
+</screen>"#;
+        let f = Form::parse(src).unwrap();
+        let p = f.menu_problems();
+        let kinds: Vec<&str> = p
+            .iter()
+            .map(|p| match p {
+                MenuProblem::LooseSeparator { .. } => "sep",
+                MenuProblem::SameName { .. } => "name",
+                MenuProblem::SameShortcut { .. } => "same-key",
+                MenuProblem::NoId { .. } => "no-id",
+                MenuProblem::BareKey { .. } => "bare",
+                MenuProblem::NoText { .. } => "no-text",
+                MenuProblem::SystemShortcut { .. } => "super",
+                MenuProblem::BadShortcut { .. } => "bad",
+                MenuProblem::TooDeep { .. } => "deep",
+                MenuProblem::WindowByName { .. } => "window",
+                MenuProblem::NoTitle { .. } => "no-title",
+                MenuProblem::Empty { .. } => "empty",
+                _ => "other",
+            })
+            .collect();
+        for k in ["sep", "name", "same-key", "no-id", "bare", "no-text", "super", "bad", "deep", "window", "no-title", "empty"] {
+            assert!(kinds.contains(&k), "{k} missing in {kinds:?}");
+        }
+        assert!(!kinds.contains(&"other"), "{kinds:?}");
+        // A clean bar has none.
+        assert!(Form::parse(MENUS).unwrap().menu_problems().iter().all(|p| matches!(p, MenuProblem::LooseSeparator { .. } | MenuProblem::Empty { .. })));
     }
 }
 

@@ -25,6 +25,9 @@ use crate::paint::tiny_skia::{Path, PathBuilder};
 use crate::{Rect, Ui};
 use std::collections::HashMap;
 
+mod menus;
+use menus::{is_menu_part, menu_warning, palette_menu_tag, MB_GAP, MB_H};
+
 const SIDE: [&str; 4] = ["start", "top", "end", "bottom"];
 /// How near (points) a drag snaps to an edge, a center or a guide.
 const SNAP: f32 = 8.0;
@@ -126,6 +129,8 @@ pub fn palette() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
             ],
         ),
         (tr!("Outros"), vec![("progress", tr!("Progresso")), ("separator", tr!("Separador")), ("spacer", tr!("Espaço"))]),
+        // The menus of the app, in the bar of Glove (drawn above the window).
+        (tr!("Menus"), vec![("menu", tr!("Menu da barra")), ("menu-item", tr!("Item de menu")), ("submenu", tr!("Submenu")), ("menu-separator", tr!("Separador de menu"))]),
     ]
 }
 
@@ -167,6 +172,8 @@ enum Drag {
     LeftEdge { at: f32, w0: f32 },
     /// The line between the palette and the tree: the height of the tree then.
     TreeSplit { at: f32, h0: f32 },
+    /// A part of the menus pressed (where it starts in the text): past a few points it moves.
+    MenuRow { node: usize, at: (f32, f32), moving: bool },
 }
 
 /// Where an anchor being dragged would go.
@@ -236,6 +243,10 @@ pub struct Studio {
     tree_open: bool,
     /// The nodes of the tree closed (by their place: "0/2/1").
     closed_nodes: std::collections::HashSet<String>,
+    /// The menus open above the preview (where each starts in the text), from the bar down;
+    /// and the selection they were opened for (they follow it).
+    menu_open: Vec<usize>,
+    menu_seen: Option<Option<usize>>,
 }
 
 impl Default for Studio {
@@ -400,6 +411,8 @@ impl Studio {
             keys_here: false,
             paste_to: None,
             offset_new: false,
+            menu_open: Vec::new(),
+            menu_seen: None,
         }
     }
 
@@ -518,6 +531,9 @@ impl Studio {
     /// Puts a new component; in a `<restricoes>`, at the point `at` (with its rules to the
     /// parent, as the autoconnect of Android Studio).
     fn insert(&mut self, tag: &str, drop: Drop, at: Option<(f32, f32)>) {
+        if palette_menu_tag(tag) {
+            return self.menu_add(tag, None);
+        }
         let Some(f) = &self.form else { return };
         let e = edit::insert(&self.src, f, drop, &edit::snippet(tag));
         let parent_is_constraint = f.nodes()[drop.parent].tag == "constraints";
@@ -575,8 +591,9 @@ impl Studio {
     fn paste_at(&mut self, text: &str, drop: Drop) {
         let Some(f) = self.form.as_ref() else { return };
         // Only tags of the format.
-        let wrapped = format!("<screen>{text}</screen>");
-        let Ok(probe) = Form::parse(&wrapped) else {
+        // Components, or parts of the menus (items in a menu, or menus of the bar).
+        let probe = [format!("<screen>{text}</screen>"), format!("<screen><menubar><menu title=\"m\">{text}</menu></menubar></screen>"), format!("<screen><menubar>{text}</menubar></screen>")].into_iter().find_map(|w| Form::parse(&w).ok());
+        let Some(probe) = probe else {
             self.notice = Some(tr!("A área de transferência não tem componentes de uma tela.").to_string());
             return;
         };
@@ -589,6 +606,11 @@ impl Studio {
         }
         let in_c = f.nodes()[drop.parent].tag == "constraints";
         let e = edit::insert(&self.src, f, drop, &snippet);
+        // Not every part goes everywhere (an item outside a menu, a button in a menu).
+        if let Err(err) = Form::parse(&e.text) {
+            self.notice = Some(tr!("Não cabe aqui: {}", err.msg).to_string());
+            return;
+        }
         self.emit(e.text, None, None, Some(e.start));
         self.offset_new = in_c;
     }
@@ -607,6 +629,9 @@ impl Studio {
             return;
         }
         for k in ui.keys().to_vec() {
+            if self.menu_key(&k.combo) {
+                continue;
+            }
             let step = if k.combo.starts_with("Shift+") { 8.0 } else { 1.0 };
             let dir = match k.combo.trim_start_matches("Shift+") {
                 "Left" => Some((-step, 0.0)),
@@ -636,20 +661,23 @@ impl Studio {
                     self.paste_to = Some(self.drop_for_click());
                     ui.request_paste();
                 }
-                "Ctrl+D" => {
-                    let t = self.selection_text();
-                    let Some(f) = self.form.as_ref() else { continue };
-                    let Some(i) = self.sel_index().filter(|&i| i != 0) else { continue };
-                    let p = f.nodes()[i].parent.unwrap_or(0);
-                    // After the last of the selection.
-                    let last = self.group().into_iter().max_by_key(|&k| f.nodes()[k].start).unwrap_or(i);
-                    let pos = f.nodes()[p].children.iter().position(|c| *c == last).map_or(0, |k| k + 1);
-                    if !t.is_empty() {
-                        self.paste_at(&t, Drop { parent: p, index: pos });
-                    }
-                }
+                "Ctrl+D" => self.duplicate_sel(),
                 _ => {}
             }
+        }
+    }
+
+    /// A copy of the selection right after it.
+    fn duplicate_sel(&mut self) {
+        let t = self.selection_text();
+        let Some(f) = self.form.as_ref() else { return };
+        let Some(i) = self.sel_index().filter(|&i| i != 0) else { return };
+        let p = f.nodes()[i].parent.unwrap_or(0);
+        // After the last of the selection.
+        let last = self.group().into_iter().max_by_key(|&k| f.nodes()[k].start).unwrap_or(i);
+        let pos = f.nodes()[p].children.iter().position(|c| *c == last).map_or(0, |k| k + 1);
+        if !t.is_empty() {
+            self.paste_at(&t, Drop { parent: p, index: pos });
         }
     }
 
@@ -1306,7 +1334,10 @@ impl Studio {
         // A pick of the Organize menu (it comes back as a menu action).
         for a in ui.menu_actions().to_vec() {
             if let Some(a) = a.strip_prefix("studio.") {
-                self.organize(a);
+                match a.strip_prefix("menu.") {
+                    Some(m) => self.menu_action(m),
+                    None => self.organize(a),
+                }
             }
         }
         let lw = if panels.left { self.left_w.clamp(150.0, (r.w * 0.4).max(150.0)) } else { 0.0 };
@@ -1430,7 +1461,13 @@ impl Studio {
                         ui.set_cursor(Cursor::Hand);
                     }
                     ui.fonts.draw(ui.c, name, ir.x + 10.0, ir.y + 15.5, 12.5, false, t.text);
-                    let shown = if tag.starts_with("guide") { "guide" } else { tag };
+                    let shown = match tag {
+                        t if t.starts_with("guide") => "guide",
+                        "menu-item" => "item",
+                        "submenu" => "menu",
+                        "menu-separator" => "separator",
+                        t => t,
+                    };
                     let tw = ui.fonts.measure(shown, 10.5, false);
                     ui.fonts.draw(ui.c, shown, ir.x + ir.w - tw - 8.0, ir.y + 15.0, 10.5, false, t.text_dim);
                     if hit.pressed && !testing {
@@ -1494,6 +1531,10 @@ impl Studio {
             }
         }
         walk(&nodes, 0, 0, "0".into(), &self.closed_nodes, &mut rows);
+        // The menus after the components (they are not drawn in the window).
+        if let Some(mb) = f.menubar() {
+            walk(&nodes, mb, 1, "m".into(), &self.closed_nodes, &mut rows);
+        }
         let mut toggle_node = None;
         let area = Rect::new(tr_.x, tr_.y + 26.0, tr_.w - 1.0, tr_.h - 26.0);
         let mut off = self.tree_scroll_get();
@@ -1523,7 +1564,7 @@ impl Studio {
                 }
                 ui.fonts.draw(ui.c, &n.tag, x, rr.y + 14.0, 12.0, false, fg);
                 let tw = ui.fonts.measure(&n.tag, 12.0, false);
-                let extra = n.attr("id").map(|s| s.to_string()).or_else(|| n.attr("text").map(|s| format!("\"{s}\""))).unwrap_or_default();
+                let extra = n.attr("id").map(|s| s.to_string()).or_else(|| n.attr("text").or(n.attr("title")).or(n.attr("role")).map(|s| format!("\"{s}\""))).unwrap_or_default();
                 let extra = ui.fonts.ellipsize(&extra, 11.0, false, (rr.x + rr.w - x - tw - 30.0).max(0.0));
                 ui.fonts.draw(ui.c, &extra, x + tw + 6.0, rr.y + 14.0, 11.0, false, dim);
                 if problems.contains(&i) {
@@ -1566,6 +1607,7 @@ impl Studio {
                 Problem::Cycle { node, .. } | Problem::NoAnchors { node, .. } => *node,
             })
             .collect();
+        v.extend(f.menu_problems().iter().map(|p| p.node()));
         for p in f.build_problems() {
             use crate::layout::build::BuildProblem as B;
             v.push(match p {
@@ -1611,6 +1653,9 @@ impl Studio {
                 B::WrongAxis { node, attr } => (*node, tr!("{}: a regra {} aponta para um lado do outro eixo.", name(*node), attr).to_string()),
             };
             out.push((node, m, false));
+        }
+        for p in f.menu_problems() {
+            out.push((p.node(), menu_warning(f, &p), false));
         }
         out
     }
@@ -1724,6 +1769,10 @@ impl Studio {
         let natural_h = if fills { 480.0 } else { self.content_h.max(120.0) };
         let (w, h) = self.preview.unwrap_or_else(|| (num(root, "width").unwrap_or(480.0), num(root, "height").unwrap_or(natural_h)));
         let title = form.title().to_string();
+        // The menu bar of Glove above the window (in Test, only when the screen has menus).
+        let show_mb = !self.testing || form.menubar().is_some();
+        let mbh = if show_mb { MB_H + MB_GAP } else { 0.0 };
+        self.sync_menu_open();
         self.top_bar(ui, Rect::new(r.x, r.y, r.w, BAR_H), (w, h), file);
         let warns = if self.testing { Vec::new() } else { self.warnings() };
         let warn_h = if warns.is_empty() { 0.0 } else { (warns.len().min(4) as f32 * 22.0 + 12.0).min(100.0) };
@@ -1731,7 +1780,7 @@ impl Studio {
         let ruler = if self.rulers { RULER } else { 0.0 };
         let view = Rect::new(area.x + ruler, area.y + ruler, (area.w - ruler).max(40.0), (area.h - ruler).max(40.0));
         // The window in points of the screen: the screen, its frame and its title bar.
-        let (ww, wh) = (w.max(160.0) + 2.0, h.max(60.0) + WIN_BAR + 2.0);
+        let (ww, wh) = (w.max(160.0) + 2.0, h.max(60.0) + WIN_BAR + 2.0 + mbh);
         let fit = ((view.w - 2.0 * VIEW_M) / ww).min((view.h - 2.0 * VIEW_M) / wh).clamp(ZOOM_MIN, 1.0);
         let mut z = match self.drag {
             Some(Drag::Preview { z, .. }) => z,
@@ -1826,14 +1875,18 @@ impl Studio {
         let in_view = view.contains(p0) && !zbox.contains(p0);
         ui.c.set_clip(Some(vclip));
         let body = ui.zoomed(z, |ui| {
-            let wr = Rect::new(ox / z, oy / z, ww, wh);
+            let wr = Rect::new(ox / z, oy / z + mbh, ww, wh - mbh);
             let body = self.window(ui, wr, &title);
+            let lay = if show_mb { Some(self.menu_layout(ui, wr)) } else { None };
             let k = ui.c.scale;
             let clip = [((body.x * k).round() as i32).max(vclip[0]), ((body.y * k).round() as i32).max(vclip[1]), (((body.x + body.w) * k).round() as i32).min(vclip[2]), (((body.y + body.h) * k).round() as i32).min(vclip[3])];
             let p = ui.pointer();
-            let over = body.contains(p) && in_view;
+            let over = body.contains(p) && in_view && !lay.as_ref().is_some_and(|l| l.covers(p));
             let form = self.form.as_mut().unwrap();
             form.set_fill_height(Some(body.h));
+            if let Some(l) = &lay {
+                Studio::menu_reserve(ui, l);
+            }
             if !testing {
                 // The screen does not take the mouse while it is designed: the designer takes it.
                 ui.reserve(body);
@@ -1867,6 +1920,9 @@ impl Studio {
             }
             if !testing {
                 self.edit_layer(ui, body, over);
+            }
+            if let Some(l) = &lay {
+                ui.unreserved(|ui| self.menu_ui(ui, l));
             }
             body
         });
@@ -2762,6 +2818,9 @@ impl Studio {
         let sel = self.sel_index().or(self.form.as_ref().map(|_| 0));
         let Some(i) = sel else { return };
         let Some(f) = self.form.as_ref() else { return };
+        if is_menu_part(f, i) {
+            return self.menu_inspector(ui, r, i);
+        }
         let n = f.nodes()[i].clone();
         let in_constraint = self.constraint_parent(i).is_some();
         let own: &[&str] = TAGS.iter().find(|(tg, _)| *tg == n.tag).map_or(&[], |(_, a)| a);

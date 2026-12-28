@@ -39,11 +39,15 @@ pub const TAG_ALIASES: &[(&str, &str)] = &[
     ("separador", "separator"),
     ("espaco", "spacer"),
     ("imagem", "image"),
+    ("barra-de-menus", "menubar"),
+    ("barra-menus", "menubar"),
 ];
 
 /// The attributes: (Portuguese alias, English).
 pub const ATTR_ALIASES: &[(&str, &str)] = &[
     ("titulo", "title"),
+    ("atalho", "shortcut"),
+    ("papel", "role"),
     ("margem", "margin"),
     ("espaco", "spacing"),
     ("espaco-v", "spacing-v"),
@@ -175,6 +179,11 @@ pub fn value<'a>(attr: &str, v: &'a str) -> Cow<'a, str> {
             let w = word(v.trim());
             if w == v { Cow::Borrowed(v) } else { Cow::Owned(w.to_string()) }
         }
+        "role" => match v.trim() {
+            "janela" => Cow::Borrowed("window"),
+            "aplicativo" => Cow::Borrowed("app"),
+            _ => Cow::Borrowed(v),
+        },
         "gravity" | "align" => Cow::Owned(v.split(['|', ' ', ',']).filter(|s| !s.is_empty()).map(word).collect::<Vec<_>>().join(" ")),
         "color" => match v.trim().strip_prefix("tema.") {
             Some(rest) => Cow::Owned(format!(

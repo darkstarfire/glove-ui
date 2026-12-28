@@ -450,7 +450,7 @@ impl MenuItem {
 
 /// Atalho em duas partes, como nos menus da era: modificadores em símbolos (na ordem
 /// ⌃ ⌥ ⇧ ❖) e a tecla, que fica numa coluna própria. "Ctrl+Shift+S" → ("⌃⇧", "S").
-fn shortcut_parts(s: &str) -> (String, String) {
+pub fn shortcut_parts(s: &str) -> (String, String) {
     let parts: Vec<&str> = s.split('+').collect();
     let (mods, key) = parts.split_at(parts.len().saturating_sub(1));
     let mut m = String::new();

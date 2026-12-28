@@ -344,6 +344,108 @@ changes the base attributes, never the ones of a variant.
 `theme.text-dim`, `theme.separator`. With the theme colors, the screen follows the light and
 dark modes.
 
+## 11b. Menus: `<menubar>`
+
+The menus of the app live in the menu bar of Glove, at the top of the screen. They are never
+drawn inside the window. A screen describes them in one `<menubar>`, right inside `<screen>`:
+
+```xml
+<screen title="Notes">
+  <menubar>
+    <menu role="app">
+      <item id="prefs" text="Preferences…" shortcut="Ctrl+,"/>
+    </menu>
+    <menu title="File">
+      <item id="new" text="New" shortcut="Ctrl+N"/>
+      <item id="open" text="Open…" shortcut="Ctrl+O"/>
+      <separator/>
+      <menu title="Open Recent">
+        <item id="recent-1" text="list.txt"/>
+      </menu>
+      <separator/>
+      <item id="save" text="Save" shortcut="Ctrl+S"/>
+    </menu>
+    <menu title="View">
+      <item id="toolbar" text="Show Toolbar" checked="yes"/>
+    </menu>
+    <menu role="window">
+      <item id="tile" text="Tile Side by Side"/>
+    </menu>
+  </menubar>
+  …the components…
+</screen>
+```
+
+| Tag | Goes in | Attributes |
+|---|---|---|
+| `<menubar>` | `<screen>` (one) | — |
+| `<menu>` | `<menubar>` (a menu of the bar), or another `<menu>` (a submenu) | `title`, `role` (bar only), `id`, `visible`, `enabled` |
+| `<item>` | `<menu>` | `text`, `id`, `shortcut`, `checked`, `visible`, `enabled` |
+| `<separator/>` | `<menu>` | `visible` |
+
+- **Order.** The order of the file is the order of the bar and of each menu.
+- **Nesting.** A `<menu>` inside a `<menu>` is a submenu, shown with ▸.
+- **The menus of Glove.** Glove always puts the menu with the name of the app (About, Hide,
+  Quit) and Window (Minimize, Zoom, the windows). `role="app"` puts items in the first, between
+  About and Hide. `role="window"` puts items in Window, after its own.
+- **Marks.** `checked="yes"` or `checked="no"` makes an item with a mark. Choosing it changes
+  the mark, and the code reads it with `checked(id)`.
+- **Shortcuts.** Write them as `Ctrl+S`, `Ctrl+Shift+Z`, `Alt+Delete`, `F5` or `Ctrl+=`. Case and
+  order don't matter: `shift+ctrl+s` is `Ctrl+Shift+S`. The bar shows them as ⌃⇧S, and typing
+  the shortcut is the same as choosing the item.
+- **Only these attributes.** The parts of the menus take no layout attributes (`width`,
+  `margin`…). Putting one is an error, because a menu is not in the window.
+
+In the code, an item is like a button:
+
+```rust
+impl App for MyApp {
+    fn ui(&mut self, ui: &mut Ui) {
+        self.screen.show(ui);
+        if self.screen.clicked("save") { /* the item, or Ctrl+S */ }
+        let toolbar = self.screen.checked("toolbar");
+    }
+    // The menus of the screen, for the bar of Glove (sent again only when they change).
+    fn menus(&self) -> Vec<Menu> { self.screen.menus() }
+}
+```
+
+`set("save", "enabled", "no")` greys an item out, and `set("recent-1", "visible", "no")` hides it.
+The bar follows on the next frame.
+
+### The rules of the menus
+
+Two kinds of rules keep the bar from coming out wrong:
+
+**The file does not load** when a part is out of its place. That means:
+- `<menubar>` outside `<screen>`, or a second `<menubar>`;
+- `<item>` outside a `<menu>`;
+- anything other than `<menu>` in `<menubar>`;
+- anything other than `<item>`, `<menu>` and `<separator/>` in a `<menu>`;
+- a layout attribute on a part of the menus.
+
+**The designer warns, and the app shows the menus without the fault:**
+
+| Warning | What the app does |
+|---|---|
+| A menu with nothing to choose | Not shown (Glove does not show an empty menu) |
+| A separator at the start or end of a menu, or after another one (also after hidden items) | Not shown |
+| A menu without a title, an item without a text | The menu is not shown; the row stays empty |
+| An item without an id | Still chosen, but the code cannot tell which (`clicked` needs the id) |
+| The same shortcut on two items | Only the first answers |
+| Not a shortcut (`Ctrl+Banana`) | No shortcut |
+| A shortcut with Super | No shortcut (Super belongs to the keys of Glove) |
+| A key that writes, alone or with Shift (`S`, `Shift+A`, `Enter`) | Kept, but it is taken from the text fields: add Ctrl or Alt |
+| A submenu inside a submenu | Shown, but hard to reach with the mouse |
+| Two menus of the bar, or two items of a menu, with the same name | Shown; nobody knows which is which |
+| A title over 20 letters, a text over 40 | Shown; it widens the menu or crowds the bar |
+| More than 8 menus in the bar | Shown; they don't fit on a small screen |
+| A second menu with the same `role` | Only the first appears |
+| `role` on a submenu | Ignored (it is for the menus of the bar) |
+| A menu called Window without `role="window"` | Glove already has Window: use the role |
+
+`menu_problems()` returns these warnings, each with its node.
+
 ## 12. The API (`glove_ui::form::Form`)
 
 | Call | Does |
@@ -357,6 +459,10 @@ dark modes.
 | `window()` | The size, minimum and resizable flag the `<screen>` asks for. |
 | `set_rtl(true)` | Lays the screen out right to left. |
 | `build_problems()`, `layout_problems()` | What the engine could not understand: an unknown id, a bad value, a circle of rules. |
+| `menus()` | The menus of the `<menubar>` for `App::menus`, without hidden parts or visual faults. |
+| `choose(id)` | Chooses a menu item from the code, as the bar would (a click, and the mark changes). |
+| `menu_problems()` | The warnings of the menus (see 11b). |
+| `glove_ui::form::normalize_shortcut(s)` | A shortcut in the form the keys of Glove use (`"ctrl+="` → `"Ctrl+equal"`), or `None`. |
 
 ## 13. Errors
 
@@ -374,6 +480,8 @@ dark modes.
 | `tela`, `restricoes`, `coluna`, `linha`, `grade`, `camadas`, `painel`, `rolagem`, `abas`, `aba` | `screen`, `constraints`, `column`, `row`, `grid`, `stack`, `panel`, `scroll`, `tabs`, `tab` |
 | `guia`, `barreira`, `grupo`, `fluxo` | `guide`, `barrier`, `group`, `flow` |
 | `titulo`, `rotulo`, `pequeno`, `paragrafo`, `botao`, `campo`, `senha`, `busca`, `texto`, `caixa`, `opcoes`, `menu`, `deslizante`, `lista`, `progresso`, `separador`, `espaco` | `title`, `label`, `small`, `paragraph`, `button`, `field`, `password`, `search`, `textarea`, `checkbox`, `radio`, `dropdown`, `slider`, `list`, `progress`, `separator`, `spacer` |
+| `barra-de-menus` (`menu`, `item` and `separador` inside it keep their names) | `menubar` |
+| `atalho`, `papel` (values `aplicativo`, `janela`) | `shortcut`, `role` (`app`, `window`) |
 | `texto`, `titulo`, `largura`, `altura`, `margem-*`, `recuo-*`, `margem-se-sumir-*`, `visivel`, `ativo`, `dica`, `valor`, `marcado`, `itens`, `selecionado`, `padrao`, `cor`, `negrito`, `tamanho`, `dica-vazia`, `espaco`, `colunas`, `largura-rotulo`, `gravidade`, `alinhar`, `peso`, `vies-h/v`, `cadeia-h/v`, `proporcao`, `circulo`, `raio`, `angulo`, `orientacao`, `pos`, `lado`, `quebra`, `direcao`, `redimensionavel` | `text`, `title`, `width`, `height`, `margin-*`, `padding-*`, `gone-margin-*`, `visible`, `enabled`, `tooltip`, `value`, `checked`, `items`, `selected`, `default`, `color`, `bold`, `size`, `placeholder`, `spacing`, `columns`, `label-width`, `gravity`, `align`, `weight`, `bias-h/v`, `chain-h/v`, `ratio`, `circle`, `radius`, `angle`, `orientation`, `position`, `side`, `wrap`, `direction`, `resizable` |
 | sides `topo`, `baixo`, `inicio`, `fim`, `esquerda`, `direita`, `base`; target `pai` | `top`, `bottom`, `start`, `end`, `left`, `right`, `baseline`; `parent` |
 | values `conteudo`, `preencher`, `restricao`, `sim`, `nao`, `invisivel`, `some`, `espalhada`, `dentro`, `agrupada`, `centro`, `esticar` | `wrap`, `fill`, `match`, `yes`, `no`, `invisible`, `gone`, `spread`, `spread-inside`, `packed`, `center`, `stretch` |
