@@ -2591,8 +2591,9 @@ mod appearance_effect_tests {
 }
 
 /// The command that turns the computer off, restarts it or puts it to sleep (`verb`:
-/// systemctl's "poweroff", "reboot", "suspend", "hibernate"…). On Linux, systemctl
-/// (logind lets the user of the session do it); on the BSD base, shutdown and acpiconf,
+/// systemctl's "poweroff", "reboot", "suspend", "hibernate"…). On Linux, systemctl, or
+/// elogind's loginctl where there is no systemd (Slackware, Void, Artix…): logind lets the
+/// user of the session do it either way; on the BSD base, shutdown and acpiconf,
 /// which the operator group may run (the accounts of Glove OS are in it).
 pub fn power_command(verb: &str) -> std::process::Command {
     #[cfg(target_os = "freebsd")]
@@ -2616,9 +2617,38 @@ pub fn power_command(verb: &str) -> std::process::Command {
             c.args(["ctl", verb]);
             return c;
         }
-        let mut c = std::process::Command::new("systemctl");
+        let mut c = std::process::Command::new(logind_tool(&std::env::var_os("PATH").unwrap_or_default()));
         c.arg(verb);
         c
+    }
+}
+
+/// Who takes the power verbs to logind: systemctl when it is in `path`; without it, the
+/// loginctl of elogind, which has the same verbs (systemd's own loginctl does not).
+#[cfg(not(target_os = "freebsd"))]
+fn logind_tool(path: &std::ffi::OsStr) -> &'static str {
+    let has = |prog: &str| std::env::split_paths(path).any(|d| d.join(prog).is_file());
+    if !has("systemctl") && has("loginctl") {
+        "loginctl"
+    } else {
+        "systemctl"
+    }
+}
+
+#[cfg(all(test, not(target_os = "freebsd")))]
+mod power_tests {
+    #[test]
+    fn without_systemctl_the_loginctl_of_elogind_does_it() {
+        let dir = std::env::temp_dir().join(format!("glove-power-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = || super::logind_tool(dir.as_os_str());
+        assert_eq!(tool(), "systemctl");
+        std::fs::write(dir.join("loginctl"), "").unwrap();
+        assert_eq!(tool(), "loginctl");
+        // With systemd both exist: systemctl.
+        std::fs::write(dir.join("systemctl"), "").unwrap();
+        assert_eq!(tool(), "systemctl");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
