@@ -1391,6 +1391,10 @@ impl Studio {
         let mut start_drag = None;
         ui.scroll_view(body, &mut off, content, |ui| {
             let (x0, y0) = ui.cursor();
+            // The width beside the scroll bar, when there is one (the names never under it).
+            let iw = ui.available_width().min(body.w);
+            let gap = if iw < body.w - 0.5 { 6.0 } else { 0.0 };
+            let iw = iw - gap;
             let mut y = y0;
             for (group, items) in palette() {
                 let items: Vec<_> = items.into_iter().filter(|(tag, name)| filter.is_empty() || name.to_lowercase().contains(&filter) || tag.contains(&filter)).collect();
@@ -1399,7 +1403,7 @@ impl Studio {
                 }
                 // The title of the group: a click opens or closes it (a search shows all).
                 let closed = filter.is_empty() && self.closed_groups.contains(group);
-                let hr = Rect::new(x0 + 4.0, y, body.w - 8.0, 18.0);
+                let hr = Rect::new(x0 + 4.0, y, iw - 8.0, 18.0);
                 let hit = ui.hit(hr);
                 if hit.hover {
                     ui.set_cursor(Cursor::Hand);
@@ -1419,7 +1423,7 @@ impl Studio {
                     continue;
                 }
                 for (tag, name) in items {
-                    let ir = Rect::new(x0 + 6.0, y, body.w - 12.0, 22.0);
+                    let ir = Rect::new(x0 + 6.0, y, iw - 12.0, 22.0);
                     let hit = ui.hit(ir);
                     if hit.hover {
                         ui.c.fill(rrect(ir.x, ir.y, ir.w, ir.h, 5.0), &solid(rgba(128, 128, 128, 40)));
@@ -1440,7 +1444,7 @@ impl Studio {
                 y += 6.0;
             }
             used = y - y0;
-            ui.alloc(body.w, used);
+            ui.alloc(iw, used);
         });
         self.left_scroll = off;
         if (used - self.left_h).abs() > 0.5 {
@@ -1496,9 +1500,11 @@ impl Studio {
         let mut pick = None;
         ui.scroll_view(area, &mut off, rows.len() as f32 * 20.0, |ui| {
             let (x0, y0) = ui.cursor();
+            let iw = ui.available_width().min(area.w);
+            let iw = if iw < area.w - 0.5 { iw - 6.0 } else { iw };
             for (k, (i, depth, place, kids)) in rows.iter().enumerate() {
                 let (i, depth) = (*i, *depth);
-                let rr = Rect::new(x0, y0 + k as f32 * 20.0, area.w, 20.0);
+                let rr = Rect::new(x0, y0 + k as f32 * 20.0, iw, 20.0);
                 // The triangle of a node with children: opens or closes it.
                 let tri = Rect::new(rr.x + 2.0 + depth as f32 * 14.0, rr.y, 14.0, 20.0);
                 let on_tri = *kids && tri.contains(ui.pointer());
@@ -1523,7 +1529,7 @@ impl Studio {
                 if problems.contains(&i) {
                     ui.c.fill(circle(rr.x + rr.w - 12.0, rr.y + 10.0, 4.5), &solid(rgba(230, 160, 20, 255)));
                 }
-                ui.alloc(area.w, 20.0);
+                ui.alloc(iw, 20.0);
                 if hit.pressed && on_tri {
                     toggle_node = Some(place.clone());
                 } else if hit.pressed {
