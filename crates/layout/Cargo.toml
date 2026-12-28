@@ -4,8 +4,7 @@ description = "O motor de disposição das telas do Glove (.gform): regras como 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
+license = "GPL-3.0-or-later"
 
 [dependencies]
 
