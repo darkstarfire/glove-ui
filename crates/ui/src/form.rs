@@ -88,10 +88,12 @@ pub const CONTAINERS: &[&str] = &["tela", "coluna", "linha", "grade", "painel", 
 /// Os atributos de disposição, que valem em todos os componentes (o motor `glove-layout`):
 /// as âncoras num `<restricoes>`, os tamanhos, as margens e os recuos.
 pub const LAYOUT: &[&str] = &[
-    "topo", "baixo", "inicio", "fim", "base", "margem", "margem-topo", "margem-baixo", "margem-inicio", "margem-fim",
-    "recuo", "vies-h", "vies-v", "cadeia-h", "cadeia-v", "peso", "peso-h", "peso-v", "proporcao", "min-largura",
-    "max-largura", "min-altura", "max-altura", "alinhar", "circulo", "raio", "angulo",
+    "topo", "baixo", "inicio", "fim", "esquerda", "direita", "base",
+    "margem", "margem-h", "margem-v", "margem-topo", "margem-baixo", "margem-inicio", "margem-fim", "margem-esquerda", "margem-direita",
+    "recuo", "recuo-h", "recuo-v", "recuo-topo", "recuo-baixo", "recuo-inicio", "recuo-fim", "recuo-esquerda", "recuo-direita",
     "margem-se-sumir-topo", "margem-se-sumir-baixo", "margem-se-sumir-inicio", "margem-se-sumir-fim",
+    "vies-h", "vies-v", "cadeia-h", "cadeia-v", "peso", "peso-h", "peso-v", "proporcao",
+    "min-largura", "max-largura", "min-altura", "max-altura", "alinhar", "circulo", "raio", "angulo",
 ];
 
 /// Um nó da tela: a tag, os atributos (na ordem do arquivo) e os filhos.
@@ -185,6 +187,20 @@ pub struct Form {
     drawn: HashMap<usize, (f32, f32)>,
     /// O recuo de baixo da tela (o `altura="preencher"` vai até ele).
     bottom_pad: f32,
+    /// A altura da área da tela (o desenhador, numa prévia menor que a janela) e onde ela começa.
+    fill_h: Option<f32>,
+    top_y: f32,
+}
+
+/// A janela como a `<tela>` a pede.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowSpec {
+    /// `largura` e `altura`.
+    pub size: Option<(f32, f32)>,
+    /// `min-largura` e `min-altura`.
+    pub min: Option<(f32, f32)>,
+    /// `redimensionavel` (sim, sem o atributo).
+    pub resizable: bool,
 }
 
 /// Os nós da tela como o motor de disposição os lê.
@@ -293,6 +309,8 @@ impl Form {
             pending: None,
             drawn: HashMap::new(),
             bottom_pad: 20.0,
+            fill_h: None,
+            top_y: 0.0,
         };
         let root = doc.root_element();
         if root.tag_name().name() != "tela" {
@@ -324,7 +342,7 @@ impl Form {
         let mut after = start + 1 + tag.len();
         for a in n.attributes() {
             let k = a.name();
-            if !COMMON.contains(&k) && !own.contains(&k) {
+            if !COMMON.contains(&k) && !own.contains(&k) && !LAYOUT.contains(&k) {
                 return Err(err(format!("<{tag}> não tem o atributo \"{k}\"")));
             }
             attrs.push((k.to_string(), a.value().to_string()));
@@ -485,6 +503,19 @@ impl Form {
         &self.layout_problems
     }
 
+    /// A altura da área em que a tela é desenhada (sem ela, a da janela): o `altura="preencher"`
+    /// vai até o fim dela. O desenhador dá a altura da prévia.
+    pub fn set_fill_height(&mut self, h: Option<f32>) {
+        self.fill_h = h;
+    }
+
+    /// A janela que a `<tela>` pede: o tamanho, os mínimos e se pode mudar de tamanho.
+    pub fn window(&self) -> WindowSpec {
+        let Some(n) = self.nodes.first() else { return WindowSpec { size: None, min: None, resizable: true } };
+        let pair = |a: &str, b: &str| n.num(a).zip(n.num(b));
+        WindowSpec { size: pair("largura", "altura"), min: pair("min-largura", "min-altura"), resizable: n.yes("redimensionavel", true) }
+    }
+
     /// Da direita para a esquerda (a prévia de um idioma assim): o começo e o fim trocam de lado.
     pub fn set_rtl(&mut self, on: bool) {
         self.engine.rtl = on;
@@ -521,6 +552,7 @@ impl Form {
         self.bottom_pad = pad;
         self.layout_problems.clear();
         let (x, y) = ui.cursor();
+        self.top_y = y;
         let w = ui.available_width();
         let spacing = self.nodes[0].num("espaco");
         let r = Rect::new(x + pad, y + pad, (w - 2.0 * pad).max(0.0), 0.0);
@@ -563,6 +595,15 @@ impl Form {
         }
     }
 
+    /// Onde termina o espaço do `altura="preencher"`: o fim da área da tela, sem o recuo dela.
+    fn fill_bottom(&self, ui: &Ui) -> f32 {
+        let end = match self.fill_h {
+            Some(h) => self.top_y + h,
+            None => ui.c.h,
+        };
+        (end - self.bottom_pad).max(self.top_y)
+    }
+
     /// Um `<restricoes>` ou umas `<camadas>`: o motor põe cada filho, e cada um é desenhado no
     /// retângulo dele.
     fn engine_draw(&mut self, ui: &mut Ui, i: usize) {
@@ -579,9 +620,9 @@ impl Form {
         let h = match fh {
             Some(h) => h,
             None => match n.get("altura").map(str::trim) {
-                Some("preencher" | "*") => (ui.c.h - y - self.bottom_pad).max(0.0),
+                Some("preencher" | "*") => (self.fill_bottom(ui) - y).max(0.0),
                 Some(v) if v.parse::<f32>().is_ok() => v.parse().unwrap_or(0.0),
-                Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(0.0, |p| (ui.c.h - y - self.bottom_pad).max(0.0) * p / 100.0),
+                Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(0.0, |p| (self.fill_bottom(ui) - y).max(0.0) * p / 100.0),
                 _ => self.engine.measure(i, w, &mut m).1,
             },
         };

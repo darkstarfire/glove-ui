@@ -30,6 +30,8 @@ pub use panels::{hsv_to_rgb, installed_families, ColorPanel, FontPanel};
 pub use text::{Align, TextBuffer};
 
 pub use glove_paint as paint;
+/// O motor de disposição das telas (o `<restricoes>`), para o desenhador ler os avisos dele.
+pub use glove_layout as layout;
 /// Configurações do Glove (tema, escala, teclado…) que todo app segue.
 pub use glove_config as config;
 /// Traduções (a macro `tr!`), o idioma em uso e o separador decimal.
