@@ -2402,6 +2402,10 @@ impl<'a> Ui<'a> {
         if let Some((pid, idx)) = self.mem.popup_choice {
             if pid == id {
                 self.mem.popup_choice = None;
+                // The choice of a list in a surface of its own comes without an event of this
+                // window: another pass, or the noted frame would have the new value and the
+                // painted one what the app had before.
+                self.redraw = true;
                 if idx != *value && idx < options.len() {
                     *value = idx;
                     changed = true;
@@ -4867,6 +4871,30 @@ mod wheel_tests {
 #[cfg(test)]
 mod toggle_label_tests {
     use super::Input;
+
+    /// The choice of a list comes once: the pass that takes it asks for another, which shows
+    /// what the app has now (the noted frame and the painted one were different).
+    #[test]
+    fn a_choice_of_a_list_asks_for_another_pass() {
+        let input = Input::default();
+        let (Some(fonts), Some(mut canvas)) = (glove_paint::Fonts::load_system(), glove_paint::draw::Canvas::new(400.0, 300.0, 1.0)) else { return };
+        let theme = crate::platform::theme_from_config();
+        let mut mem = super::Memory::default();
+        let names = ["A".to_string(), "B".to_string()];
+        let mut pass = |chosen: Option<usize>| {
+            let mut ui = super::Ui::new(&mut canvas, &theme, &fonts, &fonts, false, &input, &mut mem);
+            if let Some(i) = chosen {
+                let id = ui.next_id();
+                ui.counter -= 1;
+                ui.mem.popup_choice = Some((id, i));
+            }
+            let mut k = 0;
+            let changed = ui.popup(&mut k, &names, 150.0);
+            (changed, k, ui.redraw)
+        };
+        assert_eq!(pass(Some(1)), (true, 1, true));
+        assert_eq!(pass(None), (false, 0, false));
+    }
 
     /// A tab box keeps the height of its tallest tab: changing tabs moves nothing (the
     /// Quick Search panel shook, its window shrinking and growing back on each click). And
