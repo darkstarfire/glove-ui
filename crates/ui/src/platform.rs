@@ -2673,6 +2673,7 @@ impl<A: App> Runner<A> {
         if let Some(text) = self.w.mem.clip_out.take() {
             self.clip_text = text;
             self.clip_files = None;
+            crate::clipfiles::set_ours(false);
             if let (Some(m), Some(d)) = (&self.data_manager, &self.data_device) {
                 let src = m.create_copy_paste_source(&self.qh, TEXT_MIMES);
                 src.set_selection(d, self.last_serial);
@@ -3869,6 +3870,7 @@ impl<A: App> DataSourceHandler for Runner<A> {
         if self.clip_source.as_ref().is_some_and(|s| s.inner() == source) {
             self.clip_source = None;
             self.clip_files = None;
+            crate::clipfiles::set_ours(false);
         }
         if self.drag_source.as_ref().is_some_and(|d| d.inner() == source) {
             self.end_drag();

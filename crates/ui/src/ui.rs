@@ -1564,6 +1564,7 @@ impl<'a> Ui<'a> {
     /// uma imagem só, a própria imagem em PNG. `cut` = recortar.
     pub fn copy_files(&mut self, paths: &[std::path::PathBuf], cut: bool) {
         self.mem.clip_files = Some((paths.to_vec(), cut));
+        crate::clipfiles::set_ours(true);
     }
 
     /// Começa a arrastar arquivos para fora da janela (chame com o botão apertado).

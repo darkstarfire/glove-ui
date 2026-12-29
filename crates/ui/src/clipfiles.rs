@@ -5,6 +5,17 @@
 use std::path::{Path, PathBuf};
 
 pub const URI_LIST: &str = "text/uri-list";
+
+/// What this program copied is still what will be pasted (nobody copied anything after it).
+static OURS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn ours() -> bool {
+    OURS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_ours(on: bool) {
+    OURS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 pub const GNOME_FILES: &str = "x-special/gnome-copied-files";
 
 /// file:///caminho com os bytes fora do comum em %XX.
