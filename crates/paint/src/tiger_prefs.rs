@@ -436,6 +436,34 @@ pub(crate) fn sharing(pm: &mut Canvas, x: f32, y: f32, s: f32) {
     }
 }
 
+/// Nearby Devices: two laptops, one behind the other, and the waves between them.
+pub(crate) fn nearby(pm: &mut Canvas, x: f32, y: f32, s: f32) {
+    let u = U { x, y, s };
+    for (px, py, w, a, b) in [(0.04, 0.08, 0.5, rgba(120, 200, 130, 255), rgba(30, 110, 60, 255)), (0.4, 0.44, 0.56, rgba(120, 180, 246, 255), rgba(24, 74, 170, 255))] {
+        let h = w * 0.66;
+        let lid = u.rr(px + w * 0.06, py, w * 0.88, h, 0.035);
+        soft_shadow(pm, lid.clone(), s, 0.9);
+        pm.fill(lid.clone(), &vgrad(u.py(py), u.py(py + h), &[(0.0, rgba(236, 238, 244, 255)), (1.0, rgba(150, 154, 166, 255))]));
+        pm.stroke(lid, &solid(rgba(90, 94, 106, 255)), u.lw(0.007));
+        let screen = u.rr(px + w * 0.11, py + 0.03, w * 0.78, h - 0.06, 0.015);
+        pm.fill(screen.clone(), &linear(u.px(px), u.py(py), u.px(px + w), u.py(py + h), &[(0.0, a), (1.0, b)]));
+        glass_glare(pm, screen, u.px(px + w * 0.11), u.py(py + 0.03), u.px(px + w * 0.89), u.py(py + h * 0.4), 80);
+        let base = u.rr(px, py + h, w, 0.06, 0.025);
+        pm.fill(base.clone(), &vgrad(u.py(py + h), u.py(py + h + 0.06), &[(0.0, rgba(246, 247, 250, 255)), (1.0, rgba(168, 172, 184, 255))]));
+        pm.stroke(base, &solid(rgba(90, 94, 106, 255)), u.lw(0.007));
+    }
+    for (k, al) in [(0.0, 255u8), (1.0, 190), (2.0, 120)] {
+        let r = 0.07 + k * 0.075;
+        let mut w = PathBuilder::new();
+        for i in 0..=10 {
+            let a = -PI / 2.0 + 0.12 + i as f32 / 10.0 * (PI / 2.0 - 0.24);
+            let (px, py) = (u.px(0.64 + r * a.cos()), u.py(0.34 + r * a.sin()));
+            if i == 0 { w.move_to(px, py) } else { w.line_to(px, py) }
+        }
+        pm.stroke_round(w.finish(), &solid(rgba(40, 120, 230, al)), u.lw(0.032));
+    }
+}
+
 /// Janela de app no estilo Aqua: barra de metal com os botões e o conteúdo branco.
 fn mini_window(pm: &mut Canvas, u: U, x: f32, y: f32, w: f32, h: f32, tint: Color) {
     let win = u.rr(x, y, w, h, 0.02);

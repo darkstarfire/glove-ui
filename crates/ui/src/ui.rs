@@ -811,8 +811,8 @@ impl Memory {
         // The windows to open stay: an app opens one when a state it keeps changes (a
         // server answered) and asks only once; asked in a repeated pass, it was lost (and the
         // window never opened). Asking twice for the same window opens it once.
+        // The same for the descriptors to watch: the app connects once, in whatever pass.
         self.redraw_all = false;
-        self.watch_req.clear();
         #[cfg(feature = "gtk")]
         {
             self.ctx_req = None;
@@ -1419,7 +1419,9 @@ impl<'a> Ui<'a> {
     /// `App::fd_ready_on(fd)` e redesenha. O app garante que ele vive enquanto observado
     /// (devolva `false` em `fd_ready_on` para parar).
     pub fn watch_fd(&mut self, fd: std::os::fd::RawFd) {
-        self.mem.watch_req.push(fd);
+        if !self.mem.watch_req.contains(&fd) {
+            self.mem.watch_req.push(fd);
+        }
     }
 
     /// Faixa de abas (como a dos navegadores da época), na largura de `r`: cada

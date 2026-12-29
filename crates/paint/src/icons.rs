@@ -145,6 +145,8 @@ pub enum PrefKind {
     Wireless,
     /// Pasta azul com uma placa de "compartilhada".
     Sharing,
+    /// Two computers and the waves between them (Nearby Devices).
+    Nearby,
     /// Três ícones de app com um selo de "padrão".
     DefaultApps,
     /// Impressora com uma folha saindo.
@@ -303,6 +305,7 @@ impl Icon {
             PrefKind::Removable => "drive-removable-media",
             PrefKind::Wireless => "preferences-system-bluetooth",
             PrefKind::Sharing => "preferences-system-sharing",
+            PrefKind::Nearby => "network-workgroup",
             PrefKind::DefaultApps => "preferences-desktop-default-applications",
             PrefKind::Printer => "preferences-devices-printer",
             PrefKind::Update => "system-software-update",
@@ -1440,6 +1443,7 @@ fn pref_icon(pm: &mut Canvas, fonts: &Fonts, k: PrefKind, x: f32, y: f32, s: f32
         PrefKind::Removable => p::cds(pm, x, y, s),
         PrefKind::Wireless => p::wireless(pm, x, y, s),
         PrefKind::Sharing => p::sharing(pm, x, y, s),
+        PrefKind::Nearby => p::nearby(pm, x, y, s),
         PrefKind::DefaultApps => p::default_apps(pm, x, y, s),
         PrefKind::Printer => p::printer(pm, x, y, s),
         PrefKind::Update => p::update(pm, x, y, s),
