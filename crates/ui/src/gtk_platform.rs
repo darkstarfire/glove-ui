@@ -1065,7 +1065,7 @@ impl<A: App> State<A> {
             for r in &rects {
                 canvas.set_region(Some(*r));
                 fundo(app, theme, &mut canvas, w.width, w.height);
-                let _ = {
+                let (_, close) = {
                     let mut ui = Ui::new(&mut canvas, theme, fonts, doc_fonts, !w.fixed, &w.input, &mut w.mem);
                     match &alert {
                         Some((_, req)) => {
@@ -1078,6 +1078,12 @@ impl<A: App> State<A> {
                 };
                 canvas.set_clip(None);
                 canvas.set_region(None);
+                // The app got the news it closes for in this pass: it hears it only once.
+                if close {
+                    w.canvas = Some(canvas);
+                    self.fechar(i);
+                    return;
+                }
             }
             w.mem.drop_requests();
             w.mem.settled = false;

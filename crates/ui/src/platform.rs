@@ -2127,7 +2127,7 @@ impl<A: App> Runner<A> {
                 canvas.set_region(Some(*r));
                 self.background(&mut canvas);
                 let mut file = self.w.file_of.take();
-                let _ = {
+                let (_, close) = {
                     let mut ui = Ui::new(&mut canvas, &self.theme, &self.fonts, &self.doc_fonts, !self.w.fixed, &self.w.input, &mut self.w.mem);
                     // A janela do alerta só pinta o alerta (o app nunca desenha nela: ele
                     // pintaria a própria tela por cima e mudaria o estado dele com o
@@ -2147,6 +2147,13 @@ impl<A: App> Runner<A> {
                 self.w.file_of = file;
                 canvas.set_clip(None);
                 canvas.set_region(None);
+                // The app got the news it closes for (an answer from a thread) in this pass:
+                // it hears it only once, so the window closes now.
+                if close {
+                    self.w.canvas = Some(canvas);
+                    self.close_current();
+                    return;
+                }
             }
             t2 = std::time::Instant::now();
             if check_damage() && !gpu {
