@@ -946,8 +946,10 @@ impl CodeDoc {
         let blank_before = before.chars().all(|c| c == ' ' || c == '\t');
         let line_text: String = self.line_text(self.line_of(start)).to_string();
         let base = if blank_before { cols(&before) } else { cols(&line_text) };
-        // The first line counts when it came whole (with its indent) and lands on a blank start.
-        let first_whole = blank_before && lead(parts[0]) > 0;
+        // The first line counts when it came whole (with its indent) and lands on a blank start,
+        // or lands at the very start of a blank line (a block whose first line has no indent,
+        // a class copied from a page: its body keeps its indent).
+        let first_whole = blank_before && (lead(parts[0]) > 0 || base == 0);
         let counted = parts.iter().enumerate().filter(|(i, l)| (*i > 0 || first_whole) && !l.trim().is_empty());
         let Some(common) = counted.map(|(_, l)| cols(l)).min() else { return parts.join("\n") };
         let make = |n: usize| if self.soft_tabs { " ".repeat(n) } else { "\t".repeat(n / tab) + &" ".repeat(n % tab) };
@@ -1484,6 +1486,11 @@ mod tests {
         d.set_cursor(2, false);
         d.paste("        a\n            b\n");
         assert_eq!(d.text(), "x\na\n    b\n\n");
+        // A block whose first line has no indent, at the start of a blank line: as it came.
+        let mut d = CodeDoc::new("x\n\n");
+        d.set_cursor(2, false);
+        d.paste("class A {\n    int x;\n}");
+        assert_eq!(d.text(), "x\nclass A {\n    int x;\n}\n");
     }
 
     #[test]
