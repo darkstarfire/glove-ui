@@ -5,6 +5,8 @@
 
 use glove_config::tr;
 use crate::{paint::draw::*, Rect, Ui};
+pub use glove_config::senha::Credential;
+use glove_config::senha::{AdminRequest, Credentialed, Output};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -15,19 +17,19 @@ pub struct Prompt {
     text: String,
     error: bool,
     /// A janela de senha aberta (sem ela, a folha).
-    window: Option<glove_config::senha::Pedido>,
+    window: Option<AdminRequest>,
 }
 
 pub enum Answer {
     Waiting,
     Cancel,
-    /// Senha já conferida.
-    Password(String),
+    /// Autorizado: a senha já conferida, ou um dedo.
+    Password(Credential),
 }
 
 impl Prompt {
     pub fn new(what: String) -> Self {
-        let window = glove_config::senha::Pedido::novo(&what);
+        let window = AdminRequest::new(&what);
         Self { what, text: String::new(), error: false, window }
     }
 
@@ -35,14 +37,13 @@ impl Prompt {
     /// (abaixo da barra de ferramentas), que trata Enter, OK, Cancelar e Esc.
     pub fn sheet(&mut self, ui: &mut Ui) -> Answer {
         if let Some(w) = &mut self.window {
-            use glove_config::senha::Resposta;
-            return match w.resposta() {
-                Resposta::Esperando => {
+            return match w.poll() {
+                Credentialed::Waiting => {
                     ui.wake_after(std::time::Duration::from_millis(150));
                     Answer::Waiting
                 }
-                Resposta::Cancelado => Answer::Cancel,
-                Resposta::Senha(p) => Answer::Password(p),
+                Credentialed::Cancelled => Answer::Cancel,
+                Credentialed::Ready(c) => Answer::Password(c),
             };
         }
         let (sw, sh) = (420.0, 150.0);
@@ -71,7 +72,7 @@ impl Prompt {
         }
         if (ok || enter) && !self.text.is_empty() {
             if password_ok(&self.text) {
-                return Answer::Password(std::mem::take(&mut self.text));
+                return Answer::Password(Credential::Password(std::mem::take(&mut self.text)));
             }
             self.error = true;
             self.text.clear();
@@ -114,15 +115,39 @@ fn password_ok(password: &str) -> bool {
 
 /// Roda o comando como administrador numa linha à parte; o resultado chega pelo
 /// canal. `password`: None quando o sudo não pede senha.
-pub fn run(args: Vec<String>, password: Option<String>) -> Receiver<Result<(), String>> {
+pub fn run(args: Vec<String>, password: Option<Credential>) -> Receiver<Result<(), String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let _ = tx.send(run_now(&args, password.as_deref()));
+        let _ = tx.send(run_now(&args, password));
     });
     rx
 }
 
-fn run_now(args: &[String], password: Option<&str>) -> Result<(), String> {
+/// O comando na sessão autorizada pelo dedo; o erro é a última linha de erro dele.
+fn run_session(s: &mut glove_config::senha::Session, args: &[String], mut line: impl FnMut(&str)) -> Result<(), String> {
+    let mut last = String::new();
+    let r = s.run(args, |o| match o {
+        Output::Out(l) => line(l),
+        Output::Err(l) => {
+            if !l.trim().is_empty() {
+                last = l.trim().to_string();
+            }
+            line(l);
+        }
+    });
+    match r {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(last),
+        Err(e) => Err(format!("glove-auth: {e}")),
+    }
+}
+
+fn run_now(args: &[String], password: Option<Credential>) -> Result<(), String> {
+    let password = match password {
+        Some(Credential::Finger(mut s)) => return run_session(&mut s, args, |_| ()),
+        Some(Credential::Password(p)) => Some(p),
+        None => None,
+    };
     let mut c = Command::new("sudo");
     match password {
         Some(_) => c.args(["-S", "-k", "-p", ""]),
@@ -150,10 +175,21 @@ pub enum Step {
 
 /// Como `run`, mas manda cada linha da saída (padrão e de erro) enquanto o comando
 /// roda: para a barra de progresso das atualizações (o apt escreve o andamento).
-pub fn run_stream(args: Vec<String>, password: Option<String>) -> Receiver<Step> {
+pub fn run_stream(args: Vec<String>, password: Option<Credential>) -> Receiver<Step> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
+        let password = match password {
+            Some(Credential::Finger(mut s)) => {
+                let r = run_session(&mut s, &args, |l| {
+                    let _ = tx.send(Step::Line(l.to_string()));
+                });
+                let _ = tx.send(Step::Done(r));
+                return;
+            }
+            Some(Credential::Password(p)) => Some(p),
+            None => None,
+        };
         let mut c = Command::new("sudo");
         match password {
             Some(_) => c.args(["-S", "-k", "-p", ""]),
