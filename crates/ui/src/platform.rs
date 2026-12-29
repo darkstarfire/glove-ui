@@ -1231,6 +1231,10 @@ pub fn run<A: App>(opts: WindowOptions, app: A) -> Result<(), Box<dyn std::error
             runner.redraw_all();
         }
     }
+    // The window goes now, and not when the program ends: one may go on working without it (the
+    // password window runs the commands of who asked), and it would stay on the screen, dead.
+    drop(runner);
+    let _ = conn.flush();
     Ok(())
 }
 
