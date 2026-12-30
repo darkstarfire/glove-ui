@@ -972,6 +972,8 @@ pub struct DockScene {
     pub indicators: Vec<(f32, f32)>,
     /// O nome sob o mouse: (item, canto da textura do nome).
     pub label: Option<(usize, f32, f32)>,
+    /// That name, cut to fit in the Dock.
+    pub name: String,
 }
 
 /// Tamanho do nome do ícone sob o mouse e a margem da textura dele.
@@ -986,7 +988,7 @@ pub fn dock_scene(fonts: &Fonts, items: &[DockItem], layout: &DockLayout, hover:
     let (x0, y0) = ((sx - 2.0).max(0.0), (sy - 2.0).max(0.0));
     let (x1, y1) = ((sx + sw + 2.0).min(layout.width as f32), (sy + sh + 2.0).min(layout.height as f32));
     let modern = crate::theme::modern();
-    let mut sc = DockScene { shelf: (x0, y0, x1 - x0, y1 - y0), icons: Vec::new(), separators: Vec::new(), indicators: Vec::new(), label: None };
+    let mut sc = DockScene { shelf: (x0, y0, x1 - x0, y1 - y0), icons: Vec::new(), separators: Vec::new(), indicators: Vec::new(), label: None, name: String::new() };
     for (i, (it, &(x, y, s))) in items.iter().zip(&layout.items).enumerate() {
         if it.separator_before {
             sc.separators.push(if side.vertical() { (sx, y - DOCK_GAP / 2.0 - DOCK_SEP / 2.0) } else { (x - DOCK_GAP / 2.0 - DOCK_SEP / 2.0, sy) });
@@ -1023,9 +1025,14 @@ pub fn dock_scene(fonts: &Fonts, items: &[DockItem], layout: &DockLayout, hover:
             });
         }
         if hover == Some(i) {
-            let tw = fonts.measure(&it.label, DOCK_LABEL_PX, true);
+            // Below, a name wider than the Dock (the title of a minimized window) is cut to fit.
+            sc.name = match side {
+                DockSide::Bottom => fonts.ellipsize(&it.label, DOCK_LABEL_PX, true, layout.width as f32 - 20.0),
+                _ => it.label.clone(),
+            };
+            let tw = fonts.measure(&sc.name, DOCK_LABEL_PX, true);
             let (lx, ly) = match side {
-                DockSide::Bottom => ((x + s / 2.0 - tw / 2.0).clamp(10.0, layout.width as f32 - tw - 10.0), (y - 8.0).max(16.0)),
+                DockSide::Bottom => ((x + s / 2.0 - tw / 2.0).clamp(10.0, (layout.width as f32 - tw - 10.0).max(10.0)), (y - 8.0).max(16.0)),
                 // Nas laterais, o nome fica ao lado do ícone.
                 DockSide::Left => (x + s + 10.0, y + s / 2.0 + 5.0),
                 DockSide::Right => ((x - 10.0 - tw).max(4.0), y + s / 2.0 + 5.0),
@@ -1203,8 +1210,8 @@ pub fn dock(fonts: &Fonts, theme: &Theme, items: &[DockItem], layout: &DockLayou
             c.draw_canvas(&ind, x, y);
         }
     }
-    if let Some((i, x, y)) = scene.label {
-        if let Some(l) = dock_label(fonts, &items[i].label, scale) {
+    if let Some((_, x, y)) = scene.label {
+        if let Some(l) = dock_label(fonts, &scene.name, scale) {
             c.draw_canvas(&l, x, y);
         }
     }
@@ -1517,6 +1524,34 @@ pub fn cursor_resize(angle: f32, scale: f32) -> Option<Canvas> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title of a minimized window can be wider than the Dock (it brought the whole session
+    /// down: the place of the name had its limits crossed).
+    #[test]
+    fn a_long_name_fits_in_the_dock() {
+        let Some(f) = Fonts::load_system() else { return };
+        let item = |label: String| DockItem { icon: Icon::from_name("folder"), label, letter: None, running: false, separator_before: false, bounce: 0.0, thumbnail: false };
+        let long = "winetricks — ".repeat(17) + "Mozilla Firefox";
+        for count in [1, 2, 20] {
+            let items: Vec<DockItem> = (0..count).map(|_| item(long.clone())).collect();
+            for side in [DockSide::Bottom, DockSide::Left, DockSide::Right] {
+                let l = dock_layout_on(&items, Some(40.0), 1.0, 56.0, 80.0, side);
+                for i in 0..count {
+                    let sc = dock_scene(&f, &items, &l, Some(i));
+                    let (_, x, _) = sc.label.unwrap();
+                    if side == DockSide::Bottom {
+                        let w = f.measure(&sc.name, DOCK_LABEL_PX, true);
+                        assert!(x >= 0.0 && x + DOCK_LABEL_PAD + w <= l.width as f32, "{count} {i}");
+                        assert!(sc.name.ends_with('…'));
+                    }
+                }
+            }
+        }
+        // What fits stays as it was.
+        let items: Vec<DockItem> = (0..8).map(|_| item("Arquivos".into())).collect();
+        let l = dock_layout_on(&items, None, 0.0, 56.0, 80.0, DockSide::Bottom);
+        assert_eq!(dock_scene(&f, &items, &l, Some(3)).name, "Arquivos");
+    }
 
     #[test]
     fn magnification_does_not_wobble() {
