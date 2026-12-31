@@ -104,6 +104,45 @@ pub const COMMON: &[&str] = &["id", "visible", "enabled", "tooltip", "width", "h
 
 pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack", "variant", "menubar", "menu"];
 
+/// The values an attribute takes, for a list to choose from (the designer) and the completion
+/// of an editor: `Closed`, only these; `Open`, these or another typed (a number, a percent, a
+/// color of its own).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Choices {
+    Closed(&'static [&'static str]),
+    Open(&'static [&'static str]),
+}
+
+impl Choices {
+    pub fn values(self) -> &'static [&'static str] {
+        match self {
+            Choices::Closed(v) | Choices::Open(v) => v,
+        }
+    }
+}
+
+/// The values of `attr` in a `<tag>` (English names, as the files are written); None: a free
+/// text or a number (a title, an id, a margin).
+pub fn choices(tag: &str, attr: &str) -> Option<Choices> {
+    const YES_NO: &[&str] = &["yes", "no"];
+    const ALIGN: &[&str] = &["start", "end", "top", "bottom", "center", "center-h", "center-v", "stretch", "stretch-h", "stretch-v"];
+    Some(match attr {
+        "enabled" | "bold" | "default" | "checked" | "resizable" => Choices::Closed(YES_NO),
+        "wrap" if tag == "flow" => Choices::Closed(YES_NO),
+        "visible" => Choices::Closed(&["yes", "invisible", "gone"]),
+        "resize" => Choices::Closed(&["layout", "scale"]),
+        "chain-h" | "chain-v" => Choices::Closed(&["spread", "spread-inside", "packed"]),
+        "orientation" | "direction" => Choices::Closed(&["vertical", "horizontal"]),
+        "side" => Choices::Closed(&["start", "end", "top", "bottom"]),
+        "role" => Choices::Closed(&["app", "window"]),
+        // Two of them together are allowed too ("start top").
+        "gravity" | "align" => Choices::Open(ALIGN),
+        "width" | "height" if tag != "screen" && tag != "variant" => Choices::Open(&["wrap", "fill", "match", "50%"]),
+        "color" => Choices::Open(&["theme.accent", "theme.text", "theme.text-dim", "theme.separator"]),
+        _ => return None,
+    })
+}
+
 /// Os atributos de disposição, que valem em todos os componentes (o motor `glove-layout`):
 /// as âncoras num `<restricoes>`, os tamanhos, as margens e os recuos.
 pub const LAYOUT: &[&str] = &[
@@ -1908,6 +1947,33 @@ mod menu_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_value_offered_is_one_the_kit_takes() {
+        // Each value of each list, in a component that takes the attribute: no warning.
+        let cases: &[(&str, &str, &str)] = &[
+            ("button", "enabled", "<constraints width=\"fill\" height=\"fill\"><button id=\"x\" text=\"a\" top=\"parent.top\" start=\"parent.start\" {}/></constraints>"),
+            ("button", "visible", "<constraints width=\"fill\" height=\"fill\"><button id=\"x\" text=\"a\" top=\"parent.top\" start=\"parent.start\" {}/></constraints>"),
+            ("button", "width", "<constraints width=\"fill\" height=\"fill\"><button id=\"x\" text=\"a\" top=\"parent.top\" start=\"parent.start\" end=\"parent.end\" {}/></constraints>"),
+            ("column", "gravity", "<column {}><label text=\"a\"/></column>"),
+            ("button", "chain-h", "<constraints width=\"fill\" height=\"fill\"><button id=\"x\" text=\"a\" start=\"parent.start\" end=\"y.start\" top=\"parent.top\" {}/><button id=\"y\" text=\"b\" start=\"x.end\" end=\"parent.end\" top=\"parent.top\"/></constraints>"),
+            ("guide", "orientation", "<constraints width=\"fill\" height=\"fill\"><guide id=\"g\" position=\"50%\" {}/></constraints>"),
+            ("barrier", "side", "<constraints width=\"fill\" height=\"fill\"><button id=\"a\" text=\"a\" top=\"parent.top\" start=\"parent.start\"/><barrier id=\"b\" ids=\"a\" {}/></constraints>"),
+            ("scroll", "direction", "<scroll {}><label text=\"a\"/></scroll>"),
+        ];
+        for (tag, attr, body) in cases {
+            for v in choices(tag, attr).unwrap().values() {
+                let src = format!("<screen>{}</screen>", body.replace("{}", &format!("{attr}=\"{v}\"")));
+                let f = Form::parse(&src).unwrap_or_else(|e| panic!("{attr}={v}: {e}"));
+                assert!(f.build_problems().is_empty(), "{attr}={v}: {:?}", f.build_problems());
+            }
+        }
+        for v in choices("screen", "resize").unwrap().values() {
+            assert!(Form::parse(&format!("<screen width=\"100\" height=\"100\" resize=\"{v}\"/>")).is_ok());
+        }
+        assert_eq!(choices("screen", "width"), None);
+        assert_eq!(choices("label", "text"), None);
+    }
 
     #[test]
     fn the_style_in_files_of_its_own() {

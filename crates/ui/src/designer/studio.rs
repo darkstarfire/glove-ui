@@ -2964,9 +2964,42 @@ impl Studio {
                         ui.label_ex(&title.to_uppercase(), 10.5, true, t.text_dim);
                         for k in keys.iter() {
                             let v = self.fields.entry(k.to_string()).or_default();
-                            ui.form_row(k, lw, |ui| {
-                                if ui.text_field(v, inner_w - lw - 12.0) {
-                                    change = Some((k.to_string(), v.clone()));
+                            let fw = inner_w - lw - 12.0;
+                            ui.form_row(k, lw, |ui| match crate::form::choices(&n.tag, k) {
+                                // Only these values: a list to choose from ("—": not written,
+                                // the default). A value of the file that is not on the list
+                                // stays on it, to be seen.
+                                Some(crate::form::Choices::Closed(vals)) => {
+                                    let mut names: Vec<String> = std::iter::once("—".to_string()).chain(vals.iter().map(|s| s.to_string())).collect();
+                                    let cur = v.trim().to_string();
+                                    if !cur.is_empty() && !vals.contains(&cur.as_str()) {
+                                        names.push(cur.clone());
+                                    }
+                                    let mut pick = if cur.is_empty() { 0 } else { names.iter().position(|o| *o == cur).unwrap_or(0) };
+                                    if ui.popup(&mut pick, &names, fw) {
+                                        *v = if pick == 0 { String::new() } else { names[pick].clone() };
+                                        change = Some((k.to_string(), v.clone()));
+                                    }
+                                }
+                                // These or another typed: the field, and the list beside it.
+                                Some(crate::form::Choices::Open(vals)) => {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing(4.0);
+                                        if ui.text_field(v, fw - 34.0) {
+                                            change = Some((k.to_string(), v.clone()));
+                                        }
+                                        let names: Vec<String> = std::iter::once(String::new()).chain(vals.iter().map(|s| s.to_string())).collect();
+                                        let mut pick = 0;
+                                        if ui.popup(&mut pick, &names, 30.0) && pick > 0 {
+                                            *v = names[pick].clone();
+                                            change = Some((k.to_string(), v.clone()));
+                                        }
+                                    });
+                                }
+                                None => {
+                                    if ui.text_field(v, fw) {
+                                        change = Some((k.to_string(), v.clone()));
+                                    }
                                 }
                             });
                         }

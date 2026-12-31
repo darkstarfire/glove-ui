@@ -555,6 +555,20 @@ with its name and line (`../styles/main.css:4: unknown property "colour"`) and t
 the line of its `<style>`; a missing file is an error too. A `<style src>` stays empty: its CSS
 is in the file. `<style>` goes right inside `<screen>`.
 
+## 11d. The values of an attribute
+
+`glove_ui::form::choices(tag, attr)` says the values an attribute takes:
+
+- `Choices::Closed`: only these. Examples: `yes`/`no`; `visible` (`yes`, `invisible`, `gone`);
+  `resize`; `chain-h`/`chain-v`; `orientation`; `direction`; `side`; the `role` of a menu.
+- `Choices::Open`: these or another typed. Examples: `width`/`height` (`wrap`, `fill`, `match`,
+  `50%`, or a number); `color` (the colors of the theme, or `#rrggbb`); `gravity`/`align`.
+- `None`: free text or a number (a title, an id, a margin).
+
+The designer shows a closed attribute as a list to choose from, so no value can be mistyped. In
+that list, "—" means not written, the default. An open attribute is a field with a ▾ list of its
+values beside it. The completion of Glove Code offers the same values.
+
 ## 12. The API (`glove_ui::form::Form`)
 
 | Call | Does |
