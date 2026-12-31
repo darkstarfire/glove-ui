@@ -48,7 +48,7 @@ impl std::error::Error for FormError {}
 /// As tags que a tela conhece e os atributos próprios de cada uma (os comuns valem para
 /// todas: `id`, `visivel`, `ativo`, `dica`, `largura`, `altura`).
 pub const TAGS: &[(&str, &[&str])] = &[
-    ("screen", &["title", "spacing", "width", "height", "min-width", "min-height", "resizable"]),
+    ("screen", &["title", "spacing", "width", "height", "min-width", "min-height", "resizable", "resize"]),
     ("constraints", &["padding"]),
     ("stack", &["gravity"]),
     ("guide", &["orientation", "position"]),
@@ -226,6 +226,8 @@ pub struct Form {
     style_built_in: Vec<(String, String)>,
     /// The style files read (the designer reads the screen again when one changes).
     style_files: Vec<PathBuf>,
+    /// Drawing inside the scale of `resize="scale"` (the screen at the size of its file).
+    scaled: bool,
 }
 
 /// A janela como a `<tela>` a pede.
@@ -389,6 +391,7 @@ impl Form {
             style_dir: dir.map(Path::to_path_buf),
             style_built_in: built_in.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
             style_files: Vec::new(),
+            scaled: false,
         };
         let root = doc.root_element();
         if glove_layout::vocab::tag(root.tag_name().name()) != "screen" {
@@ -752,6 +755,12 @@ impl Form {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        if !self.scaled && self.nodes.first().is_some_and(|n| n.get("resize").map(str::trim) == Some("scale")) {
+            if let Some((sw, sh)) = self.window().size.filter(|s| s.0 > 0.0 && s.1 > 0.0) {
+                self.show_scaled(ui, sw, sh);
+                return;
+            }
+        }
         self.events.clear();
         self.rects.clear();
         if self.nodes.is_empty() {
@@ -769,18 +778,11 @@ impl Form {
         self.top_y = y;
         let w = ui.available_width();
         let spacing = self.nodes[0].num("spacing");
-        // The background of the screen, as its style says.
-        let bg = node_style(&self.sheet, &self.nodes[0], crate::formcss::State::Normal).get("background").cloned();
-        if let Some(bg) = bg {
+        // The background of the screen, as its style says (scaled: painted once, outside, over
+        // the whole window).
+        if !self.scaled {
             let full_h = self.fill_h.unwrap_or(ui.c.h - y);
-            let remap = std::mem::replace(&mut ui.c.dark_remap, false);
-            if bg.trim() == "metal" {
-                let (t, b) = (ui.theme.metal_top, ui.theme.metal_bottom);
-                ui.c.brushed_metal(x, y, w, full_h, t, b);
-            } else if let Some(c) = color_of(ui, &bg) {
-                ui.c.fill_rect(x, y, w, full_h, &glove_paint::draw::solid(c));
-            }
-            ui.c.dark_remap = remap;
+            self.paint_background(ui, x, y, w, full_h);
         }
         let r = Rect::new(x + pad, y + pad, (w - 2.0 * pad).max(0.0), 0.0);
         let (_, h) = ui.area_size(r, |ui| {
@@ -800,6 +802,47 @@ impl Form {
         if !self.events.is_empty() {
             ui.redraw = true;
         }
+    }
+
+    /// The background of the screen (its `background` in the style), on `x, y, w, h`.
+    fn paint_background(&self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
+        let Some(bg) = node_style(&self.sheet, &self.nodes[0], crate::formcss::State::Normal).get("background").cloned() else { return };
+        let remap = std::mem::replace(&mut ui.c.dark_remap, false);
+        if bg.trim() == "metal" {
+            let (t, b) = (ui.theme.metal_top, ui.theme.metal_bottom);
+            ui.c.brushed_metal(x, y, w, h, t, b);
+        } else if let Some(c) = color_of(ui, &bg) {
+            ui.c.fill_rect(x, y, w, h, &glove_paint::draw::solid(c));
+        }
+        ui.c.dark_remap = remap;
+    }
+
+    /// `resize="scale"`: the screen laid out at the size of its file and drawn larger or
+    /// smaller with the window, all of it by the same factor (the keys, the letters, the
+    /// margins), in the middle; the background of the screen fills the rest. The mouse is read
+    /// in the points of the screen, so its rules and its code do not see the scale.
+    fn show_scaled(&mut self, ui: &mut Ui, sw: f32, sh: f32) {
+        let (x, y) = ui.cursor();
+        let w = ui.available_width();
+        let h = self.fill_h.unwrap_or(ui.c.h - y).max(1.0);
+        let z = (w / sw).min(h / sh).max(0.05);
+        self.paint_background(ui, x, y, w, h);
+        let (ox, oy) = (x + (w - sw * z) / 2.0, y + (h - sh * z) / 2.0);
+        let fill = self.fill_h.replace(sh);
+        self.scaled = true;
+        ui.zoomed(z, |ui| {
+            ui.area_size(Rect::new(ox / z, oy / z, sw, sh), |ui| self.show(ui));
+        });
+        self.scaled = false;
+        self.fill_h = fill;
+        // The areas of the designer in the points outside (where they are seen).
+        for (_, r) in &mut self.rects {
+            *r = Rect::new(r.x * z, r.y * z, r.w * z, r.h * z);
+        }
+        if let Some(r) = self.rects.first_mut().filter(|(i, _)| *i == 0) {
+            r.1 = Rect::new(x, y, w, h);
+        }
+        let _ = ui.alloc(w, h);
     }
 
     fn width(&self, ui: &Ui, n: &Node, default: f32) -> f32 {

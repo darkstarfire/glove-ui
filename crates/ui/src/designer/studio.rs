@@ -1714,10 +1714,11 @@ impl Studio {
         Rect::new(wr.x + 1.0, wr.y + bar + 1.0, wr.w - 2.0, wr.h - bar - 2.0)
     }
 
-    fn top_bar(&mut self, ui: &mut Ui, r: Rect, size: (f32, f32), from_file: Option<(f32, f32)>) {
+    fn top_bar(&mut self, ui: &mut Ui, r: Rect, size: (f32, f32), from_file: Option<(f32, f32)>, fixed: bool) {
         let t = ui.theme.clone();
         ui.c.fill_rect(r.x, r.y + r.h - 1.0, r.w, 1.0, &solid(t.separator));
         let mut names: Vec<String> = vec![match from_file {
+            Some((w, h)) if fixed => tr!("Tamanho fixo ({} × {})", w, h).to_string(),
             Some((w, h)) => tr!("Do arquivo ({} × {})", w, h).to_string(),
             None => tr!("Do arquivo").to_string(),
         }];
@@ -1796,6 +1797,14 @@ impl Studio {
         let Some(form) = self.form.as_ref() else { return };
         let root = &form.nodes()[0];
         let file = num(root, "width").zip(num(root, "height"));
+        // A window that is not resized (`resizable="no"`): the preview is the size of the file.
+        let fixed = !form.window().resizable && file.is_some();
+        if fixed {
+            self.preview = None;
+            if matches!(self.drag, Some(Drag::Preview { .. })) {
+                self.drag = None;
+            }
+        }
         // Without a height in the file, the window follows the screen; with a `<restricoes>` that
         // fills it, that would be circular: a height like the one of a new screen, then.
         let fills = form.nodes().iter().any(|n| matches!(n.tag.as_str(), "constraints" | "stack") && matches!(n.attr("height").map(str::trim), Some("fill" | "*")) || n.attr("height").is_some_and(|v| v.trim().ends_with('%')));
@@ -1806,7 +1815,10 @@ impl Studio {
         let show_mb = !self.testing || form.menubar().is_some();
         let mbh = if show_mb { MB_H + MB_GAP } else { 0.0 };
         self.sync_menu_open();
-        self.top_bar(ui, Rect::new(r.x, r.y, r.w, BAR_H), (w, h), file);
+        self.top_bar(ui, Rect::new(r.x, r.y, r.w, BAR_H), (w, h), file, fixed);
+        if fixed {
+            self.preview = None;
+        }
         let warns = if self.testing { Vec::new() } else { self.warnings() };
         let warn_h = if warns.is_empty() { 0.0 } else { (warns.len().min(4) as f32 * 22.0 + 12.0).min(100.0) };
         let area = Rect::new(r.x, r.y + BAR_H, r.w, r.h - BAR_H - warn_h);
@@ -1955,9 +1967,10 @@ impl Studio {
                 self.content_h = ch;
                 ui.redraw = true;
             }
-            // The corner of the window: its size (only the preview, not the file).
-            let grip = Rect::new(wr.x + wr.w - 14.0, wr.y + wr.h - 14.0, 14.0, 14.0);
-            for k in 0..3 {
+            // The corner of the window: its size (only the preview, not the file). A window of
+            // a fixed size has none (as in the app).
+            let grip = if fixed { Rect::new(0.0, 0.0, 0.0, 0.0) } else { Rect::new(wr.x + wr.w - 14.0, wr.y + wr.h - 14.0, 14.0, 14.0) };
+            for k in (0..3).filter(|_| !fixed) {
                 let o = 4.0 + k as f32 * 3.5;
                 ui.c.stroke(seg(grip.x + grip.w - 2.0, grip.y + o, grip.x + o, grip.y + grip.h - 2.0), &solid(rgba(120, 120, 126, 200)), 1.0);
             }

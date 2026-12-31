@@ -65,9 +65,14 @@ screen.set_text("forgot", "Ask the administrator");
 | `width`, `height` | number | The size of the window when it opens (`Form::window().size`). |
 | `min-width`, `min-height` | number | The smallest size of the window (`Form::window().min`). |
 | `resizable` | `yes` / `no` | Whether the window can change size (default `yes`). |
+| `resize` | `layout`, `scale` | What happens when the window changes size (default `layout`). `layout`: the rules place the components again (an anchor to the end follows the end, a `match` widens). `scale`: the screen is laid out at its `width` × `height` and drawn larger or smaller with the window, all of it by the same factor (keys, letters, margins), in the middle; the background of the screen fills the rest. For a screen with a look of its own, like a calculator. |
 | `padding` | number | The space between the edge of the window and the content (default **20**). `0` lets a `<constraints>` reach the edge. |
 | `<variant>` children | — | Other values for other sizes (§10). |
 | `spacing` | number | The space between the children, one below the other (default 8). |
+
+A window with `resizable="no"` keeps the size of the file. In the designer it is shown at that
+size, and its corner cannot be dragged. With `resize="scale"`, the designer shows the screen
+growing as its corner is dragged, as the app will.
 
 `<screen>` lays its children out as a column. To place them by rules, put a
 `<constraints width="fill" height="fill">` inside it.
