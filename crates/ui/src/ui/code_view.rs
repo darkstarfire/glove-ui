@@ -375,6 +375,10 @@ pub struct CodeViewState {
     top: Option<usize>,
     /// The name under Ctrl+mouse this frame (drawn as a link).
     link: Option<(usize, usize)>,
+    /// A zoom asked for at this height of the view (`zoom_at`): the text under it stays there.
+    zoom_y: Option<f32>,
+    /// The height of a row in the last frame (where the zoom is measured from).
+    last_lh: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -422,6 +426,13 @@ pub struct CodeResponse {
 }
 
 impl CodeViewState {
+    /// The size of the letter is about to change (Ctrl with the wheel): the line under `y`
+    /// (from the top of the view) stays at that height on the screen, as in a zoom around the
+    /// mouse pointer.
+    pub fn zoom_at(&mut self, y: f32) {
+        self.zoom_y = Some(y.max(0.0));
+    }
+
     /// The scroll that keeps `line` in view, with a few lines of margin.
     pub fn reveal_line(&mut self, line: usize, lh: f32, view_h: f32) {
         let row = self.map.first_row_of_line(line);
@@ -492,6 +503,14 @@ impl Ui<'_> {
             }
         };
         let wrap_cols = if doc.len() > 4_000_000 { 0 } else { wrap_cols };
+        // The zoom around the pointer: the line under it and how far down in it, measured
+        // with the rows as they were (before the new size wraps them again).
+        let zoom_anchor = st.zoom_y.take().filter(|_| st.last_lh > 0.0 && st.map.len() > 0).map(|dy| {
+            let rf = (dy + st.scroll_y) / st.last_lh;
+            let ri = (rf.floor().max(0.0) as usize).min(st.map.len() - 1);
+            let line = st.map.row(ri).line;
+            (line, rf - st.map.first_row_of_line(line) as f32, dy)
+        });
         let folds = doc.fold_lines();
         let fold_key = folds.iter().fold(folds.len() as u64, |h, &(a, b)| h.wrapping_mul(1_000_003).wrapping_add((a as u64) << 20 ^ b as u64));
         let key = (doc.version, wrap_cols, fold_key, tab, doc.lines(), if st.phantoms.is_empty() { 0 } else { st.phantom_key.max(1) });
@@ -508,6 +527,11 @@ impl Ui<'_> {
         if let Some(l) = st.top.take() {
             st.scroll_y = st.map.first_row_of_line(l) as f32 * lh;
         }
+        if let Some((line, within, dy)) = zoom_anchor {
+            st.scroll_y = ((st.map.first_row_of_line(line) as f32 + within) * lh - dy).max(0.0);
+            st.target_y = None;
+        }
+        st.last_lh = lh;
         let rows = st.map.len();
         let content_h = rows as f32 * lh + r.h - 2.0 * lh;
         let max_scroll_y = (content_h - r.h).max(0.0);
@@ -1074,7 +1098,11 @@ impl Ui<'_> {
                     let on = s.head >= ls + ra && (s.head < ls + rb || (s.head == ls + rb && (last_seg || rb == ra)));
                     if on && s.head <= le {
                         let x = cx(s.head - ls).round();
+                        // The color of the theme as it is: the dark mode's remap turned the
+                        // light cursor of a dark theme into graphite (barely seen).
+                        let remap = std::mem::replace(&mut self.c.dark_remap, false);
                         self.c.fill_rect(x, y + 1.0, 2.0, lh - 2.0, &solid(c.cursor));
+                        self.c.dark_remap = remap;
                     }
                 }
             }

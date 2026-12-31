@@ -2725,8 +2725,19 @@ impl<'a> Ui<'a> {
                     _ => {}
                 }
                 match k.key {
-                    Key::Backspace => buf.backspace(),
-                    Key::Delete => buf.delete(),
+                    // Ctrl (or Alt) with Backspace or Delete: the whole word before or after.
+                    Key::Backspace => {
+                        if word && !buf.has_selection() {
+                            buf.left(true, true);
+                        }
+                        buf.backspace()
+                    }
+                    Key::Delete => {
+                        if word && !buf.has_selection() {
+                            buf.right(true, true);
+                        }
+                        buf.delete()
+                    }
                     Key::Left => buf.left(shift, word),
                     Key::Right => buf.right(shift, word),
                     Key::Home => buf.home(shift, true),
@@ -3062,10 +3073,6 @@ impl<'a> Ui<'a> {
     pub fn search_field_focus(&mut self, r: Rect, value: &mut String, placeholder: &str, autofocus: bool) -> bool {
         let id = self.next_id();
         let clear_id = self.next_id();
-        if autofocus {
-            self.mem.focus = Some(id);
-            self.mem.cursor.insert(id, value.chars().count());
-        }
         let clear = Rect::new(r.x + r.w - 19.0, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0);
         // O "x" vem antes do campo, para o clique nele não mover o cursor.
         let mut cleared = false;
@@ -3075,17 +3082,40 @@ impl<'a> Ui<'a> {
                 cleared = true;
             }
         }
-        let field = Rect::new(r.x, r.y, r.w - if value.is_empty() { 0.0 } else { 20.0 }, r.h);
-        let (_, enter) = if cleared { (false, false) } else { self.edit_line(id, field, value) };
-        let focused = self.mem.focus == Some(id);
-        if cleared || focused && self.input.keys.iter().any(|k| k.key == Key::Escape) {
+        // The editing of the other fields (selection with the mouse and Shift, Ctrl+A/C/X/V/Z,
+        // Ctrl+Backspace for a word, the right click menu), kept here by the id.
+        let mut buf = match self.mem.linhas.remove(&id) {
+            Some(b) if b.text() == value.as_str() => b,
+            _ => {
+                let mut b = TextBuffer::new(value.replace(['\n', '\r'], " "));
+                let fim = b.len();
+                b.set_cursor(fim, false);
+                b
+            }
+        };
+        let px = 12.0;
+        // The text starts after the magnifier and ends before the "x".
+        let tr = Rect::new(r.x + 16.0, r.y, r.w - 16.0 - if value.is_empty() { 4.0 } else { 22.0 }, r.h);
+        let had_focus = self.mem.focus == Some(id);
+        let escape = had_focus && self.input.keys.iter().any(|k| k.key == Key::Escape);
+        let (enter, mut focused) = if cleared {
+            (false, had_focus)
+        } else {
+            let (changed, enter, focused) = self.editar_linha(id, tr, &mut buf, autofocus.then_some(false), false, px);
+            if changed {
+                *value = buf.text().to_string();
+            }
+            (enter, focused)
+        };
+        if cleared || escape {
             value.clear();
-            self.mem.cursor.insert(id, 0);
+            buf = TextBuffer::new(String::new());
             self.mem.focus = Some(id);
+            focused = true;
         }
 
         let rad = r.h / 2.0;
-        if self.mem.focus == Some(id) {
+        if focused {
             self.c.fill(rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, rad + 3.0), &solid(with_alpha(self.theme.accent, 0.45)));
         }
         self.c.fill(rrect(r.x, r.y, r.w, r.h, rad), &solid(rgba(118, 118, 124, 255)));
@@ -3094,22 +3124,15 @@ impl<'a> Ui<'a> {
         self.c.fill_clipped(rrect(r.x, r.y, r.w, 4.0, 0.0), &vgrad(r.y + 1.0, r.y + 4.0, &[(0.0, rgba(0, 0, 0, 55)), (1.0, rgba(0, 0, 0, 0))]), inner());
         icons::magnifier(self.c, r.x + 12.0, r.y + r.h / 2.0, 12.0, rgba(70, 70, 74, 255));
 
-        let tx = r.x + 22.0;
-        let avail = r.w - 22.0 - if value.is_empty() { 8.0 } else { 24.0 };
-        let base = r.y + r.h / 2.0 + 4.5;
-        let px = 12.0;
-        if value.is_empty() {
-            if self.mem.focus != Some(id) {
-                let t = self.fonts.ellipsize(placeholder, px, false, avail);
-                self.fonts.draw(self.c, &t, tx, base, px, false, rgba(150, 150, 154, 255));
-            }
+        if value.is_empty() && !focused {
+            let avail = r.w - 30.0;
+            let base = r.y + r.h / 2.0 + 4.5;
+            let t = self.fonts.ellipsize(placeholder, px, false, avail);
+            self.fonts.draw(self.c, &t, r.x + 22.0, base, px, false, rgba(150, 150, 154, 255));
         } else {
-            // Texto longo: mostra o final (onde se digita).
-            let mut shown: String = value.clone();
-            while self.fonts.measure(&shown, px, false) > avail && !shown.is_empty() {
-                shown.remove(0);
-            }
-            self.fonts.draw(self.c, &shown, tx, base, px, false, ink());
+            self.texto_da_linha(id, tr, &buf, focused, px);
+        }
+        if !value.is_empty() {
             // Botão de limpar: bolinha cinza com "x" branco.
             let (cx, cy) = (clear.x + 7.0, clear.y + 7.0);
             self.c.fill(circle(cx, cy, 6.5), &solid(rgba(150, 150, 156, 255)));
@@ -3120,14 +3143,8 @@ impl<'a> Ui<'a> {
             pb.line_to(cx - 2.5, cy + 2.5);
             self.c.stroke(pb.finish(), &solid(Color::WHITE), 1.4);
         }
-        if self.mem.focus == Some(id) {
-            let cur = (*self.mem.cursor.get(&id).unwrap_or(&0)).min(value.chars().count());
-            let full_w = self.fonts.measure(value, px, false);
-            let before: String = value.chars().take(cur).collect();
-            let off = (full_w - avail).max(0.0);
-            let cx = tx + self.fonts.measure(&before, px, false) - off;
-            self.c.fill_rect(cx.max(tx), r.y + 4.0, 1.0, r.h - 8.0, &solid(ink()));
-        }
+        self.mem.linhas.insert(id, buf);
+        self.mem.linhas_usadas.push(id);
         enter
     }
 
