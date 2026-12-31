@@ -96,6 +96,7 @@ let opts = WindowOptions {
 | `enabled` | `yes` / `no` | Disabled: drawn faded, no clicks. |
 | `tooltip` | text | Shown when the mouse rests on it. |
 | `width`, `height` | see §4 | The size. |
+| `class` | names, separated by spaces | The classes of the `<style>` rules it takes (§11c). |
 | `min-width`, `max-width`, `min-height`, `max-height` | number | Limits for any size mode. |
 | `margin`, `margin-h`, `margin-v`, `margin-top`, `margin-bottom`, `margin-start`, `margin-end`, `margin-left`, `margin-right` | number | Space **outside** the component. The more specific one wins (`margin-top` over `margin-v` over `margin`). |
 | `padding`, `padding-h`, `padding-v`, `padding-top`, … | number | Space **inside** a container, between its edge and its children. |
@@ -445,6 +446,77 @@ Two kinds of rules keep the bar from coming out wrong:
 | A menu called Window without `role="window"` | Glove already has Window: use the role |
 
 `menu_problems()` returns these warnings, each with its node.
+
+## 11c. Style: `<style>` and `class`
+
+Without a style, a screen has the look of glove-ui: the theme of Glove draws every component,
+and the screen changes with the theme. An app with a look of its own (a calculator, a player, a
+game) writes it in a `<style>` right inside `<screen>`, in a small CSS. A rule changes only
+what it says: a component no rule touches keeps the look of glove-ui.
+
+```xml
+<screen title="Calculator" width="300" height="500" padding="0">
+  <style>
+    /* The body and the number. */
+    screen      { background: #1c1d20; }
+    #display    { font-size: 52; color: #f4f4f6; text-align: end; }
+    /* The keys: round, and the operations in the accent of the theme. */
+    button      { font-size: 22; border-radius: 50%; }
+    .digit      { background: #3a3b40; color: #f4f4f6; }
+    .digit:hover  { background: #47484e; }
+    .digit:active { background: #5c5d64; }
+    .op         { background: theme.accent; color: #ffffff; }
+    .op.lit     { background: #ffffff; color: theme.accent; }
+  </style>
+  <constraints width="fill" height="fill">
+    <label id="display" text="0" … />
+    <button id="d7" text="7" class="digit" … />
+    <button id="add" text="+" class="op" … />
+  </constraints>
+</screen>
+```
+
+**Selectors.** A tag (`button`), one or more classes (`.op`, `.op.lit`), an id (`#display`),
+or all of them together (`button.op.lit`); `*` is any component. One state may follow:
+`:hover` (the mouse over it), `:active` (pressed), `:disabled` (`enabled="no"`). Several
+selectors share a rule with commas (`.digit, .fn { … }`). There are no descendants
+(`panel button`): give the component a class.
+
+**Which rule wins.** All the rules that match a component add up. When two set the same
+property, the more specific one wins: an id counts 100, each class or state 10, the tag 1. At
+the same weight, the later one in the file wins. A state takes the rules of the normal state and,
+over them, its own: `.digit:hover` needs to say only what changes.
+
+**Properties.**
+
+| Property | Value | On |
+|---|---|---|
+| `background` | a color; `transparent`; on `screen`, also `metal` (the brushed metal of the classic looks) | screen, label, button |
+| `color` | a color: the letters | label, button |
+| `font-size` | points (`22` or `22px`) | label, button |
+| `font-weight` | `bold`, `normal`, or a number (600 or more is bold) | label, button |
+| `text-align` | `start`, `center`, `end` (`left`, `right` too) | label |
+| `border-radius` | points, or a percent of the smaller side (`50%`: a circle, or a pill on a wide button) | label, button |
+| `border` | the width and the color (`1 #dfe0e4`), or `none` | label, button |
+| `appearance` | `key`: the gel key of the classic calculators (the class `lit` lights it); `lcd`: their liquid crystal display | button; label |
+
+The colors are `#rgb`, `#rrggbb`, `#rrggbbaa`, `white`, `black`, `transparent`, or a color of
+the theme (`theme.accent`, `theme.text`, …, as in §11). The colors of a style are drawn as they
+are: the dark looks do not change them. A screen with a style for one look of Glove is made for
+that look; an app with several looks has a screen for each (the Calculator has
+`classic.gform`, `modern-light.gform` and `modern-dark.gform`) and the code picks the one of
+`ui.theme` (`modern`, `dark`).
+
+A styled label or button takes the size the layout gives it (in `<constraints>`, its `width`
+and `height`). A text wider than it gets smaller until it fits. A label with a `background`
+gets 10 points of space inside, at the start and at the end.
+
+**In the code.** `class` is an attribute like the others: `form.set("add", "class", "op lit")`
+lights the key. Change it only when it changes: every `set` lays the screen out again.
+
+**Errors.** A property the style does not know, a `{` without its `}`, a selector with a
+descendant or an unknown state is an error of the file, at its line. A screen has one `<style>`,
+right inside `<screen>`, and its text is only the CSS.
 
 ## 12. The API (`glove_ui::form::Form`)
 

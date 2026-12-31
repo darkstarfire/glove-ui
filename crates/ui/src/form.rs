@@ -88,6 +88,8 @@ pub const TAGS: &[(&str, &[&str])] = &[
     // submenu), their `<item>`s and `<separator/>`s. The order of the file is the order shown.
     ("menubar", &[]),
     ("menu", &["title", "role"]),
+    // The style of the screen: a small CSS (`formcss`), right inside `<screen>`.
+    ("style", &[]),
     ("item", &["text", "shortcut", "checked"]),
 ];
 
@@ -97,7 +99,7 @@ pub const MENU_TAGS: &[&str] = &["menubar", "menu", "item"];
 /// The common attributes a menu, an item or a separator of a menu take.
 const MENU_COMMON: &[&str] = &["id", "visible", "enabled"];
 
-pub const COMMON: &[&str] = &["id", "visible", "enabled", "tooltip", "width", "height"];
+pub const COMMON: &[&str] = &["id", "visible", "enabled", "tooltip", "width", "height", "class"];
 
 pub const CONTAINERS: &[&str] = &["screen", "column", "row", "grid", "panel", "scroll", "tabs", "tab", "constraints", "stack", "variant", "menubar", "menu"];
 
@@ -215,6 +217,8 @@ pub struct Form {
     active: Vec<usize>,
     /// The `<menubar>` (not among the children of the screen: it is not drawn in the window).
     menubar: Option<usize>,
+    /// The rules of the `<style>` (none: the look of glove-ui).
+    sheet: crate::formcss::Sheet,
 }
 
 /// A janela como a `<tela>` a pede.
@@ -249,6 +253,7 @@ impl glove_layout::build::Source for Src<'_> {
 /// A medida dos componentes para o motor, com as mesmas contas dos widgets do glove-ui.
 struct FormMeasure<'a> {
     nodes: &'a [Node],
+    sheet: &'a crate::formcss::Sheet,
     fonts: &'a glove_paint::Fonts,
     drawn: &'a HashMap<usize, (f32, f32)>,
 }
@@ -260,8 +265,15 @@ impl glove_layout::Measure for FormMeasure<'_> {
         let fixed_w = n.num("width");
         let label = |px: f32, bold: bool| (self.fonts.measure(text, px, bold).ceil(), (px * 1.35).ceil());
         let drawn_h = |d: f32| self.drawn.get(&i).map_or(d, |s| s.1);
+        let st = node_style(self.sheet, n, crate::formcss::State::Normal);
+        let st_px = st.get("font-size").and_then(|v| crate::formcss::px(v));
+        let st_bold = st.get("font-weight").map(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
         match n.tag.as_str() {
-            "label" => label(n.num("size").unwrap_or(13.0), n.yes("bold", false)),
+            "label" => label(st_px.or(n.num("size")).unwrap_or(13.0), st_bold.unwrap_or(n.yes("bold", false))),
+            "button" if !st.is_empty() => {
+                let px = st_px.unwrap_or(13.0);
+                ((self.fonts.measure(text, px, st_bold.unwrap_or(false)) + 28.0).ceil(), (px * 1.9).max(22.0).ceil())
+            }
             "title" => label(13.0, true),
             "small" => label(11.0, false),
             "paragraph" => {
@@ -300,8 +312,9 @@ impl glove_layout::Measure for FormMeasure<'_> {
 
     fn baseline(&mut self, i: usize, h: f32) -> f32 {
         let n = &self.nodes[i];
+        let st = node_style(self.sheet, n, crate::formcss::State::Normal);
         match n.tag.as_str() {
-            "label" => n.num("size").unwrap_or(13.0),
+            "label" => st.get("font-size").and_then(|v| crate::formcss::px(v)).or(n.num("size")).unwrap_or(13.0),
             "title" => 13.0,
             "small" => 11.0,
             "paragraph" => 12.0,
@@ -340,6 +353,7 @@ impl Form {
             base: Vec::new(),
             active: Vec::new(),
             menubar: None,
+            sheet: crate::formcss::Sheet::default(),
         };
         let root = doc.root_element();
         if glove_layout::vocab::tag(root.tag_name().name()) != "screen" {
@@ -415,6 +429,8 @@ impl Form {
             "menubar" if self.menubar.is_some() => return Err(err("a screen has one <menubar>".into())),
             "menu" if !matches!(ptag.as_str(), "menubar" | "menu") => return Err(err("<menu> goes inside <menubar> (or inside another <menu>, as a submenu)".into())),
             "item" if ptag != "menu" => return Err(err("<item> goes inside a <menu> of the <menubar>".into())),
+            "style" if ptag != "screen" => return Err(err("<style> goes right inside <screen>".into())),
+            "style" if !self.sheet.is_empty() => return Err(err("a screen has one <style>".into())),
             _ if ptag == "menubar" && tag != "menu" => return Err(err(format!("only <menu> goes in <menubar>, not <{tag}>"))),
             _ if ptag == "menu" && !matches!(tag.as_str(), "menu" | "item" | "separator") => return Err(err(format!("a <menu> takes <item>, <menu> and <separator/>, not <{tag}>"))),
             _ => {}
@@ -425,6 +441,16 @@ impl Form {
             if self.ids.insert(id.clone(), idx).is_some() {
                 return Err(err(format!("o id \"{id}\" aparece duas vezes")));
             }
+        }
+        if tag == "style" {
+            // Its text is the CSS (the line of an error is the line of the file).
+            let css: String = n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+            let first = n.children().find(|c| c.is_text()).map_or(p.row, |c| doc.text_pos_at(c.range().start).row);
+            if n.children().any(|c| c.is_element()) {
+                return Err(err("<style> takes the CSS as its text, not components".into()));
+            }
+            self.sheet = crate::formcss::Sheet::parse(&css).map_err(|e| FormError { line: first + e.line - 1, col: 1, msg: e.msg })?;
+            return Ok(idx);
         }
         let container = CONTAINERS.contains(&tag.as_str());
         let mut kids = Vec::new();
@@ -450,6 +476,7 @@ impl Form {
                     self.variants.push(k);
                 } else if self.nodes[k].tag == "menubar" {
                     self.menubar = Some(k);
+                } else if self.nodes[k].tag == "style" {
                 } else {
                     kids.push(k);
                 }
@@ -688,6 +715,19 @@ impl Form {
         self.top_y = y;
         let w = ui.available_width();
         let spacing = self.nodes[0].num("spacing");
+        // The background of the screen, as its style says.
+        let bg = node_style(&self.sheet, &self.nodes[0], crate::formcss::State::Normal).get("background").cloned();
+        if let Some(bg) = bg {
+            let full_h = self.fill_h.unwrap_or(ui.c.h - y);
+            let remap = std::mem::replace(&mut ui.c.dark_remap, false);
+            if bg.trim() == "metal" {
+                let (t, b) = (ui.theme.metal_top, ui.theme.metal_bottom);
+                ui.c.brushed_metal(x, y, w, full_h, t, b);
+            } else if let Some(c) = color_of(ui, &bg) {
+                ui.c.fill_rect(x, y, w, full_h, &glove_paint::draw::solid(c));
+            }
+            ui.c.dark_remap = remap;
+        }
         let r = Rect::new(x + pad, y + pad, (w - 2.0 * pad).max(0.0), 0.0);
         let (_, h) = ui.area_size(r, |ui| {
             if let Some(s) = spacing {
@@ -748,7 +788,7 @@ impl Form {
             Some("wrap") => f32::NAN,
             _ => self.width(ui, n, avail),
         });
-        let mut m = FormMeasure { nodes: &self.nodes, fonts: ui.fonts, drawn: &self.drawn };
+        let mut m = FormMeasure { nodes: &self.nodes, sheet: &self.sheet, fonts: ui.fonts, drawn: &self.drawn };
         let w = if w.is_nan() { self.engine.measure(i, avail, &mut m).0.min(avail) } else { w };
         let h = match fh {
             Some(h) => h,
@@ -956,6 +996,10 @@ impl Form {
                 return changed.then_some(EventKind::Changed);
             }
             "tab" => self.children(ui, i),
+            "label" if !node_style(&self.sheet, n, crate::formcss::State::Normal).is_empty() => {
+                let st = node_style(&self.sheet, n, crate::formcss::State::Normal);
+                self.styled_label(ui, i, &text, &st);
+            }
             "label" => {
                 let color = n.get("color").and_then(|c| color_of(ui, c));
                 let px = n.num("size");
@@ -976,6 +1020,9 @@ impl Form {
                 None => ui.small(&text),
             },
             "paragraph" => ui.paragraph(&text),
+            "button" if !node_style(&self.sheet, n, crate::formcss::State::Normal).is_empty() => {
+                return self.styled_button(ui, i, &text).then_some(EventKind::Clicked);
+            }
             "button" => {
                 let default = n.yes("default", false);
                 let clicked = match self.force {
@@ -1050,6 +1097,123 @@ impl Form {
     }
 }
 
+/// The style of a node in a state (empty: no rule, the look of glove-ui).
+fn node_style(sheet: &crate::formcss::Sheet, n: &Node, state: crate::formcss::State) -> crate::formcss::Style {
+    if sheet.is_empty() {
+        return Default::default();
+    }
+    let classes: Vec<&str> = n.get("class").unwrap_or("").split_whitespace().collect();
+    sheet.style(&n.tag, n.get("id"), &classes, state)
+}
+
+impl Form {
+    /// The size the engine gave the node, or its own (`w`, `h`), at the cursor.
+    fn styled_rect(&self, ui: &mut Ui, w: f32, h: f32) -> Rect {
+        let (w, h) = self.force.unwrap_or((w, h));
+        ui.alloc(w, h)
+    }
+
+    /// A label as the style says: its background, the size and color of the letter, the side
+    /// of the text, and the LCD of the classic calculators (`appearance: lcd`). A text wider
+    /// than the label gets smaller until it fits.
+    fn styled_label(&mut self, ui: &mut Ui, i: usize, text: &str, st: &crate::formcss::Style) {
+        let n = &self.nodes[i];
+        let px0 = st.get("font-size").and_then(|v| crate::formcss::px(v)).or(n.num("size")).unwrap_or(13.0);
+        let bold = st.get("font-weight").map(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600)).unwrap_or(n.yes("bold", false));
+        let w0 = ui.fonts.measure(text, px0, bold).ceil();
+        let r = self.styled_rect(ui, w0, (px0 * 1.35).ceil());
+        let remap = std::mem::replace(&mut ui.c.dark_remap, false);
+        let radius = radius_of(st, r);
+        let lcd = st.get("appearance").is_some_and(|a| a == "lcd");
+        if lcd {
+            // The display of the classic calculators: sunk into the metal, a liquid crystal.
+            use glove_paint::draw::{rgba, rrect, solid, vgrad};
+            ui.c.fill(rrect(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0, 3.0), &vgrad(r.y, r.y + r.h, &[(0.0, rgba(110, 112, 104, 255)), (1.0, rgba(235, 235, 230, 255))]));
+            let face = st.get("background").and_then(|b| color_of(ui, b)).unwrap_or(rgba(236, 242, 200, 255));
+            ui.c.fill(rrect(r.x, r.y, r.w, r.h, 2.0), &solid(face));
+            ui.c.fill(rrect(r.x, r.y, r.w, 4.0, 2.0), &vgrad(r.y, r.y + 4.0, &[(0.0, rgba(0, 0, 0, 45)), (1.0, rgba(0, 0, 0, 0))]));
+        } else if let Some(bg) = st.get("background").and_then(|b| color_of(ui, b)) {
+            ui.c.fill(glove_paint::draw::rrect(r.x, r.y, r.w, r.h, radius), &glove_paint::draw::solid(bg));
+        }
+        if let Some((bw, bc)) = border_of(ui, st) {
+            ui.c.stroke(glove_paint::draw::rrect(r.x + bw / 2.0, r.y + bw / 2.0, r.w - bw, r.h - bw, (radius - bw / 2.0).max(0.0)), &glove_paint::draw::solid(bc), bw);
+        }
+        let pad = if lcd || st.contains_key("background") { 10.0 } else { 0.0 };
+        let mut px = px0;
+        while ui.fonts.measure(text, px, bold) > r.w - 2.0 * pad && px > px0 * 0.4 && px > 8.0 {
+            px -= 1.0;
+        }
+        let tw = ui.fonts.measure(text, px, bold);
+        let color = st.get("color").and_then(|c| color_of(ui, c)).unwrap_or(if lcd { glove_paint::draw::rgba(25, 30, 20, 255) } else { ui.theme.text });
+        let x = match st.get("text-align").map(String::as_str) {
+            Some("end" | "right") => r.x + r.w - pad - tw,
+            Some("center") => r.x + (r.w - tw) / 2.0,
+            _ => r.x + pad,
+        };
+        // In the middle of its height (the engine may give it more than the letter needs).
+        let base = r.y + r.h / 2.0 + px * 0.36;
+        ui.fonts.draw(ui.c, text, x, base, px, bold, color);
+        ui.c.dark_remap = remap;
+    }
+
+    /// A button as the style says (`appearance: key`, the key of the classic calculators).
+    fn styled_button(&mut self, ui: &mut Ui, i: usize, text: &str) -> bool {
+        use crate::formcss::State;
+        let n = &self.nodes[i];
+        let normal = node_style(&self.sheet, n, State::Normal);
+        let px = normal.get("font-size").and_then(|v| crate::formcss::px(v)).unwrap_or(13.0);
+        let bold = normal.get("font-weight").is_some_and(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600));
+        let w0 = (ui.fonts.measure(text, px, bold) + 28.0).ceil();
+        let r = self.styled_rect(ui, w0, (px * 1.9).max(22.0).ceil());
+        let classes: Vec<&str> = n.get("class").unwrap_or("").split_whitespace().collect();
+        if normal.get("appearance").is_some_and(|a| a == "key") {
+            return ui.key_button(r, text, px, classes.contains(&"lit"));
+        }
+        let disabled = !n.yes("enabled", true);
+        let look = |ui: &Ui, st: &crate::formcss::Style| crate::KeyLook {
+            background: st.get("background").and_then(|b| color_of(ui, b)),
+            color: st.get("color").and_then(|c| color_of(ui, c)).unwrap_or(ui.theme.text),
+            radius: radius_of(st, r),
+            border: border_of(ui, st),
+            px: st.get("font-size").and_then(|v| crate::formcss::px(v)).unwrap_or(px),
+            bold: st.get("font-weight").map(|v| v == "bold" || v.parse::<u32>().is_ok_and(|w| w >= 600)).unwrap_or(bold),
+        };
+        let looks = if disabled {
+            let d = look(ui, &node_style(&self.sheet, n, State::Disabled));
+            [d, d, d]
+        } else {
+            [look(ui, &normal), look(ui, &node_style(&self.sheet, n, State::Hover)), look(ui, &node_style(&self.sheet, n, State::Active))]
+        };
+        ui.styled_button(r, text, &looks)
+    }
+}
+
+/// `border-radius`: points, or a percent of the smaller side (`50%`: a circle, a pill).
+fn radius_of(st: &crate::formcss::Style, r: Rect) -> f32 {
+    match st.get("border-radius").map(|v| v.trim()) {
+        Some(v) if v.ends_with('%') => v[..v.len() - 1].trim().parse::<f32>().map_or(0.0, |p| r.w.min(r.h) * p / 100.0),
+        Some(v) => crate::formcss::px(v).unwrap_or(0.0),
+        None => 0.0,
+    }
+}
+
+/// `border: 1 #cccccc` (the width, then the color), `border: none`.
+fn border_of(ui: &Ui, st: &crate::formcss::Style) -> Option<(f32, Color)> {
+    let v = st.get("border")?;
+    if v.trim() == "none" {
+        return None;
+    }
+    let mut w = 1.0;
+    let mut c = None;
+    for part in v.split_whitespace() {
+        match crate::formcss::px(part) {
+            Some(n) => w = n,
+            None => c = color_of(ui, part),
+        }
+    }
+    Some((w, c?))
+}
+
 /// Uma cor do `.gform`: uma variável do tema (`tema.acento`, `tema.texto`, `tema.texto-apagado`)
 /// ou `#rrggbb`.
 fn color_of(ui: &Ui, s: &str) -> Option<Color> {
@@ -1059,13 +1223,18 @@ fn color_of(ui: &Ui, s: &str) -> Option<Color> {
         "theme.text" => Some(t.text),
         "theme.text-dim" => Some(t.text_dim),
         "theme.separator" => Some(t.separator),
+        "white" => Some(Color::WHITE),
+        "black" => Some(Color::BLACK),
+        "transparent" => Some(Color::TRANSPARENT),
         h => {
             let h = h.strip_prefix('#')?;
-            if h.len() != 6 {
-                return None;
-            }
             let v = u32::from_str_radix(h, 16).ok()?;
-            Some(Color::from_rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255))
+            match h.len() {
+                3 => Some(Color::from_rgba8(((v >> 8) & 15) as u8 * 17, ((v >> 4) & 15) as u8 * 17, (v & 15) as u8 * 17, 255)),
+                6 => Some(Color::from_rgba8((v >> 16) as u8, (v >> 8) as u8, v as u8, 255)),
+                8 => Some(Color::from_rgba8((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8)),
+                _ => None,
+            }
         }
     }
 }
@@ -1642,6 +1811,23 @@ mod menu_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_style_of_a_screen() {
+        let src = "<screen>\n  <style>\n    .op { background: #ff9f0a; border-radius: 50%; }\n    .op.lit { background: white; }\n  </style>\n  <button id=\"add\" text=\"+\" class=\"op\"/>\n</screen>";
+        let mut f = Form::parse(src).unwrap();
+        let n = &f.nodes[f.ids["add"]];
+        assert_eq!(node_style(&f.sheet, n, crate::formcss::State::Normal)["background"], "#ff9f0a");
+        f.set("add", "class", "op lit");
+        let n = &f.nodes[f.ids["add"]];
+        assert_eq!(node_style(&f.sheet, n, crate::formcss::State::Normal)["background"], "white");
+        // The <style> is not a child of the screen (it is not drawn).
+        assert!(f.nodes[0].children.iter().all(|&k| f.nodes[k].tag != "style"));
+        // An error of the CSS is at its line of the file.
+        let e = Form::parse("<screen>\n  <style>\n    .op {\n      colour: red;\n    }\n  </style>\n</screen>").err().unwrap();
+        assert_eq!(e.line, 4, "{e}");
+        assert!(Form::parse("<screen><column><style>a{}</style></column></screen>").is_err());
+    }
 
     const CADASTRO: &str = r#"<tela titulo="Cadastro">
   <!-- os dados -->

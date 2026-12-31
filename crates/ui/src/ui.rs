@@ -300,6 +300,17 @@ pub enum TabAction {
 /// Altura da faixa de abas.
 pub const TAB_STRIP_H: f32 = 24.0;
 
+/// The look of a button in one state, as the style of a screen says (`Ui::styled_button`).
+#[derive(Clone, Copy, Debug)]
+pub struct KeyLook {
+    pub background: Option<Color>,
+    pub color: Color,
+    pub radius: f32,
+    pub border: Option<(f32, Color)>,
+    pub px: f32,
+    pub bold: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Response {
     pub hover: bool,
@@ -2181,6 +2192,31 @@ impl<'a> Ui<'a> {
         let tw = self.fonts.measure(t, px, false);
         self.fonts.draw(self.c, t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 + px * 0.36, px, false, rgba(25, 25, 25, 255));
         clicked
+    }
+
+    /// A button as the style of a screen draws it (`.gform` `<style>`): the look of each state
+    /// (`[normal, hover, active]`). The colors are drawn as they are (the dark mode does not
+    /// change them: the style already says the colors of each theme).
+    pub fn styled_button(&mut self, r: Rect, t: &str, looks: &[KeyLook; 3]) -> bool {
+        let id = self.next_id();
+        let (hover, down, clicked) = self.interact(id, r);
+        let l = if down { &looks[2] } else if hover { &looks[1] } else { &looks[0] };
+        let remap = std::mem::replace(&mut self.c.dark_remap, false);
+        let rad = l.radius.min(r.w.min(r.h) / 2.0);
+        if let Some(bg) = l.background {
+            self.c.fill(rrect(r.x, r.y, r.w, r.h, rad), &solid(bg));
+        }
+        if let Some((w, c)) = l.border {
+            self.c.stroke(rrect(r.x + w / 2.0, r.y + w / 2.0, r.w - w, r.h - w, (rad - w / 2.0).max(0.0)), &solid(c), w);
+        }
+        let mut px = l.px;
+        while self.fonts.measure(t, px, l.bold) > r.w - 8.0 && px > 8.0 {
+            px -= 1.0;
+        }
+        let tw = self.fonts.measure(t, px, l.bold);
+        self.fonts.draw(self.c, t, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 + px * 0.36, px, l.bold, l.color);
+        self.c.dark_remap = remap;
+        clicked && !self.dimmed
     }
 
     pub fn gel_button(&mut self, r: Rect, t: &str, base: Color, px: f32, lit: bool) -> bool {
