@@ -24,7 +24,7 @@
 //! chamaria. Sem estilo nenhum, tudo fica com a cara do Glove e segue o tema do usuário.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{Rect, TextBuffer, Ui};
 use glove_paint::Color;
@@ -88,8 +88,9 @@ pub const TAGS: &[(&str, &[&str])] = &[
     // submenu), their `<item>`s and `<separator/>`s. The order of the file is the order shown.
     ("menubar", &[]),
     ("menu", &["title", "role"]),
-    // The style of the screen: a small CSS (`formcss`), right inside `<screen>`.
-    ("style", &[]),
+    // The style of the screen: a small CSS (`formcss`), right inside `<screen>`: in a file of
+    // its own (`src`, from the folder of the screen) or as the text of the tag.
+    ("style", &["src"]),
     ("item", &["text", "shortcut", "checked"]),
 ];
 
@@ -217,8 +218,14 @@ pub struct Form {
     active: Vec<usize>,
     /// The `<menubar>` (not among the children of the screen: it is not drawn in the window).
     menubar: Option<usize>,
-    /// The rules of the `<style>` (none: the look of glove-ui).
+    /// The rules of the `<style>`s (none: the look of glove-ui).
     sheet: crate::formcss::Sheet,
+    /// Where the `src` of a `<style>` is looked for: the folder of the screen, and the files
+    /// the program carries inside (`parse_with`), by the `src` as written.
+    style_dir: Option<PathBuf>,
+    style_built_in: Vec<(String, String)>,
+    /// The style files read (the designer reads the screen again when one changes).
+    style_files: Vec<PathBuf>,
 }
 
 /// A janela como a `<tela>` a pede.
@@ -325,8 +332,33 @@ impl glove_layout::Measure for FormMeasure<'_> {
 }
 
 impl Form {
-    /// Lê uma tela do texto de um `.gform`.
+    /// Lê uma tela do texto de um `.gform`. A `<style src>` of it is looked for from the
+    /// current folder: with the text of a file, `parse_in` (its folder) or `load`.
     pub fn parse(src: &str) -> Result<Form, FormError> {
+        Form::parse_full(src, None, &[])
+    }
+
+    /// The screen of the text of a `.gform` that is in `dir` (its `<style src>` are from there).
+    pub fn parse_in(src: &str, dir: Option<&Path>) -> Result<Form, FormError> {
+        Form::parse_full(src, dir, &[])
+    }
+
+    /// The screen of a text the program carries inside, with its style files: `(src, css)`,
+    /// the `src` as the `<style>` writes it.
+    ///
+    /// ```ignore
+    /// Form::parse_with(include_str!("../screens/main.gform"), &[("../styles/main.css", include_str!("../styles/main.css"))])
+    /// ```
+    pub fn parse_with(src: &str, styles: &[(&str, &str)]) -> Result<Form, FormError> {
+        Form::parse_full(src, None, styles)
+    }
+
+    /// The style files the screen read (`<style src>`), to watch them.
+    pub fn style_files(&self) -> &[PathBuf] {
+        &self.style_files
+    }
+
+    fn parse_full(src: &str, dir: Option<&Path>, built_in: &[(&str, &str)]) -> Result<Form, FormError> {
         let doc = roxmltree::Document::parse(src).map_err(|e| {
             let p = e.pos();
             FormError { line: p.row, col: p.col, msg: e.to_string() }
@@ -354,6 +386,9 @@ impl Form {
             active: Vec::new(),
             menubar: None,
             sheet: crate::formcss::Sheet::default(),
+            style_dir: dir.map(Path::to_path_buf),
+            style_built_in: built_in.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            style_files: Vec::new(),
         };
         let root = doc.root_element();
         if glove_layout::vocab::tag(root.tag_name().name()) != "screen" {
@@ -380,7 +415,7 @@ impl Form {
     /// Lê uma tela de um arquivo `.gform`.
     pub fn load(path: impl AsRef<Path>) -> Result<Form, FormError> {
         let src = std::fs::read_to_string(path.as_ref()).map_err(|e| FormError { line: 0, col: 0, msg: format!("{}: {e}", path.as_ref().display()) })?;
-        Form::parse(&src)
+        Form::parse_in(&src, Some(path.as_ref().parent().unwrap_or(Path::new("."))))
     }
 
     fn read(&mut self, doc: &roxmltree::Document, n: roxmltree::Node, parent: Option<usize>, src: &str) -> Result<usize, FormError> {
@@ -430,7 +465,6 @@ impl Form {
             "menu" if !matches!(ptag.as_str(), "menubar" | "menu") => return Err(err("<menu> goes inside <menubar> (or inside another <menu>, as a submenu)".into())),
             "item" if ptag != "menu" => return Err(err("<item> goes inside a <menu> of the <menubar>".into())),
             "style" if ptag != "screen" => return Err(err("<style> goes right inside <screen>".into())),
-            "style" if !self.sheet.is_empty() => return Err(err("a screen has one <style>".into())),
             _ if ptag == "menubar" && tag != "menu" => return Err(err(format!("only <menu> goes in <menubar>, not <{tag}>"))),
             _ if ptag == "menu" && !matches!(tag.as_str(), "menu" | "item" | "separator") => return Err(err(format!("a <menu> takes <item>, <menu> and <separator/>, not <{tag}>"))),
             _ => {}
@@ -443,13 +477,33 @@ impl Form {
             }
         }
         if tag == "style" {
-            // Its text is the CSS (the line of an error is the line of the file).
-            let css: String = n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
-            let first = n.children().find(|c| c.is_text()).map_or(p.row, |c| doc.text_pos_at(c.range().start).row);
             if n.children().any(|c| c.is_element()) {
                 return Err(err("<style> takes the CSS as its text, not components".into()));
             }
-            self.sheet = crate::formcss::Sheet::parse(&css).map_err(|e| FormError { line: first + e.line - 1, col: 1, msg: e.msg })?;
+            let text: String = n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect();
+            let sheet = match self.nodes[idx].get("src").map(str::to_string) {
+                Some(file) => {
+                    if !text.trim().is_empty() {
+                        return Err(err("<style src> takes its CSS from the file: the tag stays empty".into()));
+                    }
+                    let css = if let Some((_, c)) = self.style_built_in.iter().find(|(k, _)| *k == file) {
+                        c.clone()
+                    } else {
+                        let path = self.style_dir.clone().unwrap_or_default().join(&file);
+                        let css = std::fs::read_to_string(&path).map_err(|e| err(format!("the style \"{file}\" ({}): {e}", path.display())))?;
+                        self.style_files.push(path);
+                        css
+                    };
+                    // An error of the file: its name and its line, at the <style> of the screen.
+                    crate::formcss::Sheet::parse(&css).map_err(|e| err(format!("{file}:{}: {}", e.line, e.msg)))?
+                }
+                None => {
+                    // The text is the CSS (the line of an error is the line of the screen).
+                    let first = n.children().find(|c| c.is_text()).map_or(p.row, |c| doc.text_pos_at(c.range().start).row);
+                    crate::formcss::Sheet::parse(&text).map_err(|e| FormError { line: first + e.line - 1, col: 1, msg: e.msg })?
+                }
+            };
+            self.sheet.extend(sheet);
             return Ok(idx);
         }
         let container = CONTAINERS.contains(&tag.as_str());
@@ -1811,6 +1865,36 @@ mod menu_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_style_in_files_of_its_own() {
+        let d = std::env::temp_dir().join(format!("gform-css-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("screens")).unwrap();
+        std::fs::create_dir_all(d.join("styles")).unwrap();
+        std::fs::write(d.join("styles/common.css"), ".op { background: #111; color: #fff; }").unwrap();
+        std::fs::write(d.join("styles/dark.css"), ".op { background: #222; }").unwrap();
+        let src = "<screen>\n  <style src=\"../styles/common.css\"/>\n  <style src=\"../styles/dark.css\"/>\n  <button id=\"a\" class=\"op\"/>\n</screen>";
+        std::fs::write(d.join("screens/main.gform"), src).unwrap();
+        let f = Form::load(d.join("screens/main.gform")).unwrap();
+        let st = node_style(&f.sheet, &f.nodes[f.ids["a"]], crate::formcss::State::Normal);
+        // The later file wins at the same weight; the rest of the first one stays.
+        assert_eq!((st["background"].as_str(), st["color"].as_str()), ("#222", "#fff"));
+        assert_eq!(f.style_files().len(), 2);
+        // Built into the program: by the src as written, no file read.
+        let f = Form::parse_with(src, &[("../styles/common.css", ".op { color: red; }"), ("../styles/dark.css", "")]).unwrap();
+        assert_eq!(node_style(&f.sheet, &f.nodes[f.ids["a"]], crate::formcss::State::Normal)["color"], "red");
+        assert!(f.style_files().is_empty());
+        // An error of the file says the file and its line, at the line of its <style>.
+        std::fs::write(d.join("styles/dark.css"), "\n.op { colour: red; }").unwrap();
+        let e = Form::load(d.join("screens/main.gform")).err().unwrap();
+        assert_eq!(e.line, 3);
+        assert!(e.msg.starts_with("../styles/dark.css:2:"), "{}", e.msg);
+        // A missing file, and a <style src> with CSS inside too.
+        assert!(Form::parse_in("<screen><style src=\"no.css\"/></screen>", Some(&d)).is_err());
+        std::fs::write(d.join("x.css"), "").unwrap();
+        assert!(Form::parse_in("<screen><style src=\"x.css\">a{}</style></screen>", Some(&d)).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn the_style_of_a_screen() {

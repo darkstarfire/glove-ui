@@ -250,6 +250,9 @@ pub struct Studio {
     /// and the selection they were opened for (they follow it).
     menu_open: Vec<usize>,
     menu_seen: Option<Option<usize>>,
+    /// The folder of the screen (for its `<style src>`) and the style files read, with their time.
+    dir: Option<std::path::PathBuf>,
+    style_seen: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
 }
 
 impl Default for Studio {
@@ -417,11 +420,31 @@ impl Studio {
             offset_new: false,
             menu_open: Vec::new(),
             menu_seen: None,
+            dir: None,
+            style_seen: Vec::new(),
         }
+    }
+
+    /// The folder of the screen: its `<style src>` are read from there. None: a screen not
+    /// saved yet (its style files are looked for from the current folder).
+    pub fn set_dir(&mut self, dir: Option<&std::path::Path>) {
+        let dir = dir.map(std::path::Path::to_path_buf);
+        if dir != self.dir {
+            self.dir = dir;
+            self.reparse();
+        }
+    }
+
+    /// A style file of the screen changed (in the editor or outside): the screen is read again.
+    fn styles_changed(&self) -> bool {
+        self.style_seen.iter().any(|(p, t)| std::fs::metadata(p).and_then(|m| m.modified()).ok() != *t)
     }
 
     /// The text changed (an undo, the code editor, the disk): it is read again.
     pub fn sync(&mut self, src: &str) {
+        if src == self.src && self.styles_changed() {
+            self.reparse();
+        }
         if src != self.src || (self.form.is_none() && self.error.is_none()) {
             self.src = src.to_string();
             self.reparse();
@@ -432,7 +455,13 @@ impl Studio {
     }
 
     fn reparse(&mut self) {
-        match Form::parse(&self.src) {
+        let parsed = Form::parse_in(&self.src, self.dir.as_deref());
+        self.style_seen = match &parsed {
+            Ok(f) => f.style_files().iter().map(|p| (p.clone(), std::fs::metadata(p).and_then(|m| m.modified()).ok())).collect(),
+            // A wrong style file: watched too, so fixing it brings the screen back.
+            Err(_) => self.style_seen.clone(),
+        };
+        match parsed {
             Ok(mut f) => {
                 f.set_design(!self.testing);
                 f.set_rtl(self.rtl);
@@ -545,7 +574,7 @@ impl Studio {
         let mut text = e.text;
         let mut start = e.start;
         if parent_is_constraint && !matches!(tag, "guide-v" | "guide-h" | "barrier" | "flow") {
-            if let (Ok(nf), Some(c)) = (Form::parse(&text), content) {
+            if let (Ok(nf), Some(c)) = (Form::parse_in(&text, self.dir.as_deref()), content) {
                 if let Some(i) = nf.nodes().iter().position(|n| n.start == start) {
                     let (x, y) = at.unwrap_or((c.x + 16.0, c.y + 16.0));
                     let mx = (x - c.x).max(0.0).round();
@@ -566,7 +595,7 @@ impl Studio {
         starts.sort_unstable_by(|a, b| b.cmp(a));
         let mut text = self.src.clone();
         for st in starts {
-            let Ok(f) = Form::parse(&text) else { break };
+            let Ok(f) = Form::parse_in(&text, self.dir.as_deref()) else { break };
             let Some(k) = f.nodes().iter().position(|n| n.start == st) else { continue };
             if let Some(t) = edit::remove(&text, &f, k) {
                 text = t;
@@ -611,7 +640,7 @@ impl Studio {
         let in_c = f.nodes()[drop.parent].tag == "constraints";
         let e = edit::insert(&self.src, f, drop, &snippet);
         // Not every part goes everywhere (an item outside a menu, a button in a menu).
-        if let Err(err) = Form::parse(&e.text) {
+        if let Err(err) = Form::parse_in(&e.text, self.dir.as_deref()) {
             self.notice = Some(tr!("Não cabe aqui: {}", err.msg).to_string());
             return;
         }
@@ -1160,7 +1189,7 @@ impl Studio {
             })
             .collect();
         let t1 = if ch.is_empty() { self.src.clone() } else { edit::set_many(&self.src, f, &ch) };
-        let Ok(f1) = Form::parse(&t1) else { return };
+        let Ok(f1) = Form::parse_in(&t1, self.dir.as_deref()) else { return };
         let narrow = f1.variants().0.iter().copied().find(|&v| f1.nodes()[v].attr("max-width") == Some("599") && f1.nodes()[v].attr("min-width").is_none());
         let text = match narrow {
             Some(v) => {
@@ -1180,7 +1209,7 @@ impl Studio {
                 format!("{head}{block}{}", &t1[at..])
             }
         };
-        if Form::parse(&text).is_err() {
+        if Form::parse_in(&text, self.dir.as_deref()).is_err() {
             self.notice = Some(tr!("Não deu para escrever a variante: confira o XML.").to_string());
             return;
         }
@@ -1261,7 +1290,7 @@ impl Studio {
             }
         }
         let t1 = if ch.is_empty() { self.src.clone() } else { edit::set_many(&self.src, f, &ch) };
-        let Ok(f1) = Form::parse(&t1) else { return };
+        let Ok(f1) = Form::parse_in(&t1, self.dir.as_deref()) else { return };
         let (a, b) = (f1.nodes()[order[0]].start, f1.nodes()[*order.last().unwrap()].end);
         let ls = t1[..a].rfind('\n').map_or(0, |k| k + 1);
         let indent: String = t1[ls..a].chars().take_while(|c| *c == ' ' || *c == '\t').collect();

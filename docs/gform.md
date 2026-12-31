@@ -451,23 +451,19 @@ Two kinds of rules keep the bar from coming out wrong:
 
 Without a style, a screen has the look of glove-ui: the theme of Glove draws every component,
 and the screen changes with the theme. An app with a look of its own (a calculator, a player, a
-game) writes it in a `<style>` right inside `<screen>`, in a small CSS. A rule changes only
-what it says: a component no rule touches keeps the look of glove-ui.
+game) writes it in a style file, a small CSS, beside its screens. The screen says where the
+things are; the style says how they look. A rule changes only what it says: a component no rule
+touches keeps the look of glove-ui.
+
+```
+my-app/
+  screens/main.gform
+  styles/main.css
+```
 
 ```xml
 <screen title="Calculator" width="300" height="500" padding="0">
-  <style>
-    /* The body and the number. */
-    screen      { background: #1c1d20; }
-    #display    { font-size: 52; color: #f4f4f6; text-align: end; }
-    /* The keys: round, and the operations in the accent of the theme. */
-    button      { font-size: 22; border-radius: 50%; }
-    .digit      { background: #3a3b40; color: #f4f4f6; }
-    .digit:hover  { background: #47484e; }
-    .digit:active { background: #5c5d64; }
-    .op         { background: theme.accent; color: #ffffff; }
-    .op.lit     { background: #ffffff; color: theme.accent; }
-  </style>
+  <style src="../styles/main.css"/>
   <constraints width="fill" height="fill">
     <label id="display" text="0" … />
     <button id="d7" text="7" class="digit" … />
@@ -475,6 +471,40 @@ what it says: a component no rule touches keeps the look of glove-ui.
   </constraints>
 </screen>
 ```
+
+```css
+/* styles/main.css: the body and the number. */
+screen      { background: #1c1d20; }
+#display    { font-size: 52; color: #f4f4f6; text-align: end; }
+/* The keys: round, and the operations in the accent of the theme. */
+button      { font-size: 22; border-radius: 50%; }
+.digit      { background: #3a3b40; color: #f4f4f6; }
+.digit:hover  { background: #47484e; }
+.digit:active { background: #5c5d64; }
+.op         { background: theme.accent; color: #ffffff; }
+.op.lit     { background: #ffffff; color: theme.accent; }
+```
+
+**`<style>`.** It goes right inside `<screen>` and is not drawn. `src` is the file, from the
+folder of the screen. A screen may have several: they add up in their order (a later file wins
+at the same weight), so a `common.css` of the app and a file of each screen work together. A
+`<style>` without `src` takes the CSS as its text, for a rule or two:
+`<style>.op { color: red; }</style>`.
+
+**Where the file is found.** `Form::load(path)` reads the `src` from the folder of the screen,
+and so do the designer of Glove Forms and Glove Code (and they draw the screen again when the
+style file changes, in the editor or outside). `Form::parse_in(text, dir)` does the same for a
+text whose folder is known. An installed program, which carries its screens inside, gives the
+files too:
+
+```rust
+Form::parse_with(
+    include_str!("../screens/main.gform"),
+    &[("../styles/main.css", include_str!("../styles/main.css"))],
+)
+```
+
+The name is the `src` as the screen writes it. `form.style_files()` lists the files read.
 
 **Selectors.** A tag (`button`), one or more classes (`.op`, `.op.lit`), an id (`#display`),
 or all of them together (`button.op.lit`); `*` is any component. One state may follow:
@@ -515,8 +545,10 @@ gets 10 points of space inside, at the start and at the end.
 lights the key. Change it only when it changes: every `set` lays the screen out again.
 
 **Errors.** A property the style does not know, a `{` without its `}`, a selector with a
-descendant or an unknown state is an error of the file, at its line. A screen has one `<style>`,
-right inside `<screen>`, and its text is only the CSS.
+descendant or an unknown state is an error of the screen. With a file, the message starts
+with its name and line (`../styles/main.css:4: unknown property "colour"`) and the error is at
+the line of its `<style>`; a missing file is an error too. A `<style src>` stays empty: its CSS
+is in the file. `<style>` goes right inside `<screen>`.
 
 ## 12. The API (`glove_ui::form::Form`)
 

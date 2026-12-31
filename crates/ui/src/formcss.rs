@@ -121,6 +121,11 @@ impl Sheet {
         Ok(Sheet { rules })
     }
 
+    /// The rules of another sheet after these (a later `<style>` wins at the same weight).
+    pub fn extend(&mut self, other: Sheet) {
+        self.rules.extend(other.rules);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
