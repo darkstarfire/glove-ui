@@ -364,6 +364,9 @@ pub struct CodeViewState {
     /// Another part of the app has the keyboard (a terminal panel): the view is drawn and
     /// takes the mouse, but not the keys nor the typing.
     pub inactive: bool,
+    /// Without the keyboard, the cursor is still drawn, dimmer and still (a view beside the
+    /// focused one, in a split: where the typing would go when it is clicked).
+    pub idle_caret: bool,
     map: DisplayMap,
     /// The lines that are not of the text, shown among its lines (`Phantom`); `phantom_key`
     /// says when they changed.
@@ -1093,7 +1096,8 @@ impl Ui<'_> {
                 }
             }
             // Cursors.
-            if focused && look.cursor_on {
+            let idle = !focused && st.idle_caret;
+            if (focused && look.cursor_on) || idle {
                 for s in doc.sels() {
                     let on = s.head >= ls + ra && (s.head < ls + rb || (s.head == ls + rb && (last_seg || rb == ra)));
                     if on && s.head <= le {
@@ -1101,7 +1105,8 @@ impl Ui<'_> {
                         // The color of the theme as it is: the dark mode's remap turned the
                         // light cursor of a dark theme into graphite (barely seen).
                         let remap = std::mem::replace(&mut self.c.dark_remap, false);
-                        self.c.fill_rect(x, y + 1.0, 2.0, lh - 2.0, &solid(c.cursor));
+                        let col = if idle { glove_paint::draw::with_alpha(c.cursor, 0.45) } else { c.cursor };
+                        self.c.fill_rect(x, y + 1.0, 2.0, lh - 2.0, &solid(col));
                         self.c.dark_remap = remap;
                     }
                 }

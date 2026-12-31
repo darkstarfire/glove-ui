@@ -74,6 +74,9 @@ fn indexed(pal: &[(u8, u8, u8); 16], i: u8) -> (u8, u8, u8) {
 pub struct Session {
     /// Embedded in another app: no window title, no Terminal shortcuts of the window.
     embedded: bool,
+    /// Embedded and without the keyboard (another part of the app takes it): the block
+    /// cursor is drawn hollow, as in the terminals of the other editors.
+    idle: bool,
     /// Tema de cores (Preferências ▸ Terminal), trocado na hora.
     theme: glove_config::TermTheme,
     /// Opacidade do fundo (1 = opaco) e se o Glove desfoca o que fica atrás.
@@ -179,6 +182,7 @@ impl Session {
         let px = if cfg.terminal_font_size >= 6.0 { cfg.terminal_font_size } else { DEFAULT_PX };
         Ok(Self {
             embedded: false,
+            idle: false,
             theme: glove_config::term_theme(&cfg.terminal_theme),
             opacity: cfg.terminal_opacity.clamp(0.5, 1.0),
             blur: cfg.terminal_blur,
@@ -492,7 +496,10 @@ impl Session {
         let offset = content.display_offset as i32;
         let sel = content.selection;
         let cursor = content.cursor.point;
-        let shape = content.cursor.shape;
+        let shape = match content.cursor.shape {
+            CursorShape::Block if self.idle => CursorShape::HollowBlock,
+            s => s,
+        };
         let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR) && offset == 0 && shape != CursorShape::Hidden;
         let mut cursor_rect: Option<(f32, f32, f32, (u8, u8, u8))> = None;
         let mut buf = [0u8; 4];
@@ -694,6 +701,7 @@ impl Session {
     /// The session in `r` (the scroll bar included). With `keys`, the keyboard goes to the
     /// shell, except the combos `skip` takes (the shortcuts of the app around it).
     pub fn ui_in(&mut self, ui: &mut Ui, r: Rect, keys: bool, skip: &dyn Fn(&str) -> bool) {
+        self.idle = self.embedded && !keys;
         let (w, h) = (r.w, r.h);
         let top = r.y;
         self.resize(w, h);
