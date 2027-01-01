@@ -34,6 +34,7 @@ pub fn snippet(tag: &str) -> String {
         "field" | "password" => format!(r#"<{tag} width="200"/>"#),
         "search" => r#"<search width="200" placeholder="Buscar"/>"#.into(),
         "textarea" => r#"<textarea width="*" height="80"/>"#.into(),
+        "output" => r#"<output width="*" height="120" value="PING exemplo.org: 56 bytes"/>"#.into(),
         "checkbox" => r#"<checkbox text="Opção"/>"#.into(),
         "radio" => r#"<radio items="Primeira|Segunda"/>"#.into(),
         "dropdown" => r#"<dropdown items="Primeira|Segunda" width="160"/>"#.into(),

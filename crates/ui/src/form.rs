@@ -71,6 +71,9 @@ pub const TAGS: &[(&str, &[&str])] = &[
     ("password", &["value"]),
     ("search", &["value", "placeholder"]),
     ("textarea", &["value"]),
+    // The output of a command (ping, a build): monospace, read only; it scrolls, and follows
+    // the end while the user does not scroll up. The code fills it (`set_output`).
+    ("output", &["value"]),
     ("checkbox", &["text", "checked"]),
     ("radio", &["items", "selected"]),
     ("dropdown", &["items", "selected"]),
@@ -204,11 +207,27 @@ impl Node {
 #[derive(Debug)]
 enum State {
     Text(String),
+    Out(Output),
     Buf(TextBuffer),
     Bool(bool),
     Num(f32),
     Index(usize),
     Pick(Option<usize>),
+}
+
+/// What an `<output>` holds: its text, where it is scrolled, whether it follows the end, and
+/// the length drawn last (a longer text draws the whole frame).
+#[derive(Debug)]
+struct Output {
+    text: String,
+    scroll: f32,
+    follow: bool,
+    drawn: usize,
+}
+
+thread_local! {
+    /// The monospace font of the `<output>`s (none: the font of the interface).
+    static MONO: Option<glove_paint::Fonts> = glove_paint::Fonts::load_mono();
 }
 
 /// O que aconteceu num componente neste quadro.
@@ -265,6 +284,8 @@ pub struct Form {
     style_built_in: Vec<(String, String)>,
     /// The style files read (the designer reads the screen again when one changes).
     style_files: Vec<PathBuf>,
+    /// The first button with `default="yes"` drawn in this frame (Enter clicks it).
+    default_drawn: Option<usize>,
     /// Drawing inside the scale of `resize="scale"` (the screen at the size of its file).
     scaled: bool,
 }
@@ -348,7 +369,7 @@ impl glove_layout::Measure for FormMeasure<'_> {
                 "field" | "password" | "progress" => 200.0,
                 _ => 160.0,
             }), drawn_h(22.0)),
-            "textarea" | "list" => (fixed_w.unwrap_or(max_w.min(400.0)), n.num("height").unwrap_or(if n.tag == "textarea" { 120.0 } else { 160.0 })),
+            "textarea" | "list" | "output" => (fixed_w.unwrap_or(max_w.min(400.0)), n.num("height").unwrap_or(if n.tag == "textarea" { 120.0 } else { 160.0 })),
             "separator" => (max_w.min(10000.0), 2.0),
             "spacer" => {
                 let t = n.num("size").unwrap_or(8.0);
@@ -410,6 +431,7 @@ impl Form {
             state: HashMap::new(),
             sizes: HashMap::new(),
             scroll: HashMap::new(),
+            default_drawn: None,
             events: Vec::new(),
             design: false,
             rects: Vec::new(),
@@ -590,6 +612,7 @@ impl Form {
         let s = match n.tag.as_str() {
             "field" | "password" | "search" => State::Text(n.get("value").unwrap_or("").to_string()),
             "textarea" => State::Buf(TextBuffer::new(n.get("value").unwrap_or(""))),
+            "output" => State::Out(Output { text: n.get("value").unwrap_or("").to_string(), scroll: 0.0, follow: true, drawn: usize::MAX }),
             "checkbox" => State::Bool(n.yes("checked", false)),
             "item" if n.get("checked").is_some() => State::Bool(n.yes("checked", false)),
             "slider" => State::Num(n.num("value").unwrap_or(n.num("min").unwrap_or(0.0))),
@@ -639,6 +662,7 @@ impl Form {
         match self.state.get(&i) {
             Some(State::Text(t)) => t,
             Some(State::Buf(b)) => b.text(),
+            Some(State::Out(o)) => &o.text,
             _ => self.nodes[i].get("text").unwrap_or(""),
         }
     }
@@ -665,6 +689,23 @@ impl Form {
         }
     }
 
+    /// The text of an `<output>`, as it is now (the whole of it: the new lines at the end). It
+    /// does not lay the screen out again, so it can change at every frame; the same text
+    /// changes nothing. A text that does not start as the old one did (a new command) goes
+    /// back to following the end. `false`: no `<output>` with this id.
+    pub fn set_output(&mut self, id: &str, text: &str) -> bool {
+        let Some(Some(State::Out(o))) = self.ids.get(id).map(|i| self.state.get_mut(i)) else { return false };
+        if o.text != text {
+            if !text.starts_with(o.text.as_str()) {
+                o.follow = true;
+                o.scroll = 0.0;
+            }
+            o.text.clear();
+            o.text.push_str(text);
+        }
+        true
+    }
+
     /// Muda uma propriedade de um componente (`texto`, `itens`, `visivel`, `ativo`, `valor`,
     /// `marcado`, `selecionado`…). `false`: o id não existe.
     pub fn set(&mut self, id: &str, prop: &str, value: &str) -> bool {
@@ -676,6 +717,10 @@ impl Form {
         match (prop, self.state.get_mut(&i)) {
             ("value", Some(State::Text(t))) => *t = value.to_string(),
             ("value", Some(State::Buf(b))) => *b = TextBuffer::new(value),
+            ("value", Some(State::Out(o))) => {
+                o.text = value.to_string();
+                o.follow = true;
+            }
             ("value", Some(State::Num(v))) => *v = value.trim().parse().unwrap_or(*v),
             ("checked", Some(State::Bool(b))) => *b = matches!(value, "yes" | "true" | "1" | "sim"),
             ("selected", Some(State::Index(v))) => *v = value.trim().parse().unwrap_or(*v),
@@ -802,6 +847,7 @@ impl Form {
         }
         self.events.clear();
         self.rects.clear();
+        self.default_drawn = None;
         if self.nodes.is_empty() {
             return;
         }
@@ -836,10 +882,25 @@ impl Form {
             self.rects.insert(0, (0, Rect::new(x, y, w, h + 2.0 * pad)));
         }
         let _ = ui.alloc(w, h + 2.0 * pad);
+        self.enter_clicks_default(ui);
         // Houve um evento: o app quase sempre muda a tela em resposta (depois do `show`),
         // e isso aparece já no próximo passe, sem esperar outro movimento do mouse.
         if !self.events.is_empty() {
             ui.redraw = true;
+        }
+    }
+
+    /// Enter (and the Enter of the keypad) clicks the default button drawn in this frame, as a
+    /// dialog does: typed in a field, it runs what the field is for. Not when the key went to a
+    /// long text (a new line), a list or a menu (it chose an item there), nor in the designer.
+    fn enter_clicks_default(&mut self, ui: &Ui) {
+        let Some(b) = self.default_drawn else { return };
+        if self.design || !ui.keys().iter().any(|k| k.combo == "Return" || k.combo == "KP_Enter") {
+            return;
+        }
+        let took = self.events.iter().any(|(i, k)| *k == EventKind::Changed && matches!(self.nodes[*i].tag.as_str(), "textarea" | "list" | "dropdown" | "radio"));
+        if !took && !self.events.contains(&(b, EventKind::Clicked)) {
+            self.events.push((b, EventKind::Clicked));
         }
     }
 
@@ -982,6 +1043,9 @@ impl Form {
         }
         let saved = std::mem::replace(&mut self.force, force);
         let active = n.yes("enabled", true);
+        if n.tag == "button" && active && n.yes("default", false) && self.default_drawn.is_none() {
+            self.default_drawn = Some(i);
+        }
         if !active {
             ui.set_active(false);
         }
@@ -1189,6 +1253,44 @@ impl Form {
                 let r = ui.alloc(w, h);
                 let Some(State::Buf(b)) = self.state.get_mut(&i) else { return None };
                 return ui.text_area(b, r).then_some(EventKind::Changed);
+            }
+            "output" => {
+                let w = self.width(ui, n, ui.available_width());
+                let h = self.height(n, 160.0);
+                let r = ui.alloc(w, h);
+                let Some(State::Out(o)) = self.state.get_mut(&i) else { return None };
+                let (bg, ink, edge) = (ui.theme.list_bg, ui.theme.text, ui.theme.separator);
+                ui.c.fill_rect(r.x, r.y, r.w, r.h, &glove_paint::draw::solid(bg));
+                ui.c.stroke(glove_paint::draw::rrect(r.x - 0.5, r.y - 0.5, r.w + 1.0, r.h + 1.0, 0.0), &glove_paint::draw::solid(edge), 1.0);
+                // A line more (from a thread, with no event): the whole frame, not only the caret.
+                if o.text.len() != o.drawn {
+                    o.drawn = o.text.len();
+                    ui.redraw = true;
+                }
+                let px = 11.5;
+                let lh = px + 4.0;
+                let lines = o.text.lines().count();
+                let content = lines as f32 * lh + 12.0;
+                if o.follow {
+                    o.scroll = (content - r.h).max(0.0);
+                }
+                let before = o.scroll;
+                let inner = ui.scroll_area(r, &mut o.scroll, content, lh * 3.0);
+                if (o.scroll - before).abs() > 0.5 {
+                    o.follow = o.scroll >= content - r.h - 2.0;
+                }
+                let (off, text) = (o.scroll, &o.text);
+                // Only the lines in view are drawn.
+                ui.clipped(0x6f75_7470_7574 ^ i as u64, inner, |c, fonts| {
+                    c.clear(bg);
+                    MONO.with(|m| {
+                        let f = m.as_ref().unwrap_or(fonts);
+                        let first = (off / lh) as usize;
+                        for (k, l) in text.lines().enumerate().skip(first).take((inner.h / lh) as usize + 2) {
+                            f.draw(c, l, 8.0, 6.0 + px + k as f32 * lh - off, px, false, ink);
+                        }
+                    });
+                });
             }
             "checkbox" => {
                 let Some(State::Bool(v)) = self.state.get_mut(&i) else { return None };

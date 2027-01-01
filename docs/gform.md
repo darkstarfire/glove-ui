@@ -332,11 +332,12 @@ changes the base attributes, never the ones of a variant.
 | `<label>` | `text`, `color`, `bold`, `size` | `text(id)` |
 | `<small>` | `text`, `color` | — |
 | `<paragraph>` | `text` (wraps) | — |
-| `<button>` | `text`, `default="yes"` (the blue one, Enter) | `clicked(id)` |
+| `<button>` | `text`, `default="yes"` (the blue one: Enter clicks it) | `clicked(id)` |
 | `<field>` | `value` | `text(id)`, `changed(id)` |
 | `<password>` | `value` | `text(id)` |
 | `<search>` | `value`, `placeholder` | `text(id)` |
 | `<textarea>` | `value` | `text(id)` |
+| `<output>` | `value` (the text at the start) | `text(id)`; the code fills it with `set_output(id, text)` |
 | `<checkbox>` | `text`, `checked` | `checked(id)` |
 | `<radio>` | `items="A\|B"`, `selected` | `selected(id)` |
 | `<dropdown>` | `items`, `selected` | `selected(id)` |
@@ -345,6 +346,26 @@ changes the base attributes, never the ones of a variant.
 | `<progress>` | `value` (0…1) | — |
 | `<separator>` | — | — |
 | `<spacer>` | `size` | — |
+
+**Enter.** Enter (or the Enter of the keypad) clicks the first `default="yes"` button drawn,
+as in a dialog: the address typed in a field runs what the field is for. It does not when the
+key went to a `<textarea>` (a new line), a list, a menu or the options, nor to a button that is
+off (`enabled="no"`) or gone.
+
+**`<output>`.** The output of a command, as a ping or a build: monospace, read only, in the
+colors of the list of the theme. It scrolls, and it follows the end while the user does not
+scroll up; scrolled back to the end, it follows again. The code gives it the whole text at each
+change, with `set_output(id, text)`: that does not lay the screen out again, so it can be called
+at every frame (the same text changes nothing), and only the lines in view are drawn. A text
+that does not start as the old one did, a new run, starts at the top and follows again.
+
+```xml
+<output id="log" width="match" height="match" top="bar.bottom" bottom="parent.bottom" …/>
+```
+
+```rust
+form.set_output("log", &job.output());
+```
 
 `color` takes `#rrggbb` or a color of the theme: `theme.accent`, `theme.text`,
 `theme.text-dim`, `theme.separator`. With the theme colors, the screen follows the light and
@@ -579,6 +600,7 @@ values beside it. The completion of Glove Code offers the same values.
 | `text(id)`, `checked(id)`, `value(id)`, `selected(id)` | What the user typed or chose. |
 | `set(id, attr, value)` | Changes any attribute while running, for example `set("save", "enabled", "no")` or `set("status", "text", "Saved")`. Portuguese names work here too. |
 | `set_text(id, text)` | Sets the text of a label or a button, or the value of a field. |
+| `set_output(id, text)` | The text of an `<output>` (without laying the screen out again). |
 | `window()` | The size, minimum and resizable flag the `<screen>` asks for. |
 | `set_rtl(true)` | Lays the screen out right to left. |
 | `build_problems()`, `layout_problems()` | What the engine could not understand: an unknown id, a bad value, a circle of rules. |
